@@ -58,7 +58,9 @@ export type TokenFailure = 'invalid' | 'expired' | 'type' | 'site' | 'binding';
 export type TokenVerifyResult = { ok: true; claims: TokenClaims } | { ok: false; reason: TokenFailure };
 
 /**
- * 校验令牌。传了 ipPrefix / uaHash / siteKey 时一并核对；传 null 表示不核对这一项。
+ * 校验令牌。
+ * siteKey / uaHash：传了就一并核对，传 null 或 undefined 表示不核对。
+ * ipPrefix：传 undefined 表示不核对；传具体值表示「令牌必须绑在这个网段上」；传 null 表示「令牌必须没有绑网段」。
  */
 export function verifyToken(input: { token: string; secret: string; type: TokenType; siteKey: string | null; ipPrefix: string | null | undefined; uaHash: string | undefined; now?: number }): TokenVerifyResult {
   const verified = verifyJwt(input.token, input.secret, input.now !== undefined ? { now: input.now } : {});
@@ -68,8 +70,10 @@ export function verifyToken(input: { token: string; secret: string; type: TokenT
   if (claims.iss !== 'mshield' || claims.typ !== input.type) return { ok: false, reason: 'type' };
   if (typeof claims.sub !== 'string' || typeof claims.lvl === 'undefined' || typeof claims.uah !== 'string') return { ok: false, reason: 'invalid' };
   if (input.siteKey !== null && claims.sub !== input.siteKey) return { ok: false, reason: 'site' };
-  // ipPrefix 传 undefined 表示不核对；传 null 或具体值表示必须相等。
-  if (input.ipPrefix !== undefined && (claims.ipf ?? null) !== input.ipPrefix) return { ok: false, reason: 'binding' };
+  // 令牌绑了网段，就必须和调用方给的相等（换了个网络就不认）。
+  // 令牌没绑网段（签发时防护盾认不出访客 IP：本地联调、内网部署）则不核对——它无从「换网络」，
+  // 拒掉只会把这些场景里的访客全部挡在门外，对已绑定的令牌也没有任何影响。
+  if (input.ipPrefix !== undefined && claims.ipf != null && claims.ipf !== input.ipPrefix) return { ok: false, reason: 'binding' };
   if (input.uaHash !== undefined && claims.uah !== input.uaHash) return { ok: false, reason: 'binding' };
   return { ok: true, claims: claims as TokenClaims };
 }

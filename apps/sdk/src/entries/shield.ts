@@ -5,6 +5,7 @@ import { BehaviorTracker } from '../common/behavior';
 import { h, injectStyles } from '../common/dom';
 import { runShieldFlow, type FlowHandlers, type FlowResult } from '../common/flow';
 import { renderClickText, renderSlider } from '../common/puzzle';
+import { noteReload } from '../common/reload';
 import type { MShieldSdk } from '../global';
 
 /**
@@ -16,6 +17,12 @@ import type { MShieldSdk } from '../global';
  *   1. 看页面上有没有还有效的通行令牌（Cookie 里的 __mshield_clearance）。
  *   2. 没有或快过期：在后台完成验证，把新令牌写进 Cookie。网站后端的中间件只要认这个 Cookie 就行。
  *   3. 低风险时全程无感；风险高一点时显示一个短暂的等待层；再高就要做题。
+ *
+ * 网站自己的验证页（脚本标签上带 data-mshield-challenge-page，页面里有 <div data-mshield-challenge> 作为容器）：
+ *   由网站后端在没有有效令牌时返回。这个页面本身就是「后端不认手上的令牌」的信号（访客换了网络，或者后端那边的配置有问题），
+ *   所以不管 Cookie 里有没有令牌都会重新验证，通过后自动刷新。刷新有上限（每分钟最多 4 次）；
+ *   到了上限、或者 Cookie 根本存不下来，就停下来把原因告诉访客，不会无限刷新，也不会无声卡住。
+ *   不带这个标记的页面（比如把容器放在普通页面里指定验证界面的位置）照旧：有令牌就不再验证。
  *
  * 单页应用可以调 window.mshield.ensure() 拿令牌放在请求头里，window.mshield.getToken() 取当前令牌。
  *
@@ -29,6 +36,11 @@ interface Options {
   api: string;
   /** manual：不自动跑，等页面自己调 ensure()。 */
   auto: boolean;
+  /**
+   * 这个页面是网站后端返回的验证页（脚本标签上带 data-mshield-challenge-page）。
+   * 在这种页面上，手上有令牌也会重新验证。
+   */
+  challengePage: boolean;
   /** 验证通过后跳转的地址。不填就不跳。 */
   return: string | null;
   cookieName: string;
@@ -42,6 +54,7 @@ function readOptions(): Options | null {
     sitekey,
     api: script?.getAttribute('data-api') || apiBaseFromScript('/shield/api/v1'),
     auto: (script?.getAttribute('data-auto') ?? 'true').toLowerCase() !== 'false' && script?.getAttribute('data-mode') !== 'manual',
+    challengePage: script?.hasAttribute('data-mshield-challenge-page') ?? false,
     return: script?.getAttribute('data-return') ?? null,
     cookieName: script?.getAttribute('data-cookie') || CLEARANCE_COOKIE,
   };
@@ -152,6 +165,22 @@ function showError(message: string): void {
   host.replaceChildren(h('h2', {}, '暂时无法进入'), h('div', { class: 'ms-msg' }, message), h('p', { class: 'ms-hint' }, '如果一直无法通过，请联系网站管理员。'));
 }
 
+const COOKIE_NOT_SAVED = '验证已通过，但浏览器没有保存验证结果。请允许本站使用 Cookie，然后手动刷新。';
+const TOO_MANY_RELOADS = '验证已通过，但网站没有接受验证结果，暂时无法进入。请过一分钟再刷新；如果一直这样，请联系网站管理员。';
+
+/**
+ * 在网站自己的验证页上验证通过了，要刷新页面让网站后端看到 Cookie。刷新之前先确认两件事，
+ * 任何一件不满足就停下来把原因告诉访客，而不是接着刷：
+ *   1. 刚写进 Cookie 的令牌能读回来。读不回来说明浏览器不允许本站使用 Cookie，刷新只会把验证再来一遍。
+ *   2. 这一分钟内因为验证通过而自动刷新的次数还没到上限。到了上限说明刷新之后又被要求验证
+ *      （多半是网站后端不认这个令牌：密钥或站点标识配错了），再刷就是死循环。
+ */
+function leaveChallengePage(cookieName: string, token: string): void {
+  if (readCookie(cookieName) !== token) showError(COOKIE_NOT_SAVED);
+  else if (noteReload()) location.reload();
+  else showError(TOO_MANY_RELOADS);
+}
+
 // ---------- 入口 ----------
 
 function main(): void {
@@ -163,9 +192,7 @@ function main(): void {
   const passCallbacks: Array<(token: string) => void> = [];
   let running: Promise<string> | null = null;
 
-  const ensure = (): Promise<string> => {
-    const now = currentToken(opts.cookieName);
-    if (now) return Promise.resolve(now.token);
+  const verify = (): Promise<string> => {
     if (running) return running;
     running = (async (): Promise<string> => {
       const existing = readCookie(opts.cookieName);
@@ -187,7 +214,7 @@ function main(): void {
           location.replace(target.toString());
         } else if (document.querySelector('[data-mshield-challenge]')) {
           // 网站自己的验证页：验证完了要重新加载，让网站后端看到 Cookie。
-          location.reload();
+          leaveChallengePage(opts.cookieName, result.token);
         }
         return result.token;
       }
@@ -198,6 +225,23 @@ function main(): void {
       running = null;
     });
     return running;
+  };
+
+  /**
+   * 拿一个通行令牌，必要时先验证。
+   *
+   * 在网站自己的验证页上（脚本标签带 data-mshield-challenge-page），这个页面本身就是「后端不认手上的令牌」的信号：
+   * 访客换了网络（后端核对网段时不认），或者后端那边的配置有问题。这时哪怕 Cookie 里有时间上还没过期的令牌，
+   * 也一律重新验证拿一个新的，否则页面会无声地停在这里。
+   * 只认这个显式标记、不认「页面上有没有验证容器」：容器也可以放在普通页面里指定验证界面的位置，
+   * 那种页面上有令牌就不该再验证，否则每次打开都会重新验证、刷新。
+   */
+  const ensure = (): Promise<string> => {
+    if (!opts.challengePage) {
+      const now = currentToken(opts.cookieName);
+      if (now) return Promise.resolve(now.token);
+    }
+    return verify();
   };
 
   const sdk: MShieldSdk = {
@@ -212,7 +256,7 @@ function main(): void {
   window.mshield = Object.assign(window.mshield ?? {}, sdk) as MShieldSdk;
   if (opts.auto) {
     const start = (): void => {
-      if (!currentToken(opts.cookieName)) void ensure().catch(() => undefined);
+      void ensure().catch(() => undefined);
     };
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
     else start();

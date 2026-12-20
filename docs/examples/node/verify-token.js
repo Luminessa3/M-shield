@@ -15,13 +15,17 @@ const jwt = require('jsonwebtoken');
 
 /** IPv4 取 /24，IPv6 取 /64。和服务端签发令牌时的写法一致。
  *
+ *  IPv4 映射的写法（::ffff:1.2.3.4）就是 IPv4：Node 服务监听双栈时，IPv4 访客的 req.socket.remoteAddress 是这种形式。
  *  IPv6 的写法：取前 4 组、去掉每组的前导零、去掉末尾的零组、后面接 ::。
  *  服务端按 RFC 5952 压缩，而后 4 组永远是零，所以压掉的一定是从末尾算起的那一串零。
  */
 function ipPrefixOf(ip) {
   if (!ip) return null;
-  if (!ip.includes(':')) {
-    const p = ip.split('.');
+  const value = ip.trim();
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(value);
+  const text = mapped ? mapped[1] : value;
+  if (!text.includes(':')) {
+    const p = text.split('.');
     return `${p[0]}.${p[1]}.${p[2]}.0/24`;
   }
   // 先展开成 8 组（处理 :: 缩写和末尾的 IPv4 点分写法），只留前 4 组。
@@ -34,7 +38,7 @@ function ipPrefixOf(ip) {
     }
     return parts;
   };
-  const halves = ip.split('::');
+  const halves = text.split('::');
   const head = halves[0] ? splitGroups(halves[0]) : [];
   const tail = halves.length === 2 && halves[1] ? splitGroups(halves[1]) : [];
   const groups = [...head, ...Array.from({ length: 8 - head.length - tail.length }, () => '0'), ...tail]
@@ -58,8 +62,9 @@ function verifyMShieldToken(token, { siteKey, secret, expectType = 'captcha', re
     return null; // 签名不对、已过期、格式不对
   }
   if (claims.iss !== 'mshield' || claims.typ !== expectType || claims.sub !== siteKey) return null;
-  // 传了访客 IP 就核对网段：令牌是在哪个网络下签发的，换了个网络就不认。
-  if (remoteIp && (claims.ipf ?? null) !== ipPrefixOf(remoteIp)) return null;
+  // 传了访客 IP 就核对网段：令牌绑了网段的话，换了个网络就不认。
+  // 令牌没绑网段（签发时防护盾认不出访客 IP，比如本地联调）的不核对。
+  if (remoteIp && claims.ipf != null && claims.ipf !== ipPrefixOf(remoteIp)) return null;
   return claims;
 }
 

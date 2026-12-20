@@ -64,8 +64,8 @@ func VerifyToken(token, siteKey, secret, expectType, remoteIP string) (jwt.MapCl
 		return nil, false
 	}
 	if remoteIP != "" {
-		bound, _ := claims["ipf"].(string)
-		if bound != IPPrefixOf(remoteIP) {
+		// 令牌绑了网段就必须相等（换了网络就不认）；没绑（签发时防护盾认不出访客 IP，ipf 为空）则不核对。
+		if bound, ok := claims["ipf"].(string); ok && bound != "" && bound != IPPrefixOf(remoteIP) {
 			return nil, false
 		}
 	}

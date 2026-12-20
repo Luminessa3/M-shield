@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHmac } from 'node:crypto';
-import { ipPrefix, solvePow } from '@mshield/shield-core';
+import { issueToken, ipPrefix, solvePow } from '@mshield/shield-core';
 import { openPuzzle } from '../src/shield/puzzles';
 import { BROWSER_HEADERS, createTestContext, visitorHeaders } from '../src/testkit';
 import { createSite } from '../test/helpers';
@@ -64,6 +64,8 @@ async function main() {
     assert.equal(verified.success, true, '拿到表单凭证');
     const captcha: string = verified.token;
     const tampered = `${captcha.slice(0, -3)}abc`;
+    // 没绑定网段的凭证：防护盾认不出访客 IP 时（本地联调、内网部署）签出来的就是这种，ipf 为空。
+    const unbound = issueToken({ secret, type: 'captcha', siteKey, level: 'interactive', ipPrefix: null, uaHash: 'uah', ttlSec: 300 }).token;
     const otherSite = await createSite(ctx, ctx.a, { name: '示例校验乙', slug: 'examples-y', hostnames: ['examples2.example.com'] });
     // 把过期时间改成过去的，再用同一个密钥签名，模拟「签名对但过期」的凭证。
     const expiredFor = (token: string, key: string): string => {
@@ -86,6 +88,7 @@ async function main() {
       { name: '不是这个站点的凭证', token: captcha, type: 'captcha', siteKey: otherSite.site.siteKey, ok: false },
       { name: '访客在签发时的网段', token: captcha, type: 'captcha', ip: IP, ok: true },
       { name: '访客换了网段', token: captcha, type: 'captcha', ip: '198.51.100.9', ok: false },
+      { name: '没绑定网段的凭证（签发时认不出访客 IP）', token: unbound, type: 'captcha', ip: IP, ok: true },
     ];
 
     // ---------- 控制台「源站」页生成的签名校验片段 ----------
@@ -161,7 +164,8 @@ async function main() {
       guard!(req('text/html', `__mshield_clearance=${clearance}`), okRes, () => (okPassed = true));
       check(
         '控制台片段 Express 嵌入式防护盾中间件：无令牌给验证页 / 接口 403 / 带令牌放行',
-        page.statusCode === 403 && page.body.includes(`data-sitekey="${siteKey}"`) && !pagePassed && apiRes.statusCode === 403 && JSON.parse(apiRes.body).error === 'challenge_required' && okPassed,
+        // 验证页必须带 data-mshield-challenge-page：脚本靠它认出「这是后端返回的验证页」，在这种页面上手上有旧令牌也会重新验证。
+        page.statusCode === 403 && page.body.includes(`data-sitekey="${siteKey}"`) && page.body.includes('data-mshield-challenge-page') && !pagePassed && apiRes.statusCode === 403 && JSON.parse(apiRes.body).error === 'challenge_required' && okPassed,
         `${page.statusCode}/${apiRes.statusCode}/${okPassed ? 'pass' : 'blocked'}`,
       );
     }
@@ -171,7 +175,8 @@ async function main() {
     const nodeOk = cases.map((c) => spawnSync(process.execPath, [join(nodeDir, 'verify-token.js'), c.token, c.siteKey ?? siteKey, c.secret ?? secret, c.type, c.ip ?? '']).status === 0);
     check('示例 Node：有效通过、无效拒绝', cases.every((c, i) => c.ok === nodeOk[i]), cases.map((c, i) => `${c.ok === nodeOk[i] ? '✓' : '✗'}${c.name}`).join(' '));
     const { ipPrefixOf } = createRequire(import.meta.url)(join(nodeDir, 'verify-token.js')) as { ipPrefixOf: (ip: string) => string | null };
-    const SAMPLE_IPS = ['240e:346:0:0:0:0:0:1', '::1', '240e:346:e44:5a00:257e:c9e5:59d9:8ad5', '2001:db8:85a3:0:0:8a2e:370:7334', '2001:0:0:1:0:0:0:1', '::', 'fe80::1', '203.0.113.7', '198.51.100.9', '64:ff9b::1.2.3.4'];
+    // 最后一项是 IPv4 映射的写法：Node 服务监听双栈时，IPv4 访客的 socket 地址就是这种形式，必须按 IPv4 算。
+    const SAMPLE_IPS = ['240e:346:0:0:0:0:0:1', '::1', '240e:346:e44:5a00:257e:c9e5:59d9:8ad5', '2001:db8:85a3:0:0:8a2e:370:7334', '2001:0:0:1:0:0:0:1', '::', 'fe80::1', '203.0.113.7', '198.51.100.9', '64:ff9b::1.2.3.4', '::ffff:203.0.113.7', '::FFFF:198.51.100.9'];
     const mismatches = SAMPLE_IPS.filter((ip) => ipPrefixOf(ip) !== ipPrefix(ip));
     check('示例 Node：网段写法和服务端一致', mismatches.length === 0, mismatches.map((ip) => `${ip}: ${ipPrefixOf(ip)} ≠ ${ipPrefix(ip)}`).join('；') || `${SAMPLE_IPS.length} 个地址`);
 

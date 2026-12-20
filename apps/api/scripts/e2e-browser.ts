@@ -3,19 +3,21 @@
  *   A. 整站代理：打开页面 → 看到验证页 → 自动通过 → 进入源站
  *   B. 整站代理 + 滑块：真人样的拖动能过
  *   C. 人机验证组件：滑块、点字各过一次，拿到的凭证能过 siteverify
- *   D. 嵌入式防护盾：放在网站自己的页面里，无感通过后 Cookie 里有了通行令牌
+ *   D. 嵌入式防护盾：放在网站自己的页面里，无感通过后 Cookie 里有了通行令牌；
+ *      正式接法（网站自己的验证页 + 后端认 Cookie）能走通；换了网络、后端配置有误、浏览器禁用 Cookie 时不无声卡住、不死循环
  *   E. 自动化工具过不了：旧无头模式、带自动化标记的新无头 + 匀速直线拖动
- * 前四个场景模拟真人（新无头模式，藏掉自动化标记）；每个场景都要求页面脚本错误为 0。
+ * 前面的场景模拟真人（新无头模式，藏掉自动化标记）；每个场景都要求页面脚本错误为 0。
  *
  * 运行：pnpm e2e（先 pnpm sdk && pnpm assets）
  */
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import http from 'node:http';
+import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Browser, type Page } from 'playwright-core';
-import { verifyToken } from '@mshield/shield-core';
+import { issueToken, verifyToken } from '@mshield/shield-core';
 import { openPuzzle } from '../src/shield/puzzles';
 import { buildServer } from '../src/server';
 import { testConfig } from '../src/testkit';
@@ -111,11 +113,37 @@ async function main(): Promise<void> {
   assert.ok(existsSync(resolve(CLIENT_DIR, 'build.json')), `没有找到构建好的脚本：${CLIENT_DIR}，先运行 pnpm sdk`);
   assert.ok(existsSync(resolve(ASSETS_DIR, 'puzzles', 'index.json')), `没有找到题目素材：${ASSETS_DIR}，先运行 pnpm assets`);
 
+  // 嵌入式防护盾的假源站要「后端认 Cookie」：后端校验直接加载给站长复制的那份模块（docs/examples/node），
+  // 验证页用控制台「接入指引」生成的那一页。这样真实浏览器走的就是站长照抄之后的接法。
+  // 页面由控制台的片段生成，自带 data-mshield-challenge-page 标记（网站后端返回的验证页）。
+  const { challengePageHtml } = await import('../../console/src/pages/site/setup/snippets');
+  const { verifyMShieldToken } = createRequire(import.meta.url)(resolve(here, '../../../docs/examples/node/verify-token.js')) as {
+    verifyMShieldToken: (token: string | null, o: { siteKey: string; secret: string; expectType: 'captcha' | 'clearance'; remoteIp?: string }) => Record<string, unknown> | null;
+  };
+
   // ---------- 假源站：几个演示页 ----------
-  const demo = { api: '', build: '', sitekey: '' };
+  const demo = { api: '', build: '', sitekey: '', secret: '', scriptUrl: '', hits: {} as Record<string, number> };
   const origin = http.createServer((req, res) => {
     const { api: shieldApi, build, sitekey } = demo;
     const script = `<script src="${shieldApi}/shield/cdn/v/${build}/captcha.js" async defer></script>`;
+    // 嵌入式防护盾的正式接法：后端认 Cookie，没有有效令牌就返回网站自己的验证页（403）。
+    // /embed-page 后端配置正确；/embed-page-bad 模拟站长把密钥配错了（后端永远不认令牌）。
+    const guardSecret = req.url === '/embed-page' ? demo.secret : req.url === '/embed-page-bad' ? '后端把密钥配错了' : null;
+    if (guardSecret !== null) {
+      demo.hits[req.url] = (demo.hits[req.url] ?? 0) + 1;
+      const line = String(req.headers.cookie ?? '')
+        .split(';')
+        .map((p) => p.trim())
+        .find((p) => p.startsWith('__mshield_clearance='));
+      const claims = verifyMShieldToken(line ? line.slice('__mshield_clearance='.length) : null, { siteKey: sitekey, secret: guardSecret, expectType: 'clearance', remoteIp: '127.0.0.1' });
+      res.writeHead(claims ? 200 : 403, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(
+        claims
+          ? '<!doctype html><html><body style="padding:40px;font-family:sans-serif"><h1 id="embed-home">网站自己的页面</h1><p>后端认出了通行令牌。</p></body></html>'
+          : challengePageHtml(sitekey, demo.scriptUrl),
+      );
+      return;
+    }
     // 注意：整站代理的访问地址带着 /s/<slug>/ 前缀，页面里的资源地址要用相对路径。写成 /style.css 这种根相对路径会指到防护盾的根路径上去。
     const pages: Record<string, string> = {
       '/': `<!doctype html><html><head><meta charset="utf-8"><title>源站首页</title><link rel="stylesheet" href="style.css"></head><body style="font-family:sans-serif;padding:40px"><h1 id="origin-home">这里是源站的内容</h1><p>受保护页面。</p><img src="logo.svg" width="80" alt=""><script src="app.js"></script></body></html>`,
@@ -157,13 +185,16 @@ async function main(): Promise<void> {
   demo.api = apiOrigin;
   demo.build = build;
   demo.sitekey = siteKey;
+  demo.secret = secret;
+  demo.scriptUrl = `${apiOrigin}/shield/cdn/v/${build}/shield.js`;
   const setPolicy = async (patch: Record<string, unknown>): Promise<void> => {
     const current = body<{ current: { document: Record<string, unknown> } }>(await api(ctx, ctx.a, 'GET', `/api/v1/sites/${site.site.id}/policy`));
     const res = await api(ctx, ctx.a, 'PUT', `/api/v1/sites/${site.site.id}/policy`, { document: { ...current.current.document, ...patch } });
     assert.equal(res.statusCode, 200, res.body);
     shield.store.invalidate(site.site.id);
   };
-  await setPolicy({ pow: { baseBits: 8, maxBitsMobile: 20, attackMultiplier: 4 }, token: { ttlMinutes: 30, maxHours: 12 } });
+  // 整个测试都从同一个 IP 发起，把每分钟的验证次数上限调高，免得后面的用例被前面用例的次数连累。
+  await setPolicy({ pow: { baseBits: 8, maxBitsMobile: 20, attackMultiplier: 4 }, token: { ttlMinutes: 30, maxHours: 12 }, rateLimits: { perIpPerMinute: 600, perTokenPerMinute: 600, challengePerIpPerMinute: 1000 } });
   const rt = await shield.store.bySiteKey(siteKey);
   if (!rt) throw new Error('站点加载失败');
   const puzzleKey = rt.puzzleKey;
@@ -353,6 +384,95 @@ async function main(): Promise<void> {
       assertClean(logs);
       await page.context().close();
       return '令牌已写入 Cookie，离线校验通过';
+    });
+
+    /** 模拟「浏览器禁用 Cookie」。两种令牌的写法不同，要分别禁：
+     *  嵌入式防护盾的令牌是页面脚本写的 → 把 document.cookie 换成写不进去的；
+     *  整站代理的令牌是服务端用 Set-Cookie 写的 HttpOnly Cookie → 验证接口不交给浏览器发，由这里代为转发，
+     *  响应里的 Set-Cookie 就到不了浏览器。（不能用 route.fetch()：它走的是绑定到浏览器上下文的请求通道，会先把 Cookie 写进去。）
+     *  请求头原样带上：令牌绑定了 UA 哈希，换了 UA 代理就不认了。 */
+    const BLOCK_JS_COOKIES = `
+      Object.defineProperty(Document.prototype, 'cookie', { configurable: true, get: function () { return ''; }, set: function () {} });
+    `;
+    const blockJsCookies = async (page: Page): Promise<void> => page.addInitScript(BLOCK_JS_COOKIES);
+    const FORWARDED_HEADERS = ['user-agent', 'accept', 'accept-language', 'content-type', 'origin', 'referer', 'sec-fetch-mode', 'sec-fetch-site', 'sec-fetch-dest', 'sec-ch-ua', 'sec-ch-ua-mobile', 'sec-ch-ua-platform'];
+    const blockSetCookie = async (page: Page): Promise<void> => {
+      await page.route(/\/shield\/api\/v1\//, async (route) => {
+        const req = route.request();
+        const headers = Object.fromEntries(Object.entries(req.headers()).filter(([name]) => FORWARDED_HEADERS.includes(name)));
+        const upstream = await fetch(req.url(), { method: req.method(), headers, body: req.postData() ?? undefined });
+        await route.fulfill({ status: upstream.status, contentType: 'application/json', body: await upstream.text() });
+      });
+    };
+
+    await run('D2 嵌入式防护盾（正式接法）：验证页 → 无感通过 → 自动刷新 → 后端放行', async () => {
+      const { page, logs } = await newPage();
+      demo.hits['/embed-page'] = 0;
+      await page.goto(`${originUrl}/embed-page`, { waitUntil: 'domcontentloaded' });
+      await page.locator('#embed-home').waitFor({ timeout: 20_000 });
+      assert.equal(demo.hits['/embed-page'], 2, '第一次拿到验证页，刷新后拿到正式页面');
+      assert.equal(await page.locator('[data-mshield-challenge]').count(), 0);
+      assertClean(logs);
+      await page.context().close();
+      return '共两次请求：403 验证页 → 200';
+    });
+
+    await run('D3 嵌入式防护盾：换了网络（手上的令牌网段不符）→ 重新验证后进入', async () => {
+      const { page, logs } = await newPage();
+      // 手上有一个时间上没过期、但在别的网段签发的令牌：脚本会认为「已经有令牌了」，而后端核对网段，不认它。
+      const stale = issueToken({ secret, type: 'clearance', siteKey, level: 'silent', ipPrefix: '203.0.113.0/24', uaHash: '', ttlSec: 1800 }).token;
+      await page.context().addCookies([{ name: '__mshield_clearance', value: stale, url: `${originUrl}/` }]);
+      demo.hits['/embed-page'] = 0;
+      await page.goto(`${originUrl}/embed-page`, { waitUntil: 'domcontentloaded' });
+      await page.locator('#embed-home').waitFor({ timeout: 12_000 });
+      assert.equal(demo.hits['/embed-page'], 2, `应只经过一次验证页，实际请求了 ${demo.hits['/embed-page']} 次`);
+      const fresh = (await page.context().cookies([`${originUrl}/`])).find((c) => c.name === '__mshield_clearance')!.value;
+      assert.notEqual(fresh, stale, '应换成绑定当前网络的新令牌');
+      assertClean(logs);
+      await page.context().close();
+      return '旧令牌换成了绑定当前网络的新令牌';
+    });
+
+    await run('D4 嵌入式防护盾：后端不认令牌（配置有误）→ 自动刷新有上限，并说明原因', async () => {
+      const { page, logs } = await newPage();
+      demo.hits['/embed-page-bad'] = 0;
+      await page.goto(`${originUrl}/embed-page-bad`, { waitUntil: 'domcontentloaded' });
+      await page.getByText('网站没有接受验证结果').waitFor({ timeout: 12_000 });
+      // 再观察一会儿，确认停下之后不再刷新。
+      await sleep(2500);
+      const hits = demo.hits['/embed-page-bad']!;
+      assert.ok(hits <= 5, `自动刷新应有上限（第一次 + 最多 4 次），实际请求了 ${hits} 次`);
+      assert.equal(await page.locator('#embed-home').count(), 0);
+      assertClean(logs);
+      await page.context().close();
+      return `一共 ${hits} 次请求后停下，并说明是网站没有接受验证结果`;
+    });
+
+    await run('D5 嵌入式防护盾：浏览器禁用 Cookie → 不循环刷新，提示打开 Cookie', async () => {
+      const { page, logs } = await newPage();
+      await blockJsCookies(page);
+      demo.hits['/embed-page'] = 0;
+      await page.goto(`${originUrl}/embed-page`, { waitUntil: 'domcontentloaded' });
+      await page.getByText('浏览器没有保存验证结果').waitFor({ timeout: 12_000 });
+      await sleep(1500);
+      assert.equal((await page.context().cookies()).length, 0, '这个用例的前提：Cookie 确实没存上');
+      assert.equal(demo.hits['/embed-page'], 1, `不应刷新，实际请求了 ${demo.hits['/embed-page']} 次`);
+      assertClean(logs);
+      await page.context().close();
+      return '停在提示页，没有刷新';
+    });
+
+    await run('D6 整站代理：浏览器禁用 Cookie → 自动刷新有上限，提示打开 Cookie', async () => {
+      const { page, logs } = await newPage();
+      await blockSetCookie(page);
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.getByText('页面没能自动进入').waitFor({ timeout: 12_000 });
+      assert.equal((await page.context().cookies()).length, 0, '这个用例的前提：Cookie 确实没存上');
+      assert.ok(logs.challengeDocuments >= 2 && logs.challengeDocuments <= 5, `验证页应下发 2 到 5 次，实际 ${logs.challengeDocuments} 次`);
+      assert.equal(await page.locator('#origin-home').count(), 0);
+      assertClean(logs);
+      await page.context().close();
+      return `验证页下发了 ${logs.challengeDocuments} 次后停下，并提示确认 Cookie 设置`;
     });
 
     /** 自动化工具打滑块：它知道答案（第一次的落点是对的），但拖法是匀速直线。只要源站内容不出现就算防住了。 */

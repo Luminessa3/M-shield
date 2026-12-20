@@ -12,13 +12,18 @@ export function normalizeIp(input: string): string | null {
   return compressIpv6(expandIpv6(value) ?? []);
 }
 
-/** IP 所属的聚合网段：IPv4 取 /24，IPv6 取 /64。速率限制和信誉都按这个粒度聚合，兼顾动态 IP。 */
+/**
+ * IP 所属的聚合网段：IPv4 取 /24，IPv6 取 /64。速率限制和信誉都按这个粒度聚合，兼顾动态 IP。
+ * 先规范化：IPv4 映射的写法（::ffff:1.2.3.4）就是 IPv4，按 /24 算，和签发令牌时（访客 IP 已经规范化过）一致。
+ */
 export function ipPrefix(ip: string): string | null {
-  if (isIP(ip) === 4) {
-    const p = ip.split('.');
+  const value = normalizeIp(ip);
+  if (!value) return null;
+  if (isIP(value) === 4) {
+    const p = value.split('.');
     return `${p[0]}.${p[1]}.${p[2]}.0/24`;
   }
-  const groups = expandIpv6(ip);
+  const groups = expandIpv6(value);
   if (!groups) return null;
   return `${compressIpv6([...groups.slice(0, 4), '0', '0', '0', '0'])}/64`;
 }

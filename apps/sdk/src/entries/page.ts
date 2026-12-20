@@ -5,6 +5,7 @@ import { BehaviorTracker } from '../common/behavior';
 import { h, injectStyles } from '../common/dom';
 import { runShieldFlow, type FlowHandlers, type FlowResult } from '../common/flow';
 import { renderClickText, renderSlider } from '../common/puzzle';
+import { noteReload } from '../common/reload';
 
 /**
  * 拦截式挑战页的控制器。页面本身由服务端渲染（见 api/src/shield/page.ts），
@@ -24,9 +25,6 @@ interface PageConfig {
   returnMode: 'query' | 'hash';
   appearance: { brandColor: string };
 }
-
-const RELOAD_KEY = 'mshield_reloads';
-const MAX_RELOADS = 4;
 
 function readConfig(): PageConfig | null {
   try {
@@ -58,21 +56,6 @@ function showMessage(text: string, ok = false): void {
   box.hidden = false;
   box.classList.toggle('is-info', ok);
   box.replaceChildren(h('div', {}, text));
-}
-
-/** 防刷新死循环：同一分钟内因为验证通过而刷新的次数有上限。 */
-function noteReload(): boolean {
-  try {
-    const now = Date.now();
-    const raw = JSON.parse(sessionStorage.getItem(RELOAD_KEY) || '[]') as number[];
-    const recent = raw.filter((t) => now - t < 60_000);
-    if (recent.length >= MAX_RELOADS) return false;
-    recent.push(now);
-    sessionStorage.setItem(RELOAD_KEY, JSON.stringify(recent));
-  } catch {
-    // 用不了 sessionStorage 就不计数。
-  }
-  return true;
 }
 
 function puzzleHost(): HTMLElement {

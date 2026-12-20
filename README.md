@@ -52,13 +52,13 @@ pnpm seed                                # 灌演示数据：3 个站点、12 �
 |---|---|
 | `pnpm dev` | 起开发服务器：API 在 4787，控制台在 5173（接口和 `/shield` 都走代理） |
 | `pnpm seed` | 往运行中的 API 灌演示数据。重复执行会追加事件 |
-| `pnpm test` | 自动化测试：核心逻辑 46 个、API 133 个，跑在进程内 Postgres 上 |
+| `pnpm test` | 自动化测试：核心逻辑 47 个、API 133 个，跑在进程内 Postgres 上 |
 | `pnpm typecheck` | 四个包一起做类型检查 |
 | `pnpm sdk` / `pnpm assets` | 构建浏览器脚本 / 生成题目素材（从壁纸接口取图、渲染字形、合成图集） |
 | `pnpm build` | 构建控制台到 `apps/console/dist` |
 | `pnpm preview` | 预览构建产物，端口 4173 |
 | `pnpm smoke` | 控制台界面冒烟：无头浏览器登录并逐页检查，51 项。需要先 `build`、`preview`、`seed` |
-| `pnpm e2e` | 真实浏览器端到端：整站代理、滑块、点字、嵌入式防护盾、三种自动化工具，8 项。需要先 `sdk`、`assets` |
+| `pnpm e2e` | 真实浏览器端到端：整站代理、滑块、点字、嵌入式防护盾（含正式接法和三种出错情况）、三种自动化工具，13 项。需要先 `sdk`、`assets` |
 | `pnpm examples` | 用真实令牌和签名验证文档、控制台里的示例代码（Node、Python、Go），20 项 |
 | `pnpm release` | 打发布包到 `apps/api/release/`：sdk → assets → build → 打包 |
 | `pnpm --filter @mshield/api exec node scripts/release-smoke.mjs` | 把发布包在本地跑起来检查，16 项 |

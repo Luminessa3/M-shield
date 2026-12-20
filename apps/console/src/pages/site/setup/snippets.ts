@@ -130,7 +130,8 @@ export function challengePageHtml(siteKey: string, scriptUrl: string): string {
     '<body>',
     '  <!-- 有这个 data 属性的元素是防护盾的容器：验证界面画在这里，通过后页面自动刷新。 -->',
     `  <div data-mshield-challenge style="width:100%;max-width:400px;padding:16px"></div>`,
-    `  <script src="${scriptUrl}" data-sitekey="${siteKey}"><\/script>`,
+    '  <!-- data-mshield-challenge-page 告诉脚本「这是网站后端返回的验证页」：手上有旧令牌也会重新验证（换了网络、后端不认的情况），刷新有上限。 -->',
+    `  <script src="${scriptUrl}" data-sitekey="${siteKey}" data-mshield-challenge-page><\/script>`,
     '</body>',
     '</html>',
   ].join('\n');

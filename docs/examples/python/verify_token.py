@@ -21,15 +21,18 @@ import jwt  # PyJWT
 def ip_prefix_of(ip: str) -> str | None:
     """IPv4 取 /24，IPv6 取 /64。和服务端签发令牌时的写法一致。
 
+    IPv4 映射的写法（::ffff:1.2.3.4）就是 IPv4。
     IPv6 的写法：取前 4 组、去掉每组的前导零、去掉末尾的零组、后面接 ::。
     （服务端按 RFC 5952 压缩，而后 4 组永远是零，所以压掉的一定是从末尾算起的那一串零。）
     """
     try:
-        addr = ipaddress.ip_address(ip)
+        addr = ipaddress.ip_address(ip.strip())
     except ValueError:
         return None
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
     if addr.version == 4:
-        return f"{'.'.join(ip.split('.')[:3])}.0/24"
+        return f"{'.'.join(str(addr).split('.')[:3])}.0/24"
     groups = [f"{int(g, 16):x}" for g in addr.exploded.split(":")[:4]]
     while groups and groups[-1] == "0":
         groups.pop()
@@ -46,7 +49,9 @@ def verify_mshield_token(token: str, site_key: str, secret: str, expect_type: st
         return None  # 签名不对、已过期、格式不对
     if claims.get("iss") != "mshield" or claims.get("typ") != expect_type or claims.get("sub") != site_key:
         return None
-    if remote_ip and claims.get("ipf") != ip_prefix_of(remote_ip):
+    # 传了访客 IP 就核对网段：令牌绑了网段的话，换了个网络就不认。
+    # 令牌没绑网段（签发时防护盾认不出访客 IP，比如本地联调）的不核对。
+    if remote_ip and claims.get("ipf") is not None and claims.get("ipf") != ip_prefix_of(remote_ip):
         return None
     return claims
 

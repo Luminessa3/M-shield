@@ -105,9 +105,22 @@ describe('令牌', () => {
     assert.deepEqual(check({ ipPrefix: '198.51.100.1/24' }), { ok: false, reason: 'binding' });
     assert.deepEqual(check({ uaHash: 'other' }), { ok: false, reason: 'binding' });
     assert.equal(check({ siteKey: null, ipPrefix: undefined, uaHash: undefined }).ok, true, '传 null 或 undefined 表示不核对');
+    // 调用方说「这个访客没绑网段」，令牌却绑了：不认。
+    assert.deepEqual(check({ ipPrefix: null }), { ok: false, reason: 'binding' });
     assert.deepEqual(verifyToken({ token: 'a.b.c', secret: SECRET, type: 'clearance', siteKey: null, ipPrefix: undefined, uaHash: undefined }), { ok: false, reason: 'invalid' });
     const [h, p, s] = token.split('.') as [string, string, string];
     assert.equal(verifyToken({ token: `${h}.${p}${s}`, secret: SECRET, type: 'clearance', siteKey: null, ipPrefix: undefined, uaHash: undefined }).ok, false, '多带一个字符也不行');
+  });
+
+  it('没绑网段的令牌（签发时防护盾认不出访客 IP，比如本地联调）：核对网段时放行', () => {
+    const { token } = issueToken({ secret: SECRET, siteKey: 'sk_a', type: 'clearance', level: 'silent', ipPrefix: null, uaHash: 'uah', ttlSec: 600, now: 1000 });
+    const check = (ipPrefix: string | null | undefined) => verifyToken({ token, secret: SECRET, type: 'clearance', siteKey: 'sk_a', ipPrefix, uaHash: 'uah', now: 1100 });
+    assert.equal(check('198.51.100.0/24').ok, true, '令牌没绑网段，无从比较，放行');
+    assert.equal(check(null).ok, true);
+    assert.equal(check(undefined).ok, true);
+    // 绑了网段的令牌照旧严格：换网段就不认。
+    const bound = issueToken({ secret: SECRET, siteKey: 'sk_a', type: 'clearance', level: 'silent', ipPrefix: '198.51.100.0/24', uaHash: 'uah', ttlSec: 600, now: 1000 }).token;
+    assert.deepEqual(verifyToken({ token: bound, secret: SECRET, type: 'clearance', siteKey: 'sk_a', ipPrefix: '203.0.113.0/24', uaHash: 'uah', now: 1100 }), { ok: false, reason: 'binding' });
   });
 
   it('令牌是标准的三段式，中间一段能直接解出来', () => {
@@ -198,6 +211,8 @@ describe('访客 IP 解析', () => {
     assert.equal(ipPrefix('::1'), '::/64');
     // NAT64 网络里的访客会是这种嵌入 IPv4 的写法。
     assert.equal(ipPrefix('64:ff9b::1.2.3.4'), '64:ff9b::/64');
+    // IPv4 映射的写法就是 IPv4：Node 服务监听双栈时，IPv4 访客的 socket 地址是这种形式。
+    assert.equal(ipPrefix('::ffff:203.0.113.7'), '203.0.113.0/24');
     assert.deepEqual(expandIpv6('::ffff:192.0.2.1'), ['0', '0', '0', '0', '0', 'ffff', 'c000', '201']);
   });
 });
