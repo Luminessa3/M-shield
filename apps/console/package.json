@@ -1,0 +1,33 @@
+{
+  "name": "@mshield/console",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "M-Shield 控制台：站点、安全事件、策略、源站的管理与观测界面。",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -p tsconfig.json && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc -p tsconfig.json",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "dependencies": {
+    "@ant-design/icons": "^5.6.1",
+    "@mshield/protocol": "workspace:*",
+    "@tanstack/react-query": "5.108.9",
+    "antd": "5.29.3",
+    "dayjs": "1.11.23",
+    "echarts": "6.1.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "react-router": "7.18.8"
+  },
+  "devDependencies": {
+    "@types/react": "18.3.33",
+    "@types/react-dom": "18.3.7",
+    "@vitejs/plugin-react": "5.2.0",
+    "playwright-core": "1.66.1",
+    "typescript": "5.9.3",
+    "vite": "7.3.8"
+  }
+}

@@ -1,0 +1,302 @@
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { FastifyPluginAsyncTypebox } from '@fastify/type-provider-typebox';
+import { Type } from '@sinclair/typebox';
+import { CLEARANCE_COOKIE } from '@mshield/protocol';
+import type { Db } from '../db/db';
+import {
+  blockedStep,
+  checkClearance,
+  issueClearance,
+  judge,
+  makeTrace,
+  matchPathRule,
+  MESSAGES,
+  rateKeys,
+  shouldRenew,
+  stepFromAction,
+  type EventInput,
+  type JudgeOptions,
+} from './engine';
+import { EventRecorder } from './events';
+import { pageHeaders, renderChallengePage, type PageConfig } from './page';
+import { AssetPack } from './puzzles';
+import { buildClientHeaders, buildOriginHeaders, OriginError, requestOrigin, sendOriginError } from './proxy';
+import { bumpRates } from './rate';
+import { SearchBotVerifier } from './searchbot';
+import type { ShieldServices, ShieldSettings } from './services';
+import { sendStatic } from './static';
+import { SiteStore } from './store';
+import { visitorFromRequest, decodePath, type HeaderMap } from './visitor';
+import { blockedBody, challengeRequiredBody, hostedRoutes, publicApiRoutes } from './api';
+
+/**
+ * 防护盾的入口。挂在控制面同一个进程里：
+ *   /s/<slug>/…                 整站代理（识别、挑战、令牌、回源签名）
+ *   /shield/api/v1/…            嵌入式防护盾和人机验证组件的接口
+ *   /shield/challenge           托管的挑战页
+ *   /shield/cdn/…  /shield/assets/…   脚本和题目素材
+ *   /cdn-cgi/trace              看看防护盾眼里的自己（IP、TLS 指纹、UA）
+ */
+
+export async function createShieldServices(db: Db, masterKey: Buffer, settings: ShieldSettings): Promise<ShieldServices> {
+  const store = new SiteStore(db, masterKey);
+  const recorder = new EventRecorder(db);
+  const verifier = new SearchBotVerifier();
+  let pack: AssetPack;
+  try {
+    pack = await AssetPack.load(settings.assetsDir);
+  } catch (err) {
+    console.warn(JSON.stringify({ level: 'warn', msg: 'asset pack not loaded, interactive challenges unavailable', dir: settings.assetsDir, err: err instanceof Error ? err.message : String(err) }));
+    pack = AssetPack.empty();
+  }
+  const deps = {
+    db,
+    pack,
+    attackRatio: (siteId: string) => recorder.attackRatio(siteId),
+    searchBotVerified: (ip: string, ua: string) => verifier.verify(ip, ua),
+  };
+  return { db, store, recorder, deps, verifier, settings };
+}
+
+/** 读脚本目录里的 build.json，拿版本号。没有就当 dev。 */
+export async function detectClientBuild(clientDir: string): Promise<string> {
+  try {
+    const raw = await readFile(join(clientDir, 'build.json'), 'utf8');
+    const build = (JSON.parse(raw) as { build?: unknown }).build;
+    return typeof build === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(build) ? build : 'dev';
+  } catch {
+    return 'dev';
+  }
+}
+
+const ProxyParams = Type.Object({ slug: Type.String({ minLength: 3, maxLength: 32 }), '*': Type.String({ maxLength: 4096 }) });
+
+const PROXY_METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'] as const;
+
+/** 能不能把这条路径转给源站。带路径穿越、控制字符、反斜杠的不转（编码过的不行，解码后也不行）。 */
+export function isForwardablePath(rawPath: string): boolean {
+  if (rawPath.length === 0 || rawPath.length > 4096 || /[\u0000-\u001f\u007f\\]/.test(rawPath)) return false;
+  const decoded = decodePath(rawPath);
+  if (/[\u0000-\u001f\u007f\\]/.test(decoded)) return false;
+  return !decoded.split('/').some((seg) => seg === '..' || seg === '%2e%2e');
+}
+
+interface Target {
+  origin: URL;
+  rawPath: string;
+  query: string;
+  pathWithQuery: string;
+  /** 实际请求的完整地址。用字符串拼接而不用 new URL(path, origin)：后者会把 //host 当成另一个主机。 */
+  url: URL;
+}
+
+export const shieldPlugin: FastifyPluginAsyncTypebox = async (app) => {
+  const svc = app.shield;
+  const { settings } = svc;
+
+  // ---------- 脚本与素材 ----------
+  app.get('/shield/cdn/*', async (req, reply) => {
+    const rel = (req.params as { '*': string })['*'];
+    return sendStatic(settings.clientDir, rel, req, reply, rel.startsWith('v/') ? 'public, max-age=31536000, immutable' : 'no-cache');
+  });
+  app.get('/shield/assets/*', async (req, reply) => sendStatic(settings.assetsDir, (req.params as { '*': string })['*'], req, reply, 'public, max-age=2592000'));
+
+  // ---------- 网站图标 ----------
+  // 代理模式下，浏览器会向防护盾域名的根路径要 /favicon.ico（页面自己没声明图标的时候）。给它一个，免得控制台里多一条 404。
+  app.get('/favicon.ico', async (req, reply) => sendStatic(settings.clientDir, 'favicon.png', req, reply, 'public, max-age=86400'));
+  app.get('/favicon.png', async (req, reply) => sendStatic(settings.clientDir, 'favicon.png', req, reply, 'public, max-age=86400'));
+
+  // ---------- 看看防护盾眼里的自己 ----------
+  app.get('/cdn-cgi/trace', async (req, reply) => {
+    const visitor = visitorFromRequest({ headers: req.headers as HeaderMap, method: req.method, url: req.url ?? '/', socketAddress: req.raw.socket?.remoteAddress ?? null, trustedHops: settings.trustedHops });
+    reply.header('cache-control', 'no-store').type('text/plain; charset=utf-8');
+    return [`ip=${visitor.ip ?? 'unknown'}`, `prefix=${visitor.prefix ?? 'unknown'}`, `ja3=${visitor.ja3 ?? 'unknown'}`, `uag=${visitor.ua}`, `h=${req.headers.host ?? ''}`, `ts=${new Date().toISOString()}`, `shield=mshield`, ''].join('\n');
+  });
+
+  // ---------- 托管的挑战页 ----------
+  await app.register(hostedRoutes);
+
+  // ---------- 访客浏览器调用的接口 ----------
+  await app.register(publicApiRoutes);
+
+  // ---------- 整站代理 ----------
+  await app.register(async (proxyApp) => {
+    // 请求体原样转给源站：不解析、不缓冲、不改大小写。不带 parseAs 的写法拿到的是原始请求流。
+    proxyApp.removeAllContentTypeParsers();
+    proxyApp.addContentTypeParser('*', (_req, payload, done) => {
+      done(null, payload);
+    });
+    proxyApp.route({
+      url: '/s/:slug/*',
+      method: [...PROXY_METHODS],
+      schema: { params: ProxyParams },
+      bodyLimit: 64 * 1024 * 1024,
+      handler: async (req, reply) => handleProxy(svc, req, reply),
+    });
+    // 少了末尾斜杠的地址：补上再进来，这样页面里的相对链接才不会落到 /s/ 下面去。
+    proxyApp.route({
+      url: '/s/:slug',
+      method: [...PROXY_METHODS],
+      handler: async (req, reply) => reply.code(308).redirect(`/s/${encodeURIComponent((req.params as { slug: string }).slug)}/${req.raw.url?.includes('?') ? req.raw.url.slice(req.raw.url.indexOf('?')) : ''}`),
+    });
+  });
+};
+
+async function handleProxy(svc: ShieldServices, req: FastifyRequest, reply: FastifyReply): Promise<void> {
+  const { slug } = req.params as { slug: string };
+  const rt = await svc.store.bySlug(slug);
+  if (!rt) return reply.code(404).type('text/plain; charset=utf-8').send('M-Shield: 站点不存在或已下线。\n');
+  if (!rt.origin) return reply.code(503).type('text/plain; charset=utf-8').send('M-Shield: 这个站点还没有配置源站。\n');
+
+  // 原始地址去掉 /s/<slug> 前缀就是转给源站的部分。不能用它解码后的版本：查询串里的 %20 之类要原样保留。
+  const raw = req.raw.url ?? '/';
+  const cut = raw.indexOf('/', 4);
+  if (cut < 0) {
+    const q = raw.indexOf('?');
+    return reply.code(308).redirect(q >= 0 ? `${raw.slice(0, q)}/${raw.slice(q)}` : `${raw}/`);
+  }
+  const rest = raw.slice(cut);
+  const qi = rest.indexOf('?');
+  const rawPath = qi >= 0 ? rest.slice(0, qi) : rest;
+  const query = qi >= 0 ? rest.slice(qi + 1) : '';
+  const origin = new URL(rt.origin.url);
+  const pathWithQuery = `${rawPath}${query ? `?${query}` : ''}`;
+  const target: Target = { origin, rawPath, query, pathWithQuery, url: new URL(`${origin.origin}${pathWithQuery}`) };
+  if (!isForwardablePath(target.rawPath)) return reply.code(400).type('application/json; charset=utf-8').send(blockedBody('请求的路径不合法。'));
+
+  const visitor = visitorFromRequest({ headers: req.headers as HeaderMap, method: req.method, url: raw, socketAddress: req.raw.socket?.remoteAddress ?? null, trustedHops: svc.settings.trustedHops, path: target.rawPath, query: target.query });
+  const policy = rt.policy;
+
+  // 预检请求、关闭的站点、标了「跳过检查」的路径：不识别、不记录，直接回源。
+  const rule = req.method === 'OPTIONS' || policy.mode === 'off' ? null : matchPathRule(rt, visitor);
+  if (req.method === 'OPTIONS' || policy.mode === 'off' || rule?.action === 'bypass') return forward(svc, req, reply, rt, visitor, target, {});
+
+  const now = new Date();
+  const nowSec = Math.floor(now.getTime() / 1000);
+  const token = checkClearance(rt, visitor, req.cookies?.[CLEARANCE_COOKIE], nowSec);
+  const tokenOk = token?.result.ok === true;
+  const jti = token?.result.ok ? token.result.claims.jti : null;
+  const keys = rateKeys(visitor, jti);
+  let rate: JudgeOptions['rate'];
+  try {
+    const counts = await bumpRates(svc.db, rt.site.id, [keys.ip, keys.prefix, ...(keys.token ? [keys.token] : [])], now);
+    rate = { ip: counts[keys.ip] ?? 0, prefix: counts[keys.prefix] ?? 0, token: keys.token ? (counts[keys.token] ?? 0) : null };
+  } catch (err) {
+    // 限速表写不进去时跳过速率检查，其它信号照常。宁可少拦，不能让整站不可用。
+    req.log.error({ err }, 'rate counters unavailable, skipping rate checks');
+  }
+  const j = await judge(rt, visitor, { rate, token, rule, mode: policy.mode }, svc.deps);
+  const baseEvent = { mode: policy.mode, kind: 'request' as const, method: visitor.method, path: target.rawPath, hasToken: tokenOk, trace: makeTrace(j.stages, j.signals) };
+  const tokenReasons = tokenOk && j.reasons.length === 0 ? ['R_TOKEN_VALID'] : j.reasons;
+
+  if (policy.mode === 'observe') {
+    return forward(svc, req, reply, rt, visitor, target, { event: { ...baseEvent, action: 'pass', wouldAction: j.action === 'allow' ? 'pass' : j.action, reasons: j.reasons.length > 0 ? j.reasons : ['R_LOW_RISK'], score: j.score } });
+  }
+
+  switch (j.action) {
+    case 'pass':
+    case 'allow': {
+      // 快到期的令牌顺手换一个新的。身份不变，所以令牌预算不会因为续期而重置。
+      if (tokenOk && j.tokenClaims && shouldRenew(j.tokenClaims, nowSec, policy.token.ttlMinutes * 60)) {
+        const renewed = issueClearance(rt, visitor, j.tokenClaims.lvl, nowSec, { jti: j.tokenClaims.jti, orig: j.tokenClaims.orig ?? j.tokenClaims.iat });
+        reply.setCookie(CLEARANCE_COOKIE, renewed.token, { path: `/s/${rt.site.slug}`, httpOnly: true, sameSite: 'lax', secure: svc.settings.cookieSecure, maxAge: Math.max(1, renewed.expiresAt - nowSec) });
+      }
+      return forward(svc, req, reply, rt, visitor, target, { event: { ...baseEvent, action: j.action, reasons: tokenReasons, score: j.score }, level: j.tokenClaims?.lvl ?? null });
+    }
+    case 'silent':
+    case 'light':
+    case 'interactive': {
+      // 页面引用的图片、样式、脚本：令牌过期时页面上会有一堆破图。这类请求在风险很低时免验证放行，仍然计速率。
+      if (j.action === 'silent' && visitor.subresource) {
+        j.stages.push({ stage: 'challenge', verdict: 'skip', summary: '页面子资源，低风险，免验证放行' });
+        return forward(svc, req, reply, rt, visitor, target, { event: { ...baseEvent, action: 'pass', reasons: ['R_LOW_RISK'], score: j.score, trace: makeTrace(j.stages, j.signals) } });
+      }
+      const { step } = stepFromAction(rt, svc.deps, visitor, j, now);
+      const status = 403;
+      if (visitor.wantsHtml) {
+        reply.headers(pageHeaders()).type('text/html; charset=utf-8').code(status);
+        await reply.send(renderChallengePage({ sitekey: rt.site.site_key, step, appearance: policy.challenge.appearance, mode: 'proxy', api: '/shield/api/v1', returnMode: 'query', build: svc.settings.build }));
+      } else {
+        reply.code(status).send(challengeRequiredBody(rt, j.level));
+      }
+      svc.recorder.record(rt.site.id, visitor, { ...baseEvent, action: j.action, reasons: j.reasons, score: j.score, status });
+      return;
+    }
+    default: {
+      const status = 403;
+      const step = blockedStep(blockMessageFor(j.reasons), now);
+      if (visitor.wantsHtml) {
+        reply.headers({ ...pageHeaders(), 'retry-after': String(step.retryAfterSec) }).type('text/html; charset=utf-8').code(status);
+        await reply.send(renderChallengePage({ sitekey: rt.site.site_key, step, appearance: policy.challenge.appearance, mode: 'proxy', api: '/shield/api/v1', returnMode: 'query', build: svc.settings.build }));
+      } else {
+        reply.header('retry-after', String(step.retryAfterSec)).code(status).send(blockedBody(step.message, step.retryAfterSec));
+      }
+      svc.recorder.record(rt.site.id, visitor, { ...baseEvent, action: 'block', reasons: j.reasons, score: j.score, status });
+    }
+  }
+}
+
+function blockMessageFor(reasons: string[]): string {
+  if (reasons.includes('R_IP_BLOCKLIST') || reasons.includes('R_ASN_BLOCKLIST')) return MESSAGES.blocklisted;
+  if (reasons.includes('R_RATE_IP') || reasons.includes('R_RATE_PREFIX') || reasons.includes('R_TOKEN_BUDGET')) return MESSAGES.rateLimited;
+  if (reasons.includes('R_SCORE_BLOCK')) return MESSAGES.automation;
+  return MESSAGES.policy;
+}
+
+interface ForwardOptions {
+  event?: EventInput;
+  /** 通行令牌的验证等级，告诉源站这次请求是凭什么放进来的。 */
+  level?: string | null;
+}
+
+/** 回源并把响应流回去。有事件要记时，等响应传完再记，这样能带上状态码和字节数。 */
+async function forward(svc: ShieldServices, req: FastifyRequest, reply: FastifyReply, rt: NonNullable<Awaited<ReturnType<SiteStore['bySlug']>>>, visitor: ReturnType<typeof visitorFromRequest>, target: Target, opts: ForwardOptions): Promise<void> {
+  const { settings } = svc;
+  if (!rt.origin) return reply.code(503).type('text/plain; charset=utf-8').send('M-Shield: 这个站点还没有配置源站。\n');
+  const nowSec = Math.floor(Date.now() / 1000);
+  const body = req.body instanceof Readable ? req.body : null;
+  const headers = buildOriginHeaders(req, { origin: target.origin, originKey: rt.originKey, originKeyId: rt.origin.key_id, siteKey: rt.site.site_key, clientIp: visitor.ip, level: opts.level ?? null, pathWithQuery: target.pathWithQuery, now: nowSec });
+  let res;
+  try {
+    res = await requestOrigin(target.url, { method: req.method, headers, body, headersTimeoutMs: settings.originHeadersTimeoutMs, bodyIdleMs: settings.originBodyIdleMs });
+  } catch (err) {
+    // 访客自己断开的，不用再回什么。
+    if (err instanceof OriginError && err.kind === 'aborted') return;
+    const failed = sendOriginError(reply, err);
+    if (opts.event) svc.recorder.record(rt.site.id, visitor, { ...opts.event, status: failed.status, bytes: 0 });
+    return;
+  }
+  const status = res.statusCode ?? 502;
+  if (status === 101) {
+    // 不做 WebSocket 之类的协议升级。
+    res.destroy();
+    reply.header('cache-control', 'no-store').code(502).type('text/plain; charset=utf-8').send('M-Shield: 这个入口不支持协议升级。\n');
+    if (opts.event) svc.recorder.record(rt.site.id, visitor, { ...opts.event, status: 502, bytes: 0 });
+    return;
+  }
+  reply.code(status).headers(buildClientHeaders(res));
+  let bytes = Number(res.headers['content-length'] ?? 0) || 0;
+  let recorded = false;
+  const record = (): void => {
+    if (recorded || !opts.event) return;
+    recorded = true;
+    svc.recorder.record(rt.site.id, visitor, { ...opts.event, status, bytes });
+  };
+  if (req.method === 'HEAD') {
+    res.resume();
+    await reply.send();
+    record();
+    return;
+  }
+  if (opts.event && bytes === 0) res.on('data', (chunk: Buffer) => {
+    bytes += chunk.length;
+  });
+  res.on('end', record);
+  res.on('close', record);
+  await reply.send(res);
+}
+
+export type { PageConfig };

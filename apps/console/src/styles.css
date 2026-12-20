@@ -1,0 +1,195 @@
+:root {
+  color-scheme: light;
+  --page-bg: #f4f6fa;
+  --sider-bg: #ffffff;
+  --card-glow: rgba(59, 108, 246, 0.08);
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --page-bg: #0f1115;
+  --sider-bg: #15181e;
+  --card-glow: rgba(59, 108, 246, 0.16);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  min-height: 100%;
+}
+
+body {
+  background: var(--page-bg);
+  -webkit-font-smoothing: antialiased;
+}
+
+a {
+  color: inherit;
+}
+
+.mshield-page {
+  padding: 20px 24px 32px;
+  max-width: 1480px;
+  margin: 0 auto;
+}
+
+.mshield-page-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.mshield-page-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 28px;
+}
+
+.mshield-page-desc {
+  margin: 4px 0 0;
+  font-size: 13px;
+  opacity: 0.65;
+}
+
+.mshield-clickable {
+  cursor: pointer;
+  transition: box-shadow 0.2s ease, transform 0.2s ease;
+}
+
+.mshield-clickable:hover {
+  box-shadow: 0 6px 18px var(--card-glow);
+  transform: translateY(-1px);
+}
+
+.mshield-kpi-value {
+  font-size: 26px;
+  font-weight: 600;
+  line-height: 34px;
+  font-variant-numeric: tabular-nums;
+}
+
+.mshield-kpi-sub {
+  font-size: 12px;
+  opacity: 0.65;
+  margin-top: 4px;
+  min-height: 18px;
+}
+
+.mshield-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.mshield-pre {
+  margin: 0;
+  padding: 12px 14px;
+  max-height: 420px;
+  overflow: auto;
+  border-radius: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  background: rgba(127, 127, 127, 0.08);
+  white-space: pre;
+}
+
+.mshield-threshold-bar {
+  display: flex;
+  height: 10px;
+  border-radius: 6px;
+  overflow: hidden;
+  margin: 12px 0 6px;
+}
+
+.mshield-threshold-bar span {
+  height: 100%;
+  transition: width 0.2s ease;
+}
+
+.mshield-threshold-scale {
+  position: relative;
+  height: 18px;
+  font-size: 12px;
+  opacity: 0.6;
+}
+
+.mshield-threshold-scale span {
+  position: absolute;
+  transform: translateX(-50%);
+}
+
+.mshield-sider-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 99;
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.mshield-sticky-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  margin-top: 16px;
+  padding: 12px 16px;
+  border-radius: 10px;
+  background: var(--sider-bg);
+  box-shadow: 0 -6px 18px rgba(0, 0, 0, 0.08);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+/* 顶栏：副标题占满剩余空间并可截断；右侧一组整体不换行。 */
+.mshield-header-sub {
+  flex: 1 1 0;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mshield-header-right {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.mshield-account-email {
+  display: inline-block;
+}
+
+@media (max-width: 767px) {
+  .mshield-header {
+    padding: 0 8px;
+    gap: 8px;
+  }
+
+  /* 手机上顶栏放不下长文字：副标题不显示，账号只留头像。实测 375 宽度下不这样会被压成竖排。 */
+  .mshield-header-sub,
+  .mshield-account-email {
+    display: none;
+  }
+}
+
+@media (max-width: 768px) {
+  .mshield-page {
+    padding: 12px 12px 24px;
+  }
+
+  .mshield-kpi-value {
+    font-size: 22px;
+  }
+}

@@ -1,0 +1,127 @@
+import { claimsMobile, clientIpFromHeaders, shortHash } from '@mshield/shield-core';
+
+/** 请求头的统一表示：Fastify 的 req.headers 就是这个形状。 */
+export type HeaderMap = Record<string, string | string[] | undefined>;
+
+/** 边缘透传上来的 TLS 指纹所在的头。trae-deploy 用这个名字（2026-12-20 实测）。 */
+export const JA3_HEADER = 'x-bdssl-ja3';
+
+/**
+ * 一次请求里能直接看出来的访客信息。防护盾的三种入口（整站代理、嵌入式脚本、人机验证组件）
+ * 都先把请求整理成这个结构，后面的判定只认它。
+ */
+export interface Visitor {
+  ip: string | null;
+  /** 聚合网段：IPv4 /24、IPv6 /64。令牌绑定和限速都用它，比单个 IP 稳。 */
+  prefix: string | null;
+  ua: string;
+  uaHash: string;
+  /** TLS 指纹（JA3 的 MD5），没有就是 null。 */
+  ja3: string | null;
+  accept: string;
+  acceptLanguage: string | undefined;
+  secChUa: string | undefined;
+  secFetchMode: string | undefined;
+  method: string;
+  /** 路径，不含查询串，未解码。 */
+  rawPath: string;
+  /** 解码一次后的路径。解码失败时等于 rawPath。 */
+  path: string;
+  query: string;
+  /** 浏览器是不是想打开一个网页（而不是取图片、脚本或调接口）。 */
+  wantsHtml: boolean;
+  /** 像是页面引用的子资源：图片、样式、脚本、字体等。 */
+  subresource: boolean;
+  /** UA 声称是手机或平板。 */
+  mobile: boolean;
+}
+
+function one(headers: HeaderMap, name: string): string | undefined {
+  const value = headers[name];
+  if (Array.isArray(value)) return value[0];
+  return value;
+}
+
+/** 从请求头里取 TLS 指纹：只认 32 位十六进制，大小写统一。 */
+export function ja3FromHeaders(headers: HeaderMap): string | null {
+  const raw = one(headers, JA3_HEADER)?.trim().toLowerCase() ?? '';
+  const m = /^([0-9a-f]{32})/.exec(raw);
+  return m ? m[1]! : null;
+}
+
+export function decodePath(rawPath: string): string {
+  try {
+    return decodeURIComponent(rawPath);
+  } catch {
+    return rawPath;
+  }
+}
+
+/** 请求的是不是一个网页。浏览器打开页面时 Accept 里一定有 text/html。 */
+export function wantsHtml(accept: string | undefined): boolean {
+  if (!accept) return false;
+  return /text\/html|application\/xhtml\+xml/i.test(accept);
+}
+
+const SUBRESOURCE_DEST = new Set(['image', 'style', 'script', 'font', 'track', 'video', 'audio', 'embed', 'object', 'manifest', 'worker']);
+
+/**
+ * 像不像页面引用的子资源。看 Sec-Fetch-Dest（浏览器都会带）和 Accept。
+ * 这类请求即使没有通行令牌也放行，否则令牌过期时页面上会出现破图、样式丢失。
+ */
+export function isSubresource(headers: HeaderMap, method: string): boolean {
+  if (method !== 'GET' && method !== 'HEAD') return false;
+  const dest = one(headers, 'sec-fetch-dest')?.toLowerCase();
+  if (dest && SUBRESOURCE_DEST.has(dest)) return true;
+  if (!dest && one(headers, 'sec-fetch-mode')?.toLowerCase() === 'no-cors') return true;
+  const accept = one(headers, 'accept') ?? '';
+  if (!accept || accept.includes('text/html')) return false;
+  return /^image\/|text\/css|application\/(font-woff2?|javascript|x-javascript)|font\//i.test(accept.split(',')[0] ?? '');
+}
+
+export interface VisitorInit {
+  headers: HeaderMap;
+  method: string;
+  /** 原始 URL（含查询串），或者只有路径。 */
+  url: string;
+  socketAddress?: string | null;
+  /** 反向代理在访客真实 IP 右边固定追加的跳数。 */
+  trustedHops?: number;
+  /** 接口类入口没有「页面」的概念，直接给整理好的路径和查询串。 */
+  path?: string;
+  query?: string;
+}
+
+export function visitorFromRequest(init: VisitorInit): Visitor {
+  const { headers, method } = init;
+  const client = clientIpFromHeaders(headers, init.socketAddress ?? null, { trustedHops: init.trustedHops ?? 2 });
+  const ua = (one(headers, 'user-agent') ?? '').slice(0, 512);
+  const accept = one(headers, 'accept') ?? '';
+  let rawPath = init.path ?? '/';
+  let query = init.query ?? '';
+  if (init.path === undefined) {
+    const url = init.url || '/';
+    const q = url.indexOf('?');
+    rawPath = q >= 0 ? url.slice(0, q) : url;
+    query = q >= 0 ? url.slice(q + 1) : '';
+  }
+  if (!rawPath.startsWith('/')) rawPath = `/${rawPath}`;
+  return {
+    ip: client?.ip ?? null,
+    prefix: client?.prefix ?? null,
+    ua,
+    uaHash: shortHash(ua, 'ua'),
+    ja3: ja3FromHeaders(headers),
+    accept,
+    acceptLanguage: one(headers, 'accept-language'),
+    secChUa: one(headers, 'sec-ch-ua'),
+    secFetchMode: one(headers, 'sec-fetch-mode'),
+    method: method.toUpperCase(),
+    rawPath: rawPath.slice(0, 2048),
+    path: decodePath(rawPath).slice(0, 2048),
+    query: query.slice(0, 2048),
+    wantsHtml: wantsHtml(accept),
+    subresource: isSubresource(headers, method),
+    mobile: claimsMobile(ua),
+  };
+}

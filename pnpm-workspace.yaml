@@ -1,0 +1,10 @@
+packages:
+  - apps/*
+  - packages/*
+
+# pnpm 默认不执行依赖里的安装脚本，要在 allowBuilds 里逐个放行。
+# esbuild 的脚本只是校验本机二进制（tsx 和 vite 都依赖它）。
+# sharp 只在离线生成题目素材时用到，它的脚本是把预编译的二进制链接好。
+allowBuilds:
+  esbuild: true
+  sharp: true

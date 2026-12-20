@@ -1,0 +1,455 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import {
+  analyzeSliderTrail,
+  checkClickOrder,
+  checkSlider,
+  clientIpFromHeaders,
+  createPowChallenge,
+  DEFAULT_TOOL_JA3,
+  decide,
+  evaluateBehaviorSignals,
+  evaluateEnvSignals,
+  evaluateServerSignals,
+  issueToken,
+  leadingZeroBits,
+  levelSatisfies,
+  normalizeEnvReport,
+  powBinding,
+  reasonsFor,
+  seal,
+  shortHash,
+  sliderTolerance,
+  solvePow,
+  unseal,
+  verifyPowSolution,
+  verifyToken,
+  layoutClickCells,
+  type EnvReport,
+  type Signal,
+} from '../src';
+
+const KEY = 'test-server-key';
+const SECRET = 'site-secret-0123456789';
+
+describe('工作量证明', () => {
+  const binding = powBinding(KEY, '203.0.113.0/24', 'uah123');
+
+  it('签发、求解、验证', () => {
+    const token = createPowChallenge({ key: KEY, siteKey: 'sk_a', kind: 'silent', binding, bits: 8, ttlSec: 120 });
+    const counter = solvePow(token, 8);
+    assert.ok(counter !== null);
+    const result = verifyPowSolution({ token, counter: counter!, key: KEY, binding });
+    assert.equal(result.ok, true);
+    if (result.ok) assert.ok(result.bits >= 8);
+  });
+
+  it('难度不够、过期、绑定不符、签名被改、格式不对，都会被拒', () => {
+    const now = 1_800_000_000;
+    const token = createPowChallenge({ key: KEY, siteKey: 'sk_a', kind: 'silent', binding, bits: 8, ttlSec: 120, now, nonce: 'n1' });
+    assert.deepEqual(verifyPowSolution({ token, counter: '0', key: KEY, binding, now }), { ok: false, reason: 'difficulty' });
+    const counter = solvePow(token, 8)!;
+    assert.deepEqual(verifyPowSolution({ token, counter, key: KEY, binding, now: now + 121 }), { ok: false, reason: 'expired' });
+    assert.deepEqual(verifyPowSolution({ token, counter, key: KEY, binding: 'other', now }), { ok: false, reason: 'binding' });
+    assert.deepEqual(verifyPowSolution({ token, counter, key: 'wrong-key', binding, now }), { ok: false, reason: 'invalid' });
+    const [body, sig] = token.split('.');
+    const flipped = sig!.slice(0, -1) + (sig!.endsWith('0') ? '1' : '0');
+    assert.deepEqual(verifyPowSolution({ token: `${body}.${flipped}`, counter, key: KEY, binding, now }), { ok: false, reason: 'invalid' });
+    for (const bad of ['', 'abc', '-1', '1e9', '1.5', '99999999999999999999999999999999999999999', '0x10']) {
+      assert.deepEqual(verifyPowSolution({ token, counter: bad, key: KEY, binding, now }), { ok: false, reason: 'format' }, `计数器 ${JSON.stringify(bad)}`);
+    }
+  });
+
+  it('签发时间来自未来也拒绝；每次签发的编号不同', () => {
+    const token = createPowChallenge({ key: KEY, siteKey: 'sk_a', kind: 'silent', binding, bits: 4, ttlSec: 120, now: 1_800_000_000 });
+    const counter = solvePow(token, 4)!;
+    assert.deepEqual(verifyPowSolution({ token, counter, key: KEY, binding, now: 1_800_000_000 - 60 }), { ok: false, reason: 'expired' });
+    const a = createPowChallenge({ key: KEY, siteKey: 'sk_a', kind: 'silent', binding, bits: 4, ttlSec: 60 });
+    const b = createPowChallenge({ key: KEY, siteKey: 'sk_a', kind: 'silent', binding, bits: 4, ttlSec: 60 });
+    assert.notEqual(a, b);
+  });
+
+  it('前导零位数', () => {
+    assert.equal(leadingZeroBits(Buffer.from([0, 0, 0, 0])), 32);
+    assert.equal(leadingZeroBits(Buffer.from([0x0f, 0xff])), 4);
+    assert.equal(leadingZeroBits(Buffer.from([0x01])), 7);
+    assert.equal(leadingZeroBits(Buffer.from([0x80])), 0);
+    assert.equal(leadingZeroBits(Buffer.from([0xff, 0x00])), 0);
+  });
+});
+
+describe('令牌', () => {
+  const base = { secret: SECRET, siteKey: 'sk_a', ipPrefix: '198.51.100.0/24', uaHash: 'uah' } as const;
+
+  it('签出来的令牌能被同一个 secret 验证，等级和绑定都对得上', () => {
+    const { token, expiresAt } = issueToken({ ...base, type: 'clearance', level: 'interactive', ttlSec: 600, now: 1000, kind: 'slider' });
+    assert.equal(expiresAt, 1600);
+    const ok = verifyToken({ token, secret: SECRET, type: 'clearance', siteKey: 'sk_a', ipPrefix: '198.51.100.0/24', uaHash: 'uah', now: 1100 });
+    assert.equal(ok.ok, true);
+    if (ok.ok) {
+      assert.equal(ok.claims.lvl, 'interactive');
+      assert.equal(ok.claims.kind, 'slider');
+      assert.equal(ok.claims.iss, 'mshield');
+    }
+  });
+
+  it('secret 不对、过期、用途不对、站点不对、网段或 UA 不对，都验不过', () => {
+    const { token } = issueToken({ ...base, type: 'clearance', level: 'silent', ttlSec: 600, now: 1000 });
+    const check = (over: Partial<Parameters<typeof verifyToken>[0]>) => verifyToken({ token, secret: SECRET, type: 'clearance', siteKey: 'sk_a', ipPrefix: '198.51.100.0/24', uaHash: 'uah', now: 1100, ...over });
+    assert.deepEqual(check({ secret: 'other' }), { ok: false, reason: 'invalid' });
+    assert.deepEqual(check({ now: 1700 }), { ok: false, reason: 'expired' });
+    assert.deepEqual(check({ type: 'captcha' }), { ok: false, reason: 'type' });
+    assert.deepEqual(check({ siteKey: 'sk_b' }), { ok: false, reason: 'site' });
+    assert.deepEqual(check({ ipPrefix: '198.51.100.1/24' }), { ok: false, reason: 'binding' });
+    assert.deepEqual(check({ uaHash: 'other' }), { ok: false, reason: 'binding' });
+    assert.equal(check({ siteKey: null, ipPrefix: undefined, uaHash: undefined }).ok, true, '传 null 或 undefined 表示不核对');
+    assert.deepEqual(verifyToken({ token: 'a.b.c', secret: SECRET, type: 'clearance', siteKey: null, ipPrefix: undefined, uaHash: undefined }), { ok: false, reason: 'invalid' });
+    const [h, p, s] = token.split('.') as [string, string, string];
+    assert.equal(verifyToken({ token: `${h}.${p}${s}`, secret: SECRET, type: 'clearance', siteKey: null, ipPrefix: undefined, uaHash: undefined }).ok, false, '多带一个字符也不行');
+  });
+
+  it('令牌是标准的三段式，中间一段能直接解出来', () => {
+    const { token } = issueToken({ ...base, type: 'captcha', level: 'interactive', ttlSec: 300, now: 1000 });
+    const [h, p] = token.split('.');
+    assert.deepEqual(JSON.parse(Buffer.from(h!, 'base64url').toString()), { alg: 'HS256', typ: 'JWT' });
+    const claims = JSON.parse(Buffer.from(p!, 'base64url').toString());
+    assert.equal(claims.typ, 'captcha');
+    assert.equal(claims.sub, 'sk_a');
+    assert.equal(claims.exp, 1300);
+  });
+
+  it('等级比较', () => {
+    assert.equal(levelSatisfies('interactive', 'silent'), true);
+    assert.equal(levelSatisfies('silent', 'interactive'), false);
+    assert.equal(levelSatisfies('light', 'light'), true);
+  });
+
+  it('封装与解封：改过一个字符或换钥匙都解不开', () => {
+    const key = Buffer.alloc(32, 7);
+    const boxed = seal({ x: 321, y: 44 }, key);
+    assert.deepEqual(unseal(boxed, key), { x: 321, y: 44 });
+    assert.equal(unseal(boxed, Buffer.alloc(32, 8)), null);
+    assert.equal(unseal(boxed.slice(0, -2) + 'zz', key), null);
+    assert.equal(unseal('2.abc.def.ghi', key), null);
+    assert.equal(unseal('nope', key), null);
+    assert.notEqual(seal({ a: 1 }, key), seal({ a: 1 }, key), '每次封装的结果都不一样');
+  });
+});
+
+describe('访客 IP 解析', () => {
+  // 下面这些样本是 2026-12-20 在托管平台的探针上抓到的真实形态。
+  const hops = { 'x-real-ip': '150.139.140.77', 'x-envoy-external-address': '10.97.94.208' };
+
+  it('正常请求：取到访客，而不是 CDN 节点', () => {
+    const r = clientIpFromHeaders({ ...hops, 'x-forwarded-for': '144.52.13.196, 150.139.140.77,10.97.94.208' });
+    assert.deepEqual(r, { ip: '144.52.13.196', prefix: '144.52.13.0/24' });
+  });
+
+  it('客户端在最前面伪造了一个值', () => {
+    const r = clientIpFromHeaders({ ...hops, 'x-forwarded-for': '1.2.3.4, 144.52.13.196, 150.139.140.77,10.97.94.208' });
+    assert.equal(r?.ip, '144.52.13.196');
+  });
+
+  it('客户端伪造好几个值，其中还有内网地址和平台节点地址', () => {
+    const r = clientIpFromHeaders({ ...hops, 'x-forwarded-for': '8.8.8.8, 150.139.140.77, 10.0.0.1, 1.1.1.1, 144.52.13.196, 150.139.140.77,10.97.94.208' });
+    assert.equal(r?.ip, '144.52.13.196');
+  });
+
+  it('x-real-ip 单独看是 CDN 节点，不能当访客', () => {
+    assert.notEqual(clientIpFromHeaders({ ...hops, 'x-forwarded-for': '144.52.13.196, 150.139.140.77,10.97.94.208' })?.ip, hops['x-real-ip']);
+  });
+
+  it('IPv6 访客', () => {
+    const r = clientIpFromHeaders({ 'x-real-ip': '150.139.140.69', 'x-envoy-external-address': '10.97.94.210', 'x-forwarded-for': '240e:346:e44:5a00:257e:c9e5:59d9:8ad5, 150.139.140.69,10.97.94.210' });
+    assert.deepEqual(r, { ip: '240e:346:e44:5a00:257e:c9e5:59d9:8ad5', prefix: '240e:346:e44:5a00::/64' });
+  });
+
+  it('即使 x-real-ip 这个头缺失，也按「右边固定两跳」的结构跳过 CDN 节点', () => {
+    const r = clientIpFromHeaders({ 'x-forwarded-for': '144.52.13.196, 150.139.140.77,10.97.94.208' });
+    assert.equal(r?.ip, '144.52.13.196', '不能把 CDN 节点当成访客');
+  });
+
+  it('别的部署环境可以指定跳几跳；设为 0 表示最右边就是访客', () => {
+    const r = clientIpFromHeaders({ 'x-forwarded-for': '203.0.113.5' }, undefined, { trustedHops: 0 });
+    assert.equal(r?.ip, '203.0.113.5');
+    // 只有一两个值却要求跳两跳：认不出访客，返回 null，而不是乱取一个。
+    assert.equal(clientIpFromHeaders({ 'x-forwarded-for': '203.0.113.5' }), null);
+    assert.equal(clientIpFromHeaders({ 'x-forwarded-for': '203.0.113.5, 150.139.140.77' }), null);
+  });
+
+  it('没有 X-Forwarded-For 时退回到连接地址；连接地址也是内网就返回 null', () => {
+    assert.deepEqual(clientIpFromHeaders({ host: 'x' }, '203.0.113.9'), { ip: '203.0.113.9', prefix: '203.0.113.0/24' });
+    assert.equal(clientIpFromHeaders({ host: 'x' }, '10.0.0.5'), null);
+    assert.equal(clientIpFromHeaders({ host: 'x' }), null);
+    assert.equal(clientIpFromHeaders({ ...hops, 'x-forwarded-for': '150.139.140.77, 10.97.94.208' }), null, '全是平台自己的地址');
+    assert.equal(clientIpFromHeaders({ ...hops, 'x-forwarded-for': 'garbage, not-an-ip' }), null);
+  });
+
+  it('IPv4 映射的 IPv6 写法会被还原', () => {
+    assert.equal(clientIpFromHeaders({ ...hops, 'x-forwarded-for': '::ffff:203.0.113.7, 150.139.140.77,10.97.94.208' })?.ip, '203.0.113.7');
+  });
+});
+
+describe('服务端信号', () => {
+  const facts = (over: Partial<Parameters<typeof evaluateServerSignals>[0]> = {}) => ({
+    path: '/', query: '', ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    ja3: 'a8260549cc611185a94a7d75540e904f-browser-like', accept: 'text/html,application/xhtml+xml', acceptLanguage: 'zh-CN,zh;q=0.9', secChUa: '"Chromium";v="131"', secFetchMode: 'navigate', ...over,
+  });
+  const opts = (over: Partial<Parameters<typeof evaluateServerSignals>[1]> = {}) => ({ honeypotPaths: ['/.env', '/wp-login.php'], ja3Blocked: [...DEFAULT_TOOL_JA3], hasClearance: true, ...over });
+  const hit = (signals: Signal[], key: string) => signals.find((s) => s.key === key);
+
+  it('正常的浏览器请求不带令牌：只命中「没有令牌」', () => {
+    const s = evaluateServerSignals(facts(), opts({ hasClearance: false }));
+    assert.deepEqual(s.filter((x) => x.hit).map((x) => x.key), ['no_token']);
+    assert.deepEqual(evaluateServerSignals(facts(), opts()).filter((x) => x.hit), []);
+  });
+
+  it('蜜罐路径', () => {
+    for (const path of ['/.env', '/.ENV_BACKUP', '/wp-login.php?redirect_to=/']) assert.ok(hit(evaluateServerSignals(facts({ path }), opts()), 'honeypot')?.hit, path);
+    assert.equal(hit(evaluateServerSignals(facts({ path: '/blog/env-tips' }), opts()), 'honeypot')?.hit, false);
+  });
+
+  it('扫描器特征', () => {
+    for (const [path, query] of [['/a/../../etc/passwd', ''], ['/search', 'q=1%27%20union%20select%20*%20from%20users'], ['/x', 'cmd=;cat%20/etc/passwd'], ['/page', 't=%3Cscript%3Ealert(1)'], ['/read', 'f=php://input/']]) {
+      assert.ok(hit(evaluateServerSignals(facts({ path: path!, query: query! }), opts()), 'scanner')?.hit, `${path}?${query}`);
+    }
+    assert.equal(hit(evaluateServerSignals(facts({ path: '/search', query: 'q=select+shoes' }), opts()), 'scanner')?.hit, false, '普通的搜索词不该中');
+  });
+
+  it('程序库的 UA；冒充搜索引擎更可疑', () => {
+    for (const ua of ['curl/8.5.0', 'python-requests/2.32.3', 'Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/131.0.0.0', 'Go-http-client/2.0']) {
+      assert.ok(hit(evaluateServerSignals(facts({ ua }), opts()), 'ua.tool')?.hit, ua);
+    }
+    assert.equal(hit(evaluateServerSignals(facts({ ua: '' }), opts()), 'ua.tool')?.detail, 'UA 是 empty-ua');
+    const baidu = 'Mozilla/5.0 (compatible; Baiduspider/2.0; +http://www.baidu.com/search/spider.html)';
+    assert.equal(hit(evaluateServerSignals(facts({ ua: baidu }), opts()), 'ua.tool')?.hit, false, '搜索引擎蜘蛛不按程序库算');
+    assert.ok(hit(evaluateServerSignals(facts({ ua: baidu }), opts()), 'ua.fake_searchbot')?.hit, '没做反向 DNS 验证，按冒充处理');
+    assert.ok(hit(evaluateServerSignals(facts({ ua: baidu }), opts({ searchBotVerified: false })), 'ua.fake_searchbot')?.hit);
+    assert.equal(hit(evaluateServerSignals(facts({ ua: baidu }), opts({ searchBotVerified: true })), 'ua.fake_searchbot')?.hit, false);
+    assert.equal(hit(evaluateServerSignals(facts(), opts({ searchBotVerified: false })), 'ua.fake_searchbot')?.hit, false, '普通浏览器不受影响');
+  });
+
+  it('已知的程序 TLS 指纹', () => {
+    for (const ja3 of DEFAULT_TOOL_JA3) assert.ok(hit(evaluateServerSignals(facts({ ja3 }), opts()), 'ja3.tool')?.hit, ja3);
+    assert.equal(hit(evaluateServerSignals(facts({ ja3: 'deadbeef'.repeat(4) }), opts()), 'ja3.tool')?.hit, false);
+    assert.equal(hit(evaluateServerSignals(facts({ ja3: null }), opts()), 'ja3.tool')?.hit, false);
+  });
+
+  it('声称是浏览器，但请求头不像浏览器', () => {
+    assert.equal(hit(evaluateServerSignals(facts({ acceptLanguage: undefined }), opts()), 'headers.implausible')?.weight, 30);
+    assert.equal(hit(evaluateServerSignals(facts({ accept: undefined }), opts()), 'headers.implausible')?.weight, 35);
+    assert.equal(hit(evaluateServerSignals(facts({ secChUa: undefined }), opts()), 'headers.implausible')?.weight, 25);
+    assert.equal(hit(evaluateServerSignals(facts({ secFetchMode: undefined }), opts()), 'headers.implausible')?.weight, 30, '桌面 Chromium 一定带 Sec-Fetch 头');
+    assert.equal(hit(evaluateServerSignals(facts({ accept: undefined, acceptLanguage: undefined, secChUa: undefined, secFetchMode: undefined }), opts()), 'headers.implausible')?.weight, 35, '只按最重的一项计，不叠加');
+    // 浏览器里的 fetch() 默认就是 Accept: */*，调接口时都这样，不能因此扣分。
+    assert.equal(hit(evaluateServerSignals(facts({ accept: '*/*', secFetchMode: 'cors' }), opts()), 'headers.implausible')?.hit, false);
+    // 手机浏览器、微信里不一定有 Client Hints，也不能因此扣分。
+    assert.equal(hit(evaluateServerSignals(facts({ ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1', secChUa: undefined }), opts()), 'headers.implausible')?.hit, false);
+    assert.equal(hit(evaluateServerSignals(facts({ ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1', secChUa: undefined, secFetchMode: undefined }), opts()), 'headers.implausible')?.hit, false);
+    assert.equal(hit(evaluateServerSignals(facts({ ua: 'curl/8.5.0', accept: '*/*', acceptLanguage: undefined, secChUa: undefined, secFetchMode: undefined }), opts()), 'headers.implausible')?.hit, false, '已经按程序库计分，不重复扣');
+    // 填了个 Chrome 的 UA、但其它头还是 HTTP 库默认样子的脚本。
+    assert.equal(hit(evaluateServerSignals(facts({ accept: '*/*', acceptLanguage: undefined, secChUa: undefined, secFetchMode: undefined }), opts()), 'headers.implausible')?.weight, 30);
+  });
+
+  it('速率', () => {
+    const limits = { perIpPerMinute: 120, perTokenPerMinute: 240 };
+    assert.equal(evaluateServerSignals(facts(), opts({ rate: { ip: 10, prefix: 30, token: 20 }, limits })).some((s) => s.hit), false);
+    const over = evaluateServerSignals(facts(), opts({ rate: { ip: 121, prefix: 601, token: 241 }, limits }));
+    assert.deepEqual(over.filter((s) => s.hit).map((s) => s.key), ['rate.ip', 'rate.prefix', 'rate.token']);
+    const noToken = evaluateServerSignals(facts(), opts({ rate: { ip: 10, prefix: 10, token: null }, limits }));
+    assert.equal(hit(noToken, 'rate.token')?.hit, false);
+    assert.equal(evaluateServerSignals(facts(), opts()).some((s) => s.key.startsWith('rate.')), true, '没传速率时这几项也在列表里，只是不命中');
+  });
+});
+
+describe('客户端环境信号', () => {
+  const desktopChrome: EnvReport = {
+    ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', platform: 'Win32', languages: ['zh-CN', 'zh', 'en'],
+    plugins: 5, chrome: true, webdriver: false, cdp: false, screen: [1920, 1080], inner: [1903, 955], dpr: 1, touch: 0, webglRenderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)',
+    uaData: { platform: 'Windows', mobile: false }, worker: true, cookieEnabled: true,
+  };
+  const hits = (env: EnvReport | null, ua = desktopChrome.ua) => evaluateEnvSignals(env, ua).signals.filter((s) => s.hit).map((s) => s.key);
+  const with_ = (over: Partial<EnvReport>): EnvReport => ({ ...desktopChrome, ...over });
+
+  it('正常的桌面 Chrome、手机 Safari、安卓微信都不命中', () => {
+    assert.deepEqual(hits(desktopChrome), []);
+    const iphoneSafari: EnvReport = { ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1', platform: 'iPhone', languages: ['zh-CN'], plugins: 0, chrome: false, webdriver: false, cdp: false, screen: [390, 844], inner: [390, 664], dpr: 3, touch: 5, webglRenderer: 'Apple GPU', uaData: null, worker: true, cookieEnabled: true };
+    assert.deepEqual(hits(iphoneSafari, iphoneSafari.ua), []);
+    const wechat: EnvReport = { ua: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 MicroMessenger/8.0.50', platform: 'Linux armv8l', languages: ['zh-CN'], plugins: 0, chrome: false, webdriver: false, cdp: false, screen: [412, 915], inner: [412, 832], dpr: 2.6, touch: 5, webglRenderer: 'Adreno (TM) 740', uaData: { platform: 'Android', mobile: true }, worker: true, cookieEnabled: true };
+    assert.deepEqual(hits(wechat, wechat.ua), []);
+  });
+
+  it('自动化工具的痕迹', () => {
+    assert.deepEqual(hits(with_({ webdriver: true })), ['env.webdriver']);
+    assert.deepEqual(hits(with_({ cdp: true })), ['env.cdp']);
+    const headless = with_({ ua: 'Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/131.0.0.0', platform: 'Linux x86_64', plugins: 0, languages: [], webglRenderer: 'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)', chrome: true, uaData: { platform: 'Linux', mobile: false } });
+    assert.deepEqual(hits(headless, headless.ua), ['env.headless_ua', 'env.software_webgl', 'env.no_plugins_no_languages', 'env.no_languages']);
+    assert.deepEqual(hits(with_({ webglRenderer: 'llvmpipe (LLVM 15.0.7, 256 bits)' })), ['env.software_webgl']);
+  });
+
+  it('环境信息自相矛盾', () => {
+    assert.deepEqual(hits(with_({ platform: 'Linux x86_64' })), ['env.platform_mismatch']);
+    assert.deepEqual(hits(with_({ uaData: { platform: 'macOS', mobile: false } })), ['env.platform_mismatch']);
+    assert.deepEqual(hits(with_({ chrome: false })), ['env.chrome_missing']);
+    assert.deepEqual(hits(with_({ plugins: 0 })), [], '只是没有插件，桌面上不够可疑');
+    assert.deepEqual(hits(with_({ screen: [0, 0] })), ['env.zero_screen']);
+    assert.deepEqual(hits(with_({ dpr: 9 })), ['env.weird_dpr']);
+    const android = with_({ ua: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36', platform: 'Linux armv8l', plugins: 0, touch: 5, uaData: { platform: 'Android', mobile: true } });
+    assert.deepEqual(hits(android, android.ua), []);
+    assert.deepEqual(hits({ ...android, touch: 0 }, android.ua), ['env.mobile_without_touch']);
+    assert.deepEqual(hits(desktopChrome, 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15'), ['env.ua_mismatch']);
+  });
+
+  it('没有收到环境信息时给一个中等权重的信号', () => {
+    const r = evaluateEnvSignals(null, '');
+    assert.equal(r.allMissing, true);
+    assert.deepEqual(r.signals.filter((s) => s.hit).map((s) => s.key), ['env.missing']);
+  });
+
+  it('上报内容不合法时按缺省处理，不抛错', () => {
+    const env = normalizeEnvReport({ ua: 1, screen: 'big', plugins: 'many', languages: 'zh', touch: -5 });
+    assert.deepEqual(hits(env, ''), ['env.no_languages', 'env.zero_screen'], 'UA 是空的、窗口尺寸是 0，按缺省值照样能判出可疑');
+    assert.equal(env.plugins, -1);
+    assert.deepEqual(normalizeEnvReport(undefined).languages, []);
+    const noop = normalizeEnvReport(null);
+    const r = evaluateEnvSignals(noop, noop.ua);
+    assert.deepEqual(r.signals.filter((s) => s.hit).map((s) => s.key), ['env.no_languages', 'env.zero_screen'], '缺省报告（空 UA、零尺寸窗口）判为可疑');
+  });
+});
+
+describe('行为信号', () => {
+  const b = (over: Partial<Parameters<typeof evaluateBehaviorSignals>[0] & object>) => ({ mouse: 40, key: 2, touch: 0, scroll: 1, durationMs: 1200, visible: true, regular: false, ...over });
+  const hits = (behavior: Parameters<typeof evaluateBehaviorSignals>[0], opts: { touchDevice: boolean; interactive: boolean }) => evaluateBehaviorSignals(behavior, opts).filter((s) => s.hit).map((s) => s.key);
+
+  it('桌面设备上验证期间完全没有操作', () => {
+    assert.deepEqual(hits(b({ mouse: 0, key: 0, scroll: 0 }), { touchDevice: false, interactive: false }), ['behavior.none']);
+    assert.deepEqual(hits(b({ mouse: 0, key: 0, scroll: 0 }), { touchDevice: true, interactive: false }), [], '触屏设备上没有鼠标是正常的');
+    assert.deepEqual(hits(b({ mouse: 0, key: 0, scroll: 0, visible: false }), { touchDevice: false, interactive: false }), [], '后台标签页不算');
+    assert.deepEqual(hits(b({ mouse: 0, key: 0, scroll: 0 }), { touchDevice: false, interactive: true }), ['behavior.none'], '交互题里也记录，但权重是 0');
+    assert.equal(evaluateBehaviorSignals(b({ mouse: 0, key: 0, scroll: 0 }), { touchDevice: false, interactive: true }).find((s) => s.key === 'behavior.none')?.weight, 0);
+  });
+
+  it('合成的事件', () => {
+    assert.deepEqual(hits(b({ regular: true }), { touchDevice: false, interactive: false }), ['behavior.synthetic']);
+    assert.deepEqual(hits(null, { touchDevice: false, interactive: false }), ['behavior.missing']);
+  });
+});
+
+describe('滑块轨迹', () => {
+  const linear: [number, number, number][] = Array.from({ length: 25 }, (_, i) => [i * 16, Math.round(i * 6.2), 0]);
+  const human: [number, number, number][] = [];
+  {
+    const xs = [0, 1, 3, 7, 13, 22, 34, 49, 67, 88, 112, 138, 160, 152, 149, 151, 150];
+    const ts = [0, 18, 41, 59, 86, 104, 131, 160, 188, 214, 246, 273, 301, 335, 371, 420, 486];
+    const ys = [0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 5, 6, 6, 6, 6, 6];
+    for (let i = 0; i < xs.length; i += 1) human.push([ts[i]!, xs[i]!, ys[i]!]);
+  }
+
+  it('真人样的轨迹通过：变速、回拉、纵向抖动、间隔不均', () => {
+    const r = analyzeSliderTrail(human, { touch: false, moved: 150 });
+    assert.equal(r.human, true, r.reasons.join('；'));
+    assert.equal(r.samples, human.length);
+  });
+
+  it('匀速直线不通过，并说明原因', () => {
+    const r = analyzeSliderTrail(linear, { touch: false, moved: 148 });
+    assert.equal(r.human, false);
+    assert.ok(r.reasons.some((x) => x.includes('均匀')), r.reasons.join('；'));
+    assert.ok(r.reasons.some((x) => x.includes('抖动')), r.reasons.join('；'));
+  });
+
+  it('点太少、太快、太慢、几乎没动', () => {
+    assert.ok(analyzeSliderTrail(human.slice(0, 4), { touch: false, moved: 10 }).reasons.includes('轨迹点太少'));
+    const fast: [number, number, number][] = human.map(([t, x, y]) => [Math.round(t / 10), x, y]);
+    assert.ok(analyzeSliderTrail(fast, { touch: false, moved: 150 }).reasons.some((x) => x.includes('太快')));
+    const slow: [number, number, number][] = human.map(([t, x, y]) => [t * 100, x, y]);
+    assert.ok(analyzeSliderTrail(slow, { touch: false, moved: 150 }).reasons.some((x) => x.includes('太慢')));
+    assert.ok(analyzeSliderTrail(human, { touch: false, moved: 1 }).reasons.includes('几乎没有移动'));
+  });
+
+  it('触屏设备不查纵向抖动', () => {
+    const flat = human.map(([t, x]) => [t, x, 0] as [number, number, number]);
+    assert.equal(analyzeSliderTrail(flat, { touch: true, moved: 150 }).human, true);
+    assert.equal(analyzeSliderTrail(flat, { touch: false, moved: 150 }).human, false);
+  });
+});
+
+describe('交互题目判分', () => {
+  it('滑块容差', () => {
+    assert.equal(sliderTolerance(300), 8);
+    assert.equal(sliderTolerance(40), 6);
+    assert.equal(checkSlider(151, 150, 520), true);
+    assert.equal(checkSlider(163, 150, 520), true, '刚好在容差边上');
+    assert.equal(checkSlider(164, 150, 520), false);
+    assert.equal(checkSlider(NaN, 150, 520), false);
+  });
+
+  it('点字顺序必须完全一致', () => {
+    assert.equal(checkClickOrder(['a', 'b', 'c'], ['a', 'b', 'c']), true);
+    assert.equal(checkClickOrder(['b', 'a', 'c'], ['a', 'b', 'c']), false);
+    assert.equal(checkClickOrder(['a', 'b'], ['a', 'b', 'c']), false);
+  });
+
+  it('点字摆法：位置在范围内、顺序被打乱', () => {
+    let seed = 7;
+    const random = () => ((seed = (seed * 9301 + 49297) % 233280) / 233280);
+    const items = Array.from({ length: 6 }, (_, i) => ({ id: `g${i}`, img: `/g/${i}.png` }));
+    const cells = layoutClickCells(items, { width: 300, height:200, cell: 80, cols: 3, random });
+    assert.equal(cells.length, 6);
+    assert.deepEqual(cells.map((c) => c.id).sort(), ['g0', 'g1', 'g2', 'g3', 'g4', 'g5']);
+    assert.notDeepEqual(cells.map((c) => c.id), items.map((c) => c.id));
+    for (const c of cells) {
+      assert.ok(c.x >= 0 && c.x + 80 <= 300, `x=${c.x}`);
+      assert.ok(c.y >= 0 && c.y + 80 <= 200, `y=${c.y}`);
+      assert.ok(Math.abs(c.r) <= 25);
+    }
+  });
+});
+
+describe('处置决策', () => {
+  const thresholds = { silent: 20, light: 40, interactive: 65, block: 90 };
+  const sig = (key: string, weight: number, hit = true): Signal => ({ key, weight, hit });
+  const none: Signal[] = [sig('env.webdriver', 70, false)];
+
+  it('名单和路径规则的硬性结论优先', () => {
+    assert.deepEqual(decide({ signals: none, thresholds, minLevel: null, clearance: null, hard: { action: 'block', reason: 'R_IP_BLOCKLIST' } }), { action: 'block', score: 0, reasons: ['R_IP_BLOCKLIST'], level: null });
+    assert.deepEqual(decide({ signals: [sig('honeypot', 100)], thresholds, minLevel: null, clearance: null, hard: { action: 'allow', reason: 'R_ALLOW_LISTED' } }), { action: 'allow', score: 100, reasons: ['R_ALLOW_LISTED'], level: null });
+  });
+
+  it('没有令牌的访客至少要做无感验证；有令牌且干净则直接放行', () => {
+    assert.equal(decide({ signals: none, thresholds, minLevel: null, clearance: null }).action, 'silent');
+    assert.deepEqual(decide({ signals: none, thresholds, minLevel: null, clearance: { level: 'silent' } }), { action: 'pass', score: 0, reasons: [], level: null });
+  });
+
+  it('风险分落进哪个区间就做哪种处置', () => {
+    const at = (weight: number, clearance: { level: 'silent' | 'light' | 'interactive' } | null = { level: 'silent' }) => decide({ signals: [sig('env.cdp', weight)], thresholds, minLevel: null, clearance });
+    assert.equal(at(19).action, 'pass');
+    assert.equal(at(20).action, 'silent');
+    assert.equal(at(40).action, 'light');
+    assert.equal(at(65).action, 'interactive');
+    assert.equal(at(90).action, 'block');
+    assert.deepEqual(at(95).reasons, ['R_AUTOMATION_ARTIFACT', 'R_SCORE_BLOCK']);
+  });
+
+  it('要求的验证等级不够时升级', () => {
+    const d = decide({ signals: none, thresholds, minLevel: 'interactive', clearance: { level: 'silent' } });
+    assert.equal(d.action, 'interactive');
+    assert.deepEqual(d.reasons, ['R_SENSITIVE_PATH']);
+    assert.equal(decide({ signals: none, thresholds, minLevel: 'interactive', clearance: { level: 'interactive' } }).action, 'pass', '已经做过交互验证，不用再做');
+    assert.equal(decide({ signals: none, thresholds, minLevel: 'interactive', clearance: { level: 'light' } }).action, 'interactive');
+    assert.equal(decide({ signals: none, thresholds, minLevel: 'light', clearance: null }).action, 'light');
+    assert.equal(decide({ signals: [sig('env.cdp', 45)], thresholds, minLevel: 'silent', clearance: null }).action, 'light', '已有的处置更高时不降级');
+  });
+
+  it('风险分超过拒绝阈值时，即使名单放行以外的情况也拒绝', () => {
+    assert.equal(decide({ signals: [sig('ja3.tool', 60), sig('ua.tool', 55)], thresholds, minLevel: null, clearance: { level: 'interactive' } }).action, 'block');
+  });
+
+  it('原因码：只取命中且权重大于 0 的，去重，保持顺序', () => {
+    const signals = [sig('env.webdriver', 70), sig('env.cdp', 45), sig('env.missing', 30, false), sig('behavior.none', 0), sig('pow.invalid', 50), sig('unknown.key', 10)];
+    assert.deepEqual(reasonsFor(signals, ['R_OBSERVE', 'R_AUTOMATION_ARTIFACT']), ['R_AUTOMATION_ARTIFACT', 'R_POW_INVALID', 'R_LOW_RISK', 'R_OBSERVE']);
+    assert.deepEqual(reasonsFor([]), []);
+    assert.equal(shortHash('abc'), shortHash('abc'));
+    assert.notEqual(shortHash('abc'), shortHash('abd'));
+  });
+});

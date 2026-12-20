@@ -1,0 +1,111 @@
+import { Button, Input, Popconfirm, Select, Space, Table, Tag, Tooltip } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
+import { DeleteOutlined, PlusOutlined } from '@ant-design/icons';
+import type { PathMatch, PathRule, PathRuleAction } from '@mshield/protocol';
+
+const MATCH_TYPES: { value: PathMatch['type']; label: string; placeholder: string }[] = [
+  { value: 'prefix', label: '前缀', placeholder: '/api/' },
+  { value: 'exact', label: '完全等于', placeholder: '/healthz' },
+  { value: 'regex', label: '正则', placeholder: '^/admin/.*$' },
+];
+
+const ACTION_META: Record<PathRuleAction, { label: string; color: string; hint: string }> = {
+  allow: { label: '不挑战', color: 'success', hint: '不挑战也不拒绝，但仍计入速率。' },
+  light: { label: '至少轻量挑战', color: 'warning', hint: '至少要做轻量挑战，风险更高时升级。' },
+  interactive: { label: '至少交互验证', color: 'purple', hint: '至少要做滑块或点字。适合登录、下单这类接口。' },
+  block: { label: '拒绝', color: 'error', hint: '命中就直接拒绝。' },
+  bypass: { label: '完全跳过', color: 'default', hint: '跳过识别、限速和记录。用于健康检查、回调地址。' },
+};
+
+/** 路径规则表。每行直接改，改动实时反映到草稿里。 */
+export function PathRulesEditor({ rules, onChange }: { rules: readonly PathRule[]; onChange: (next: PathRule[]) => void }) {
+  const update = (index: number, patch: Partial<PathRule>) => onChange(rules.map((r, i) => (i === index ? { ...r, ...patch } : r)));
+
+  const columns: ColumnsType<PathRule> = [
+    {
+      title: '匹配方式',
+      dataIndex: ['match', 'type'],
+      width: 132,
+      render: (_, r, index) => (
+        <Select
+          size="small"
+          value={r.match.type}
+          options={MATCH_TYPES.map((m) => ({ value: m.value, label: m.label }))}
+          onChange={(type: PathMatch['type']) =>
+            update(index, { match: { type, value: type === 'prefix' && !r.match.value.startsWith('/') ? `/${r.match.value}` : r.match.value } })
+          }
+          style={{ width: '100%' }}
+          aria-label="匹配方式"
+        />
+      ),
+    },
+    {
+      title: '路径',
+      dataIndex: ['match', 'value'],
+      render: (_, r, index) => (
+        <Input
+          size="small"
+          className="mshield-mono"
+          value={r.match.value}
+          placeholder={MATCH_TYPES.find((m) => m.value === r.match.type)?.placeholder}
+          onChange={(e) => update(index, { match: { type: r.match.type, value: e.target.value } })}
+          status={r.match.value.trim() === '' ? 'error' : undefined}
+          aria-label="路径"
+        />
+      ),
+    },
+    {
+      title: '动作',
+      dataIndex: 'action',
+      width: 156,
+      render: (_, r, index) => (
+        <Select
+          size="small"
+          value={r.action}
+          options={(Object.keys(ACTION_META) as PathRuleAction[]).map((a) => ({ value: a, label: <Tooltip title={ACTION_META[a].hint}>{ACTION_META[a].label}</Tooltip> }))}
+          onChange={(action: PathRuleAction) => update(index, { action })}
+          style={{ width: '100%' }}
+          aria-label="动作"
+        />
+      ),
+    },
+    {
+      title: '备注',
+      dataIndex: 'note',
+      width: 200,
+      render: (_, r, index) => <Input size="small" value={r.note ?? ''} maxLength={200} placeholder="可选" onChange={(e) => update(index, { note: e.target.value })} aria-label="备注" />,
+    },
+    {
+      title: '',
+      key: 'delete',
+      width: 48,
+      render: (_, __, index) => (
+        <Popconfirm title="删除这条规则？" okText="删除" cancelText="取消" okButtonProps={{ danger: true }} onConfirm={() => onChange(rules.filter((_, i) => i !== index))}>
+          <Button size="small" type="text" danger icon={<DeleteOutlined />} aria-label="删除规则" />
+        </Popconfirm>
+      ),
+    },
+  ];
+
+  return (
+    <>
+      <Table<PathRule> rowKey="id" size="small" columns={columns} dataSource={[...rules]} pagination={false} scroll={{ x: 620 }} locale={{ emptyText: '没有路径规则。所有路径按阈值统一处置。' }} />
+      <Space style={{ marginTop: 12 }} wrap>
+        <Button
+          size="small"
+          icon={<PlusOutlined />}
+          onClick={() => onChange([...rules, { id: `r_${Date.now().toString(36)}`, match: { type: 'prefix', value: '/' }, action: 'bypass' }])}
+        >
+          添加规则
+        </Button>
+        <Space size={4} wrap>
+          {(Object.keys(ACTION_META) as PathRuleAction[]).map((a) => (
+            <Tag key={a} color={ACTION_META[a].color} bordered={false} style={{ marginInlineEnd: 0 }}>
+              {ACTION_META[a].label}
+            </Tag>
+          ))}
+        </Space>
+      </Space>
+    </>
+  );
+}

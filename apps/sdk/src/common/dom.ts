@@ -1,0 +1,86 @@
+/** 一点 DOM 工具。所有样式都带 ms- 前缀，选择器只用 class，不碰宿主页面的元素。 */
+
+export function h<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Record<string, string | boolean | undefined> = {}, ...children: Array<Node | string | null | undefined>): HTMLElementTagNameMap[K] {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === false) continue;
+    if (k === 'class') el.className = String(v);
+    else if (k === 'style') el.setAttribute('style', String(v));
+    else if (k === 'text') el.textContent = String(v);
+    else el.setAttribute(k, String(v));
+  }
+  for (const child of children) {
+    if (child === null || child === undefined) continue;
+    el.append(typeof child === 'string' ? document.createTextNode(child) : child);
+  }
+  return el;
+}
+
+let styleInjected = false;
+
+/** 把组件样式放进页面一次。 */
+export function injectStyles(): void {
+  if (styleInjected || typeof document === 'undefined') return;
+  styleInjected = true;
+  const style = document.createElement('style');
+  style.setAttribute('data-mshield', 'styles');
+  style.textContent = CSS;
+  (document.head ?? document.documentElement).append(style);
+}
+
+export const BRAND = '#3b6cf6';
+
+export const CSS = `
+/* 宿主页面常有 button{width:100%}、img{max-width:100%} 这类全局样式，会渗进组件。这里把组件用到的元素逐个还原成浏览器默认值，再套组件自己的样式。 */
+.ms-captcha button,.ms-overlay button,.ms-puzzle button{all:revert;flex:0 0 auto;width:auto;height:auto;min-width:0;margin:0;padding:2px 4px;border:0;background:none;border-radius:0;color:${BRAND};cursor:pointer;font:13px/1.4 inherit;font-family:inherit;text-align:left;letter-spacing:normal;text-transform:none;box-shadow:none;float:none;position:static;opacity:1;visibility:visible}
+.ms-captcha b,.ms-overlay b,.ms-puzzle b{all:revert;font-weight:600;font-size:inherit;color:inherit;line-height:1.4;flex:0 0 auto;white-space:nowrap}
+.ms-captcha img,.ms-overlay img,.ms-puzzle img{max-width:none;min-width:0;margin:0;padding:0;border:0;border-radius:0;float:none;background:none;box-shadow:none;filter:none;opacity:1}
+.ms-captcha div,.ms-captcha span,.ms-overlay div,.ms-overlay span,.ms-puzzle div,.ms-puzzle span{line-height:normal}
+.ms-captcha input{all:revert}
+.ms-captcha{position:relative;display:block;width:100%;max-width:400px;min-height:78px;background:#fff;border:1px solid #e0e0e0;border-radius:6px;box-shadow:0 0 4px rgba(0,0,0,.06);font:14px/1.4 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Segoe UI",Roboto,sans-serif;color:#232323;box-sizing:border-box;user-select:none}
+.ms-captcha *{box-sizing:border-box}
+.ms-captcha-row{display:flex;align-items:center;gap:14px;padding:0 16px;min-height:78px;cursor:pointer}
+.ms-captcha-box{width:26px;height:26px;border:2px solid #c7c7c7;border-radius:3px;background:#fafafa;display:flex;align-items:center;justify-content:center;flex:none;transition:border-color .15s}
+.ms-captcha-row:hover .ms-captcha-box{border-color:#9a9a9a}
+.ms-captcha.is-running .ms-captcha-box{border-color:${BRAND}}
+.ms-captcha.is-done .ms-captcha-box{border-color:#16a34a;background:#16a34a}
+.ms-captcha-text{flex:1;font-size:15px}
+.ms-captcha-sub{font-size:12px;color:#767676;margin-top:2px}
+.ms-captcha-logo{font-size:11px;color:#9a9a9a;text-align:right;line-height:1.3;flex:none}
+.ms-captcha-logo b{display:block;font-size:12px;color:#555}
+.ms-check{width:14px;height:8px;border-left:3px solid #fff;border-bottom:3px solid #fff;transform:rotate(-45deg) translate(1px,-1px)}
+.ms-spin{width:18px;height:18px;border-radius:50%;border:2px solid #e57373;border-top-color:transparent;animation:ms-spin .8s linear infinite}
+@keyframes ms-spin{to{transform:rotate(360deg)}}
+.ms-pop{position:absolute;left:0;right:0;top:calc(100% + 8px);z-index:2147483645;background:#fff;border:1px solid #e0e0e0;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.18);padding:12px;font-size:14px}
+.ms-pop-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;color:#333}
+.ms-pop-head b{font-weight:600}
+.ms-pop-head button{border:0;background:none;color:${BRAND};cursor:pointer;font-size:13px;padding:2px 4px}
+.ms-shake{animation:ms-shake .4s}
+@keyframes ms-shake{0%,100%{transform:translateX(0)}20%,60%{transform:translateX(-6px)}40%,80%{transform:translateX(6px)}}
+.ms-slider{position:relative;border-radius:6px;overflow:hidden;touch-action:none;background:#eee}
+.ms-slider img{display:block;width:100%;height:auto;pointer-events:none;-webkit-user-drag:none}
+.ms-piece{position:absolute;top:0;left:0;cursor:grab;-webkit-user-drag:none;filter:drop-shadow(0 2px 3px rgba(0,0,0,.45))}
+.ms-piece:active{cursor:grabbing}
+.ms-track{position:relative;height:36px;margin-top:10px;border-radius:18px;background:#e9edf3}
+.ms-thumb{position:absolute;top:0;left:0;width:36px;height:36px;border-radius:50%;background:#fff;border:1px solid #d9d9d9;box-shadow:0 1px 3px rgba(0,0,0,.2);display:flex;align-items:center;justify-content:center;cursor:grab;color:#888;font-size:12px;user-select:none;touch-action:none}
+.ms-thumb:active{cursor:grabbing}
+.ms-track.is-done .ms-thumb{background:#16a34a;border-color:#16a34a;color:#fff}
+.ms-hint{margin-top:6px;font-size:12px;color:#767676;text-align:center}
+.ms-grid{position:relative;background:#f7f8fa;border-radius:6px;overflow:hidden}
+.ms-cell{position:absolute;cursor:pointer;border-radius:8px;transition:transform .08s,box-shadow .08s}
+.ms-cell img{display:block;width:100%;height:100%;border-radius:8px;pointer-events:none;-webkit-user-drag:none}
+.ms-cell:hover{transform:scale(1.06)}
+.ms-cell.is-picked{box-shadow:0 0 0 3px ${BRAND}}
+.ms-cell.is-picked::after{content:attr(data-n);position:absolute;right:-6px;top:-6px;width:20px;height:20px;border-radius:50%;background:${BRAND};color:#fff;font-size:12px;display:flex;align-items:center;justify-content:center}
+.ms-prompt{display:flex;align-items:center;gap:6px;margin-bottom:10px;flex-wrap:wrap}
+.ms-prompt span{display:inline-flex;align-items:center;justify-content:center;min-width:28px;height:28px;padding:0 6px;border-radius:6px;background:#eef2ff;color:#3730a3;font-weight:600;font-size:15px}
+.ms-overlay{position:fixed;inset:0;z-index:2147483646;background:rgba(10,12,16,.55);display:flex;align-items:center;justify-content:center;padding:16px}
+.ms-overlay-card{width:100%;max-width:400px;background:#fff;color:#1a1d23;border-radius:16px;padding:24px 20px 16px;box-shadow:0 20px 50px rgba(0,0,0,.3);font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Segoe UI",Roboto,sans-serif}
+.ms-overlay-card h2{font-size:18px;margin:0 0 6px}
+.ms-overlay-card p{margin:0 0 12px;color:#666}
+.ms-overlay-card .ms-hint{text-align:left}
+.ms-msg{padding:10px 12px;border-radius:8px;background:#fef2f2;color:#b91c1c;font-size:13px}
+.ms-msg.is-ok{background:#ecfdf5;color:#047857}
+.ms-btn{display:inline-block;margin-top:10px;padding:7px 14px;border-radius:8px;border:0;background:${BRAND};color:#fff;font-size:14px;cursor:pointer}
+.ms-btn:disabled{opacity:.6;cursor:default}
+`;

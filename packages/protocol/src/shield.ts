@@ -1,0 +1,219 @@
+import { Type, type Static } from '@sinclair/typebox';
+import { SiteKey } from './sites';
+
+/**
+ * 人机验证组件和嵌入式防护盾对外的接口约定。
+ * 这些接口由访客的浏览器直接调用，跨域，不带 Cookie，靠 siteKey 识别站点，靠限速和防重放防滥用。
+ */
+
+export const TrailPointSchema = Type.Array(Type.Number(), { minItems: 2, maxItems: 4 });
+/** 轨迹：[[毫秒, x, y], …]。 */
+export const TrailSchema = Type.Array(TrailPointSchema, { maxItems: 600 });
+
+/** 滑块题在客户端需要的素材。缺口的位置不在里面，封在 challengeId 对应的服务端记录里。 */
+export const SliderPuzzleSchema = Type.Object(
+  {
+    bgUrl: Type.String(),
+    pieceUrl: Type.String(),
+    /** 背景图的原始尺寸和拼块尺寸，单位像素。客户端按显示宽度等比缩放。 */
+    bw: Type.Integer(),
+    bh: Type.Integer(),
+    pw: Type.Integer(),
+    ph: Type.Integer(),
+    pieceY: Type.Integer(),
+  },
+  { additionalProperties: false },
+);
+export type SliderPuzzle = Static<typeof SliderPuzzleSchema>;
+
+export const ClickCellSchema = Type.Object(
+  {
+    /** 字形图片的不透明编号。客户端看不出它对应哪个字。 */
+    id: Type.String(),
+    img: Type.String(),
+    x: Type.Integer(),
+    y: Type.Integer(),
+    /** 旋转角度。 */
+    r: Type.Integer(),
+  },
+  { additionalProperties: false },
+);
+export type ClickCell = Static<typeof ClickCellSchema>;
+
+export const ClickTextPuzzleSchema = Type.Object(
+  {
+    /** 要按顺序点击的字，直接以文字给出。 */
+    prompt: Type.Array(Type.String(), { minItems: 2, maxItems: 5 }),
+    cells: Type.Array(ClickCellSchema, { minItems: 3, maxItems: 12 }),
+    width: Type.Integer(),
+    height: Type.Integer(),
+    cell: Type.Integer(),
+  },
+  { additionalProperties: false },
+);
+export type ClickTextPuzzle = Static<typeof ClickTextPuzzleSchema>;
+
+export const CaptchaKindSchema = Type.Union([Type.Literal('slider'), Type.Literal('click-text')]);
+export type CaptchaKind = Static<typeof CaptchaKindSchema>;
+
+export const ChallengeKindParam = Type.Union([Type.Literal('auto'), CaptchaKindSchema]);
+export type ChallengeKindParam = Static<typeof ChallengeKindParam>;
+
+/** 一道交互题。challengeId 是服务端封好的不透明串，带着题目的答案和有效期。 */
+export const CaptchaChallengeSchema = Type.Object(
+  {
+    challengeId: Type.String(),
+    kind: CaptchaKindSchema,
+    slider: Type.Optional(SliderPuzzleSchema),
+    clickText: Type.Optional(ClickTextPuzzleSchema),
+  },
+  { additionalProperties: false },
+);
+export type CaptchaChallenge = Static<typeof CaptchaChallengeSchema>;
+
+/** 请求一道人机验证题。 */
+export const CaptchaChallengeBody = Type.Object(
+  {
+    sitekey: SiteKey,
+    /** auto：按站点策略；也可以指定 slider 或 click-text。 */
+    kind: Type.Optional(ChallengeKindParam),
+    env: Type.Optional(Type.Unknown()),
+  },
+  { additionalProperties: false },
+);
+
+/** 提交答案。trail 只在滑块题里有。env 和 behavior 是脚本采集的环境和行为记录。 */
+export const CaptchaVerifyBody = Type.Object(
+  {
+    sitekey: SiteKey,
+    challengeId: Type.String({ minLength: 8, maxLength: 4096 }),
+    /** 滑块题：落点的 x（按背景图原始宽度）。点字题：按点击顺序的图片编号。 */
+    answer: Type.Unknown(),
+    trail: Type.Optional(TrailSchema),
+    env: Type.Optional(Type.Unknown()),
+    behavior: Type.Optional(Type.Unknown()),
+    /** 滑块是用鼠标还是手指拖的。 */
+    touch: Type.Optional(Type.Boolean()),
+    /** 滑块是用键盘（方向键）移过去的。这时没有轨迹可查。 */
+    keyboard: Type.Optional(Type.Boolean()),
+  },
+  { additionalProperties: false },
+);
+
+export const CaptchaErrorCodeSchema = Type.Union([
+  Type.Literal('invalid'),
+  Type.Literal('expired'),
+  Type.Literal('wrong-answer'),
+  Type.Literal('unhuman'),
+  Type.Literal('rate-limited'),
+  Type.Literal('blocked'),
+  Type.Literal('site-disabled'),
+]);
+
+export const CaptchaVerifyResultSchema = Type.Object(
+  {
+    success: Type.Boolean(),
+    /** 验证通过后的凭证，放进表单，网站后端校验它。 */
+    token: Type.Optional(Type.String()),
+    expiresAt: Type.Optional(Type.Integer()),
+    error: Type.Optional(CaptchaErrorCodeSchema),
+    /** 没通过时给下一道题，客户端直接换题重做。 */
+    retry: Type.Optional(CaptchaChallengeSchema),
+    /** 还剩几次机会。 */
+    attemptsLeft: Type.Optional(Type.Integer()),
+  },
+  { additionalProperties: false },
+);
+export type CaptchaVerifyResult = Static<typeof CaptchaVerifyResultSchema>;
+
+/**
+ * 网站后端校验凭证：调这个接口。也可以不调，拿站点密钥离线校验 JWT（HS256）。
+ * 请求可以用 JSON，也可以用表单编码（和 Turnstile、hCaptcha 的用法一样）。
+ */
+export const SiteverifyBody = Type.Object(
+  {
+    secret: Type.String({ maxLength: 256 }),
+    /** 组件返回的 token，或嵌入式防护盾的通行令牌。 */
+    response: Type.String({ maxLength: 4096 }),
+    /** 访客 IP，可选。传了就核对网段。 */
+    remoteip: Type.Optional(Type.String({ maxLength: 64 })),
+  },
+  { additionalProperties: false },
+);
+
+/** 错误码沿用同类产品的叫法，接入过别家的人不用重新学。 */
+export const SITEVERIFY_ERRORS = [
+  'missing-input-secret',
+  'invalid-input-secret',
+  'missing-input-response',
+  'invalid-input-response',
+  'expired-input-response',
+  'timeout-or-duplicate',
+  'ip-mismatch',
+  'bad-request',
+] as const;
+export type SiteverifyError = (typeof SITEVERIFY_ERRORS)[number];
+
+export const SiteverifyResultSchema = Type.Object(
+  {
+    success: Type.Boolean(),
+    /** 通过验证的时间，ISO 字符串。字段名和同类产品一致。 */
+    challenge_ts: Type.Optional(Type.String()),
+    /** 令牌属于哪个站点。 */
+    sitekey: Type.Optional(Type.String()),
+    /** 通过的是哪一级验证：silent、light、interactive。 */
+    level: Type.Optional(Type.String()),
+    /** 题型，只做记录。 */
+    kind: Type.Optional(Type.String()),
+    error_codes: Type.Optional(Type.Array(Type.String())),
+  },
+  { additionalProperties: false },
+);
+export type SiteverifyResult = Static<typeof SiteverifyResultSchema>;
+
+// ---------- 嵌入式防护盾（「5 秒盾」脚本） ----------
+
+export const ShieldStartBody = Type.Object(
+  {
+    sitekey: SiteKey,
+    /** 访客当前所在的页面，只做记录。 */
+    page: Type.Optional(Type.String({ maxLength: 2048 })),
+    env: Type.Optional(Type.Unknown()),
+    /** 手上已有的通行令牌。还有效的话直接换一个新的，不用再算。 */
+    token: Type.Optional(Type.String({ minLength: 8, maxLength: 4096 })),
+  },
+  { additionalProperties: false },
+);
+
+export const ShieldPowSchema = Type.Object({ token: Type.String(), bits: Type.Integer() }, { additionalProperties: false });
+
+/** 服务端告诉脚本下一步做什么。 */
+export const ShieldStepSchema = Type.Union([
+  Type.Object({ status: Type.Literal('pass'), token: Type.String(), expiresAt: Type.Integer(), level: Type.Optional(Type.String()) }, { additionalProperties: false }),
+  Type.Object({ status: Type.Literal('pow'), pow: ShieldPowSchema, level: Type.Optional(Type.String()) }, { additionalProperties: false }),
+  Type.Object({ status: Type.Literal('interactive'), challenge: CaptchaChallengeSchema }, { additionalProperties: false }),
+  Type.Object({ status: Type.Literal('blocked'), message: Type.String(), retryAfterSec: Type.Optional(Type.Integer()) }, { additionalProperties: false }),
+]);
+export type ShieldStep = Static<typeof ShieldStepSchema>;
+
+export const ShieldVerifyBody = Type.Object(
+  {
+    sitekey: SiteKey,
+    /** 工作量证明的解。 */
+    pow: Type.Optional(Type.Object({ token: Type.String({ maxLength: 2048 }), counter: Type.String({ minLength: 1, maxLength: 40 }) }, { additionalProperties: false })),
+    /** 交互题。 */
+    challengeId: Type.Optional(Type.String({ minLength: 8, maxLength: 4096 })),
+    answer: Type.Optional(Type.Unknown()),
+    trail: Type.Optional(TrailSchema),
+    touch: Type.Optional(Type.Boolean()),
+    keyboard: Type.Optional(Type.Boolean()),
+    env: Type.Optional(Type.Unknown()),
+    behavior: Type.Optional(Type.Unknown()),
+  },
+  { additionalProperties: false },
+);
+export type ShieldVerifyBody = Static<typeof ShieldVerifyBody>;
+export type ShieldStartBody = Static<typeof ShieldStartBody>;
+
+/** 取到通行令牌后跳回网站时带的参数名。 */
+export { RETURN_TOKEN_PARAM, CLEARANCE_COOKIE, RETURN_TOKEN_MODES } from './constants';

@@ -1,0 +1,83 @@
+import type { CaptchaChallenge, ShieldStep } from '@mshield/protocol';
+import type { EnvReport } from '../global';
+import { apiPost } from './api';
+import type { BehaviorTracker } from './behavior';
+import { collectEnv } from './env';
+import { solvePow } from './pow';
+import type { PuzzleAnswer } from './puzzle';
+
+/**
+ * 验证流程的状态机，挑战页、嵌入式防护盾、人机验证组件共用：
+ *   开始 → 要算工作量就算 → 要做题就做 → 通过拿令牌，或者被拒绝。
+ * 服务端每一步都回「下一步做什么」，这里只管照做，最多转 8 圈，防止服务端有 bug 时页面卡死。
+ */
+
+export interface FlowHandlers {
+  /** 给访客看的一句话状态。 */
+  status(text: string): void;
+  /** 出一道交互题，等访客做完。retry 表示上一道没过。 */
+  puzzle(challenge: CaptchaChallenge, retry: boolean): Promise<PuzzleAnswer>;
+}
+
+export type FlowResult =
+  | { ok: true; token: string; expiresAt: number; level: string }
+  | { ok: false; reason: 'blocked'; message: string; retryAfterSec?: number }
+  | { ok: false; reason: 'error'; message: string };
+
+export interface FlowOptions {
+  api: string;
+  sitekey: string;
+  page?: string;
+  /** 手上已有的令牌。 */
+  token?: string;
+  /** 服务端已经算好的第一步（挑战页直接带在页面里，省一次往返）。 */
+  initial?: ShieldStep;
+  behavior: BehaviorTracker;
+  handlers: FlowHandlers;
+}
+
+export async function runShieldFlow(opts: FlowOptions): Promise<FlowResult> {
+  const env: EnvReport = await collectEnv();
+  const behavior = opts.behavior;
+  behavior.attach();
+  const body = (): Record<string, unknown> => ({ env, behavior: behavior.report() });
+  try {
+    let step: ShieldStep = opts.initial ?? (await apiPost<ShieldStep>(`${opts.api}/shield/start`, { sitekey: opts.sitekey, page: opts.page, token: opts.token, env }));
+    let retried = false;
+    for (let round = 0; round < 8; round += 1) {
+      if (step.status === 'pass') return { ok: true, token: step.token, expiresAt: step.expiresAt, level: step.level ?? 'silent' };
+      if (step.status === 'blocked') return { ok: false, reason: 'blocked', message: step.message, retryAfterSec: step.retryAfterSec };
+      if (step.status === 'pow') {
+        opts.handlers.status(step.level === 'light' ? '请稍候，马上就好…' : '正在验证您的浏览器…');
+        const counter = await solvePow(step.pow.token);
+        step = await apiPost<ShieldStep>(`${opts.api}/shield/verify`, { sitekey: opts.sitekey, pow: { token: step.pow.token, counter }, ...body() });
+        continue;
+      }
+      if (step.status === 'interactive') {
+        const answer = await opts.handlers.puzzle(step.challenge, retried);
+        retried = true;
+        step = await apiPost<ShieldStep>(`${opts.api}/shield/verify`, {
+          sitekey: opts.sitekey,
+          challengeId: step.challenge.challengeId,
+          answer: answer.answer,
+          ...(answer.trail && answer.trail.length > 1 ? { trail: answer.trail } : {}),
+          touch: answer.keyboard === true,
+          keyboard: answer.keyboard === true ? true : undefined,
+          ...body(),
+        });
+        continue;
+      }
+    }
+    return { ok: false, reason: 'error', message: '验证没有完成，请刷新页面重试。' };
+  } catch (err) {
+    return { ok: false, reason: 'error', message: err instanceof Error ? err.message : '网络错误，请稍后重试。' };
+  }
+}
+
+/** 把服务端的「下一步」变成一句话。 */
+export function describeStep(step: ShieldStep): string {
+  if (step.status === 'pass') return '验证通过';
+  if (step.status === 'blocked') return step.message;
+  if (step.status === 'pow') return step.level === 'light' ? '请稍候' : '正在验证';
+  return step.challenge.kind === 'slider' ? '请拖动滑块' : '请按顺序点击文字';
+}

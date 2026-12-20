@@ -1,0 +1,848 @@
+import type { CaptchaChallenge, CaptchaVerifyResult, ChallengeKindParam, ListEntryDto, PathRule, ShieldStep, ShieldStartBody, ShieldVerifyBody, SiteMode, SiteverifyError, SiteverifyResult } from '@mshield/protocol';
+import {
+  analyzeSliderTrail,
+  checkClickOrder,
+  checkSlider,
+  createPowChallenge,
+  decide,
+  DEFAULT_TOOL_JA3,
+  evaluateBehaviorSignals,
+  evaluateEnvSignals,
+  evaluateServerSignals,
+  ipInCidr,
+  ipPrefix,
+  issueToken,
+  normalizeBehavior,
+  normalizeEnvReport,
+  normalizeIp,
+  normalizeTrail,
+  powBinding,
+  reasonsFor,
+  signal,
+  verifyPowSolution,
+  verifyToken,
+  type Action,
+  type ClearanceLevel,
+  type Signal,
+  type TokenVerifyResult,
+} from '@mshield/shield-core';
+import type { Db } from '../db/db';
+import { bumpRates, consumeChallenge, readRates } from './rate';
+import { issueClickText, issueSlider, openPuzzle, type AssetPack, type SealedPuzzle } from './puzzles';
+import type { SiteRuntime } from './store';
+import type { Visitor } from './visitor';
+
+/**
+ * 验证引擎。整站代理、嵌入式防护盾、人机验证组件三种入口共用这一套逻辑：
+ *   看请求本身 → 看速率 → 让浏览器做工作量证明 → 还不够就出交互题 → 通过后发令牌。
+ * 每一步的结论都记成事件，控制台能看到原因。
+ *
+ * 这个文件不碰 Fastify，只依赖数据库、素材包和两个回调，方便单独测试。
+ */
+
+export type StageVerdict = 'pass' | 'fail' | 'challenge' | 'block' | 'skip';
+
+export interface Stage {
+  stage: string;
+  verdict: StageVerdict;
+  summary?: string;
+}
+
+export interface TraceSignal {
+  key: string;
+  label: string;
+  weight: number;
+  hit: boolean;
+  detail: string | null;
+}
+
+/** 记进事件的判定过程。控制台的「判定详情」抽屉按这个结构展示。 */
+export interface Trace {
+  stages: Stage[];
+  signals: TraceSignal[];
+}
+
+/** 信号的中文短名。控制台用它代替内部的 key。 */
+export const SIGNAL_LABELS: Record<string, string> = {
+  honeypot: '蜜罐路径',
+  scanner: '扫描器特征',
+  'ua.tool': '程序库 UA',
+  'ua.fake_searchbot': '冒充搜索引擎',
+  'ja3.tool': '程序 TLS 指纹',
+  'headers.implausible': '请求头不合理',
+  no_token: '没有令牌',
+  'rate.ip': 'IP 速率',
+  'rate.prefix': '网段速率',
+  'rate.token': '令牌预算',
+  'token.invalid': '令牌签名不对',
+  'env.webdriver': 'webdriver 标记',
+  'env.cdp': '调试协议',
+  'env.headless_ua': '无头浏览器 UA',
+  'env.software_webgl': '软件渲染',
+  'env.platform_mismatch': '平台矛盾',
+  'env.chrome_missing': '缺少 chrome 对象',
+  'env.no_plugins_no_languages': '无插件无语言',
+  'env.no_languages': '语言列表为空',
+  'env.zero_screen': '窗口尺寸为 0',
+  'env.mobile_without_touch': '手机无触摸',
+  'env.weird_dpr': '像素比异常',
+  'env.ua_mismatch': 'UA 不一致',
+  'env.missing': '缺环境信息',
+  'behavior.synthetic': '合成事件',
+  'behavior.none': '没有操作',
+  'behavior.missing': '缺行为记录',
+  'pow.invalid': '工作量证明无效',
+  'pow.expired': '工作量证明过期',
+  'pow.binding': '工作量证明绑定不符',
+  'pow.format': '工作量证明格式不对',
+  'pow.replay': '工作量证明重放',
+  'slider.miss': '滑块落点不对',
+  'trail.bot': '轨迹不像人',
+  'click.wrong': '点击顺序不对',
+  'list.block': '命中封禁名单',
+  path: '路径规则',
+  'min.level': '需要更高级别验证',
+  emergency: '紧急模式',
+  'score.block': '风险分过高',
+};
+
+export function makeTrace(stages: Stage[], signals: Signal[]): Trace {
+  return {
+    stages,
+    signals: signals.map((s) => ({ key: s.key, label: SIGNAL_LABELS[s.key] ?? s.key, weight: s.weight, hit: s.hit, detail: s.detail ?? null })),
+  };
+}
+
+/** 给人看的一句话消息。拒绝页和脚本的提示都用这里的。 */
+export const MESSAGES = {
+  rateLimited: '请求过于频繁，请稍后再试。',
+  blocklisted: '您的访问被网站管理员限制了。',
+  automation: '检测到自动化访问，已拒绝。',
+  policy: '请求被网站的安全策略拒绝。',
+  exhausted: '验证多次未通过，请稍后重试。',
+  replay: '验证已失效，请重新访问页面。',
+  binding: '验证环境发生变化，请重新访问页面。',
+  unavailable: '验证服务暂时不可用，请稍后重试。',
+  disabled: '这个站点没有开启防护。',
+} as const;
+
+export const ACTION_LABEL: Record<Action, string> = { pass: '放行', allow: '放行', silent: '无感验证', light: '轻量挑战', interactive: '交互验证', block: '拒绝' };
+export const LEVEL_LABEL: Record<ClearanceLevel, string> = { silent: '无感', light: '轻量', interactive: '交互' };
+
+const POW_REASON_LABEL: Record<string, string> = { invalid: '签名不对', expired: '过期了', binding: '不属于这次验证', difficulty: '难度不够', format: '格式不对', replay: '重复使用' };
+
+/** 表单凭证（人机验证组件的 token）的有效期。后端收到表单后应当立刻校验。 */
+export const CAPTCHA_TTL_SEC = 300;
+
+export interface EngineDeps {
+  db: Db;
+  pack: AssetPack;
+  /** 最近一分钟这个站点被挑战或拒绝的请求占比，0–1。被打的时候提高工作量证明的难度。 */
+  attackRatio: (siteId: string) => number;
+  /** 反向 DNS 验证搜索引擎蜘蛛。 */
+  searchBotVerified: (ip: string, ua: string) => Promise<boolean>;
+}
+
+/** 要记的事件。时间戳、IP、UA 由记录器补。 */
+export interface EventInput {
+  mode: SiteMode;
+  kind: 'request' | 'challenge';
+  action: 'pass' | 'silent' | 'light' | 'interactive' | 'block' | 'allow' | 'challenge';
+  wouldAction?: 'pass' | 'silent' | 'light' | 'interactive' | 'block' | null;
+  reasons: string[];
+  score: number;
+  method?: string;
+  path?: string;
+  status?: number;
+  hasToken?: boolean;
+  bytes?: number;
+  challenge?: { type: 'silent' | 'light' | 'interactive'; outcome: 'passed' | 'failed' | 'timeout'; ms?: number; attempts?: number };
+  trace?: Trace;
+}
+
+/** 一次验证调用的结果：下一步做什么，以及要记的事件。 */
+export interface Outcome {
+  step: ShieldStep;
+  event?: EventInput;
+  /** 没通过的原因分类，人机验证组件据此给出错误码。 */
+  why?: PuzzleFailure;
+}
+
+export type PuzzleFailure = 'invalid' | 'expired' | 'wrong' | 'unhuman' | 'blocked';
+
+// ---------- 名单与规则 ----------
+
+/** 名单匹配。封禁优先于加白。 */
+export function matchList(rt: SiteRuntime, visitor: Visitor): ListEntryDto | null {
+  let allow: ListEntryDto | null = null;
+  for (const entry of rt.lists) {
+    const v = entry.selectorValue;
+    const hit =
+      entry.selectorType === 'ip'
+        ? visitor.ip === v
+        : entry.selectorType === 'cidr'
+          ? visitor.ip !== null && ipInCidr(visitor.ip, v)
+          : entry.selectorType === 'ja3'
+            ? visitor.ja3 === v.toLowerCase()
+            : false; // ASN 名单需要网段归属数据，现在没有，先不生效。
+    if (!hit) continue;
+    if (entry.action === 'block') return entry;
+    allow ??= entry;
+  }
+  return allow;
+}
+
+function listReason(entry: ListEntryDto): string {
+  return entry.selectorType === 'asn' ? 'R_ASN_BLOCKLIST' : entry.selectorType === 'ja3' ? 'R_JA3_TOOL' : 'R_IP_BLOCKLIST';
+}
+
+function regexIsRisky(pattern: string): boolean {
+  // 嵌套量词是灾难性回溯的典型写法。不能全防，但能挡住最常见的误填。
+  return pattern.length > 500 || /(\(|\[)[^)\]]*[+*][^)\]]*(\)|\])[+*{]/.test(pattern);
+}
+
+function safeRegexTest(pattern: string, value: string): boolean {
+  try {
+    return new RegExp(pattern).test(value);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 路径规则匹配。原始路径和解码后的路径都试一遍，免得用 %61dmin 这种写法绕过 /admin 的规则。
+ * 返回第一条命中的规则。
+ */
+export function matchPathRule(rt: SiteRuntime, visitor: Visitor): PathRule | null {
+  const rules = rt.policy.pathRules;
+  if (rules.length === 0) return null;
+  const candidates = visitor.path === visitor.rawPath ? [visitor.rawPath] : [visitor.rawPath, visitor.path];
+  for (const rule of rules) {
+    const { type, value } = rule.match;
+    if (type === 'regex' && regexIsRisky(value)) continue;
+    for (const p of candidates) {
+      if (type === 'prefix' ? p.startsWith(value) : type === 'exact' ? p === value : safeRegexTest(value, p)) return rule;
+    }
+  }
+  return null;
+}
+
+// ---------- 令牌 ----------
+
+export interface TokenCheck {
+  token: string;
+  result: TokenVerifyResult;
+}
+
+export type ClearanceClaims = { lvl: ClearanceLevel; jti: string; iat: number; exp: number; orig?: number };
+
+export function checkClearance(rt: SiteRuntime, visitor: Visitor, token: string | undefined, now: number): TokenCheck | null {
+  if (!token) return null;
+  const trimmed = token.trim();
+  if (trimmed.length < 16 || trimmed.length > 4096) return null;
+  return { token: trimmed, result: verifyToken({ token: trimmed, secret: rt.secret, type: 'clearance', siteKey: rt.site.site_key, ipPrefix: visitor.prefix, uaHash: visitor.uaHash, now }) };
+}
+
+/** 续期窗口：剩余有效期不到有效期的四分之一（至少 60 秒）时换新令牌。 */
+export function shouldRenew(claims: { exp: number }, now: number, ttlSec: number): boolean {
+  return claims.exp - now <= Math.max(60, Math.floor(ttlSec / 4));
+}
+
+/**
+ * 签发通行令牌。传了 from 就在它的基础上续期：身份（jti）和这一轮通行的起点（orig）不变，
+ * 过期时间不超过「起点 + 最长小时数」。
+ */
+export function issueClearance(rt: SiteRuntime, visitor: Visitor, level: ClearanceLevel, nowSec: number, from?: { jti: string; orig: number }): { token: string; expiresAt: number } {
+  const policy = rt.policy;
+  const orig = from?.orig ?? nowSec;
+  const latest = orig + policy.token.maxHours * 3600;
+  const expiresAt = Math.min(nowSec + policy.token.ttlMinutes * 60, latest);
+  return issueToken({ secret: rt.secret, type: 'clearance', siteKey: rt.site.site_key, level, ipPrefix: visitor.prefix, uaHash: visitor.uaHash, ttlSec: Math.max(1, expiresAt - nowSec), now: nowSec, jti: from?.jti, orig });
+}
+
+// ---------- 速率键 ----------
+
+export interface RateKeys {
+  ip: string;
+  prefix: string;
+  /** 按令牌计的预算。没有令牌时为 null。 */
+  token: string | null;
+  api: string;
+  fail: string;
+  challenge: string;
+}
+
+export function rateKeys(visitor: Visitor, jti?: string | null): RateKeys {
+  const ip = visitor.ip ?? 'unknown';
+  return { ip: `ip:${ip}`, prefix: `prefix:${visitor.prefix ?? 'unknown'}`, token: jti ? `token:${jti}` : null, api: `api:${ip}`, fail: `fail:${ip}`, challenge: `challenge:${ip}` };
+}
+
+/** 还剩几次验证机会。用尽后暂时拒绝，避免死循环。 */
+function attemptsLeft(fails: number, rt: SiteRuntime): number {
+  return Math.max(0, rt.policy.challenge.maxAttempts - fails);
+}
+
+function secondsLeftInMinute(now: Date): number {
+  return 61 - now.getUTCSeconds();
+}
+
+// ---------- 工作量证明与出题 ----------
+
+function powBits(policy: SiteRuntime['policy'], visitor: Visitor, level: 'silent' | 'light', ratio: number): number {
+  let bits = level === 'light' ? policy.pow.baseBits + 2 : policy.pow.baseBits;
+  // 被打的时候加难度：比例过半加到放大倍数对应的那一档，两成到一半加 1。
+  if (ratio >= 0.5) bits += Math.min(4, Math.round(Math.log2(Math.max(2, policy.pow.attackMultiplier))));
+  else if (ratio >= 0.2) bits += 1;
+  if (visitor.mobile) bits = Math.min(bits, policy.pow.maxBitsMobile);
+  return Math.max(8, Math.min(26, bits));
+}
+
+function powStep(rt: SiteRuntime, visitor: Visitor, level: 'silent' | 'light', ratio: number): ShieldStep {
+  const bits = powBits(rt.policy, visitor, level, ratio);
+  const binding = powBinding(rt.powKey, visitor.prefix, visitor.uaHash);
+  return { status: 'pow', level, pow: { token: createPowChallenge({ key: rt.powKey, siteKey: rt.site.site_key, kind: level, binding, bits, ttlSec: 180 }), bits } };
+}
+
+export type IssuedPuzzle = { challenge: CaptchaChallenge; sealed: SealedPuzzle };
+
+/** 出一道交互题。想出的那种题素材不够时，换另一种。都没有就返回 null。 */
+export function issueInteractive(rt: SiteRuntime, deps: EngineDeps, visitor: Visitor, now: Date, requested?: ChallengeKindParam): IssuedPuzzle | null {
+  const binding = powBinding(rt.powKey, visitor.prefix, visitor.uaHash);
+  const slider = () => issueSlider(deps.pack, rt.puzzleKey, binding, now);
+  const click = () => issueClickText(deps.pack, rt.puzzleKey, binding, now);
+  const want = requested && requested !== 'auto' ? requested : rt.policy.challenge.interactiveType;
+  const order = want === 'slider' ? [slider, click] : want === 'click-text' ? [click, slider] : Math.random() < 0.5 ? [slider, click] : [click, slider];
+  for (const make of order) {
+    const made = make();
+    if (made) return made;
+  }
+  return null;
+}
+
+export interface BlockedStep {
+  status: 'blocked';
+  message: string;
+  retryAfterSec?: number;
+}
+
+export function blockedStep(message: string, now: Date, retryAfterSec = secondsLeftInMinute(now)): BlockedStep {
+  return { status: 'blocked', message, retryAfterSec };
+}
+
+function interactiveStep(issued: IssuedPuzzle | null, now: Date): ShieldStep {
+  return issued ? { status: 'interactive', challenge: issued.challenge } : blockedStep(MESSAGES.unavailable, now);
+}
+
+function blockMessage(reasons: string[]): string {
+  if (reasons.includes('R_IP_BLOCKLIST') || reasons.includes('R_ASN_BLOCKLIST')) return MESSAGES.blocklisted;
+  if (reasons.includes('R_RATE_IP') || reasons.includes('R_RATE_PREFIX')) return MESSAGES.rateLimited;
+  if (reasons.includes('R_CHALLENGE_EXHAUSTED')) return MESSAGES.exhausted;
+  if (reasons.includes('R_POW_REPLAY')) return MESSAGES.replay;
+  if (reasons.includes('R_SCORE_BLOCK')) return MESSAGES.automation;
+  return MESSAGES.policy;
+}
+
+// ---------- 客户端上报的信号 ----------
+
+function clientSignals(visitor: Visitor, body: { env?: unknown; behavior?: unknown; touch?: boolean }, interactive: boolean, opts: { withBehavior: boolean }): Signal[] {
+  const env = evaluateEnvSignals(body.env === undefined ? null : normalizeEnvReport(body.env), visitor.ua).signals;
+  if (!opts.withBehavior) return env;
+  const touch = body.touch === true || visitor.mobile;
+  const behavior = evaluateBehaviorSignals(body.behavior === undefined ? null : normalizeBehavior(body.behavior), { touchDevice: touch, interactive });
+  return [...env, ...behavior];
+}
+
+export function scoreOfSignals(signals: Signal[]): number {
+  return Math.max(0, Math.min(100, signals.reduce((sum, s) => sum + (s.hit ? s.weight : 0), 0)));
+}
+
+// ---------- 请求本身的评分 ----------
+
+export interface Judgment {
+  action: Action;
+  score: number;
+  reasons: string[];
+  level: ClearanceLevel | null;
+  signals: Signal[];
+  stages: Stage[];
+  listHit: ListEntryDto | null;
+  rule: PathRule | null;
+  token: TokenCheck | null;
+  tokenClaims: ClearanceClaims | null;
+  searchBotVerified: boolean;
+}
+
+export interface JudgeOptions {
+  /** 本分钟已经发生的次数。不传表示不查速率。 */
+  rate?: { ip: number; prefix: number; token: number | null };
+  token?: TokenCheck | null;
+  rule?: PathRule | null;
+  mode: SiteMode;
+  /** 调用方已经算好的其它信号（比如客户端上报的环境信息），一起折算进风险分。 */
+  extraSignals?: Signal[];
+}
+
+/**
+ * 给一个请求下结论。顺序：名单 → 路径规则 → 令牌 → 请求头与速率的信号 → 折算成处置。
+ * 名单和路径规则的「拒绝」是硬性结论，不看评分；「放行」也是。
+ */
+export async function judge(rt: SiteRuntime, visitor: Visitor, opts: JudgeOptions, deps: Pick<EngineDeps, 'searchBotVerified'>): Promise<Judgment> {
+  const stages: Stage[] = [];
+  const signals: Signal[] = [...(opts.extraSignals ?? [])];
+  const hardBlock = (reason: string, stage: Stage, extra: Signal[], listHit: ListEntryDto | null, rule: PathRule | null): Judgment => {
+    stages.push(stage);
+    return { action: 'block', score: 100, reasons: [reason], level: null, signals: [...signals, ...extra], stages, listHit, rule, token: null, tokenClaims: null, searchBotVerified: false };
+  };
+
+  stages.push({ stage: 'identity', verdict: 'pass', summary: [visitor.ip ?? '认不出访客 IP', visitor.ja3 ? `TLS 指纹 ${visitor.ja3.slice(0, 12)}` : '没有 TLS 指纹'].join(' · ') });
+
+  const list = matchList(rt, visitor);
+  if (list?.action === 'block') {
+    const detail = `${list.selectorType} ${list.selectorValue}`;
+    return hardBlock(listReason(list), { stage: 'lists', verdict: 'block', summary: `命中封禁名单：${detail}` }, [signal('list.block', 100, true, detail)], list, null);
+  }
+  stages.push({ stage: 'lists', verdict: list ? 'pass' : 'skip', summary: list ? `命中白名单：${list.selectorType} ${list.selectorValue}` : undefined });
+
+  const rule = opts.rule ?? null;
+  if (rule?.action === 'block') {
+    const detail = `${rule.match.type} ${rule.match.value}`;
+    return hardBlock('R_PATH_RULE_BLOCK', { stage: 'rules', verdict: 'block', summary: `命中拒绝规则：${detail}` }, [signal('path', 100, true, detail)], list, rule);
+  }
+  stages.push({ stage: 'rules', verdict: rule && rule.action !== 'allow' ? 'challenge' : rule ? 'pass' : 'skip', summary: rule ? `规则 ${rule.match.type} ${rule.match.value}：${rule.action === 'allow' ? '放行' : rule.action === 'light' || rule.action === 'interactive' ? `至少 ${LEVEL_LABEL[rule.action]}级验证` : rule.action}` : undefined });
+
+  let tokenClaims: ClearanceClaims | null = null;
+  const token = opts.token ?? null;
+  if (token) {
+    if (token.result.ok) {
+      const c = token.result.claims;
+      tokenClaims = { lvl: c.lvl, jti: c.jti, iat: c.iat, exp: c.exp, orig: c.orig };
+      stages.push({ stage: 'token', verdict: 'pass', summary: `通行令牌有效，验证等级 ${c.lvl}` });
+    } else {
+      stages.push({ stage: 'token', verdict: 'fail', summary: token.result.reason === 'expired' ? '通行令牌已过期' : token.result.reason === 'binding' ? '网段或浏览器变了，令牌不再适用' : '令牌签名不对' });
+      // 过期、换网段都是正常现象，不扣分；签名不对说明令牌是伪造的。
+      if (token.result.reason === 'invalid') signals.push(signal('token.invalid', 25, true, '令牌签名不对'));
+    }
+  } else {
+    stages.push({ stage: 'token', verdict: 'skip', summary: '没有通行令牌' });
+  }
+
+  let searchBotVerified = false;
+  if (/bot|spider|slurp/i.test(visitor.ua) && rt.policy.searchEngineBots === 'allow-verified' && visitor.ip) {
+    searchBotVerified = await deps.searchBotVerified(visitor.ip, visitor.ua);
+    if (searchBotVerified) stages.push({ stage: 'identity', verdict: 'pass', summary: '反向 DNS 验证通过，是搜索引擎蜘蛛' });
+  }
+
+  signals.push(
+    ...evaluateServerSignals(
+      { path: visitor.path, query: visitor.query, ua: visitor.ua, ja3: visitor.ja3, accept: visitor.accept, acceptLanguage: visitor.acceptLanguage, secChUa: visitor.secChUa, secFetchMode: visitor.secFetchMode },
+      {
+        honeypotPaths: rt.policy.waf.honeypotPaths,
+        ja3Blocked: [...DEFAULT_TOOL_JA3, ...rt.lists.filter((l) => l.action === 'block' && l.selectorType === 'ja3').map((l) => l.selectorValue.toLowerCase())],
+        rate: opts.rate,
+        limits: { perIpPerMinute: rt.policy.rateLimits.perIpPerMinute, perTokenPerMinute: rt.policy.rateLimits.perTokenPerMinute },
+        hasClearance: tokenClaims !== null,
+        searchBotVerified,
+      },
+    ),
+  );
+
+  const minLevel: ClearanceLevel | null = opts.mode === 'emergency' ? 'interactive' : rule && (rule.action === 'light' || rule.action === 'interactive') ? rule.action : null;
+  const d = decide({
+    signals,
+    thresholds: rt.policy.thresholds,
+    minLevel,
+    clearance: tokenClaims ? { level: tokenClaims.lvl } : null,
+    hard: list?.action === 'allow' ? { action: 'allow', reason: 'R_ALLOW_LISTED' } : rule?.action === 'allow' ? { action: 'allow', reason: 'R_PATH_RULE_ALLOW' } : null,
+  });
+  let action = d.action;
+  let reasons = d.reasons;
+  let level = d.level;
+  if (searchBotVerified && action !== 'block') {
+    action = 'allow';
+    reasons = ['R_SEARCH_BOT_VERIFIED'];
+    level = null;
+  }
+  stages.push({ stage: 'scoring', verdict: action === 'block' ? 'block' : action === 'pass' || action === 'allow' ? 'pass' : 'challenge', summary: `风险分 ${d.score}，处置：${ACTION_LABEL[action]}` });
+  if (level) stages.push({ stage: 'challenge', verdict: 'challenge', summary: `需要${LEVEL_LABEL[level]}验证` });
+  return { action, score: d.score, reasons, level, signals, stages, listHit: list, rule, token, tokenClaims, searchBotVerified };
+}
+
+// ---------- 把处置变成下一步 ----------
+
+/** 根据结论发给脚本下一步。通过就发令牌，要验证就出题，拒绝就给一句说明。 */
+export function stepFromAction(rt: SiteRuntime, deps: EngineDeps, visitor: Visitor, j: Judgment, now: Date): { step: ShieldStep; issued?: IssuedPuzzle } {
+  const nowSec = Math.floor(now.getTime() / 1000);
+  switch (j.action) {
+    case 'allow':
+    case 'pass': {
+      const level: ClearanceLevel = j.action === 'allow' ? 'interactive' : j.tokenClaims?.lvl ?? 'silent';
+      const issued = issueClearance(rt, visitor, level, nowSec, j.tokenClaims ? { jti: j.tokenClaims.jti, orig: j.tokenClaims.orig ?? j.tokenClaims.iat } : undefined);
+      return { step: { status: 'pass', token: issued.token, expiresAt: issued.expiresAt, level } };
+    }
+    case 'silent':
+    case 'light':
+      return { step: powStep(rt, visitor, j.action, deps.attackRatio(rt.site.id)) };
+    case 'interactive': {
+      const issued = issueInteractive(rt, deps, visitor, now);
+      return issued ? { step: interactiveStep(issued, now), issued } : { step: interactiveStep(null, now) };
+    }
+    default:
+      return { step: blockedStep(blockMessage(j.reasons), now) };
+  }
+}
+
+// ---------- 接口类入口的前置检查 ----------
+
+interface Precheck {
+  step: ShieldStep;
+  reasons: string[];
+  signals: Signal[];
+  stages: Stage[];
+}
+
+/**
+ * 接口类入口（嵌入式脚本、人机验证组件）共用的前置检查：封禁名单 + 接口速率 + 取题速率。
+ * issue 为 true 表示这次调用会出一道题（取题数另外计）。返回 null 表示可以继续。
+ */
+async function precheck(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor, now: Date, opts: { issue: boolean }): Promise<Precheck | null> {
+  const stages: Stage[] = [];
+  const list = matchList(rt, visitor);
+  if (list?.action === 'block') {
+    const detail = `${list.selectorType} ${list.selectorValue}`;
+    stages.push({ stage: 'lists', verdict: 'block', summary: `命中封禁名单：${detail}` });
+    return { step: blockedStep(MESSAGES.blocklisted, now), reasons: [listReason(list)], signals: [signal('list.block', 100, true, detail)], stages };
+  }
+  stages.push({ stage: 'lists', verdict: list ? 'pass' : 'skip', summary: list ? '命中白名单' : undefined });
+
+  const keys = rateKeys(visitor);
+  const [counts, priorFails] = await Promise.all([bumpRates(deps.db, rt.site.id, [keys.api, keys.prefix, ...(opts.issue ? [keys.challenge] : [])], now), readRates(deps.db, rt.site.id, [keys.fail], now)]);
+  const limits = rt.policy.rateLimits;
+  const apiCount = counts[keys.api] ?? 0;
+  const prefixCount = counts[keys.prefix] ?? 0;
+  const challengeCount = counts[keys.challenge] ?? 0;
+  // 这一分钟里已经连错到上限的，不再给题。
+  if (attemptsLeft(priorFails[keys.fail] ?? 0, rt) === 0) {
+    stages.push({ stage: 'rate', verdict: 'block', summary: `这一分钟已连续验证失败 ${priorFails[keys.fail]} 次` });
+    return { step: blockedStep(MESSAGES.exhausted, now), reasons: ['R_CHALLENGE_EXHAUSTED'], signals: [], stages };
+  }
+  const signals = [
+    signal('rate.ip', 45, apiCount > limits.perIpPerMinute, `验证接口本分钟 ${apiCount} 次，上限 ${limits.perIpPerMinute}`),
+    signal('rate.prefix', 25, prefixCount > limits.perIpPerMinute * 5, `这个网段本分钟 ${prefixCount} 次`),
+  ];
+  if (apiCount > limits.perIpPerMinute || prefixCount > limits.perIpPerMinute * 5) {
+    stages.push({ stage: 'rate', verdict: 'block', summary: signals.find((s) => s.hit)?.detail });
+    return { step: blockedStep(MESSAGES.rateLimited, now), reasons: ['R_RATE_IP'], signals, stages };
+  }
+  if (challengeCount > limits.challengePerIpPerMinute) {
+    const detail = `取题本分钟 ${challengeCount} 次，上限 ${limits.challengePerIpPerMinute}`;
+    stages.push({ stage: 'rate', verdict: 'block', summary: detail });
+    return { step: blockedStep(MESSAGES.rateLimited, now), reasons: ['R_RATE_IP'], signals: [signal('rate.ip', 45, true, detail)], stages };
+  }
+  stages.push({ stage: 'rate', verdict: 'pass' });
+  return null;
+}
+
+// ---------- 嵌入式防护盾 ----------
+
+/** 脚本一加载就调这个。返回下一步要做什么。 */
+export async function beginShield(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor, body: { env?: unknown; page?: string; token?: string }, now = new Date()): Promise<Outcome> {
+  const policy = rt.policy;
+  const page = body.page?.slice(0, 2048) || '/';
+  const nowSec = Math.floor(now.getTime() / 1000);
+
+  // 站点关了防护：不验证，直接发令牌，网站那边的中间件照样能校验通过。
+  if (policy.mode === 'off') {
+    const issued = issueClearance(rt, visitor, 'silent', nowSec);
+    return { step: { status: 'pass', token: issued.token, expiresAt: issued.expiresAt, level: 'silent' }, event: { mode: 'off', kind: 'request', action: 'allow', reasons: ['R_LOW_RISK'], score: 0, path: page, hasToken: false, trace: makeTrace([{ stage: 'bypass', verdict: 'skip', summary: '站点防护已关闭' }], []) } };
+  }
+
+  const pre = await precheck(deps, rt, visitor, now, { issue: true });
+  if (pre) return { step: pre.step, why: 'blocked', event: { mode: policy.mode, kind: 'request', action: 'block', reasons: pre.reasons, score: 100, path: page, hasToken: false, trace: makeTrace(pre.stages, pre.signals) } };
+
+  const token = checkClearance(rt, visitor, body.token, nowSec);
+  let rate: JudgeOptions['rate'];
+  if (token?.result.ok) {
+    const withToken = rateKeys(visitor, token.result.claims.jti);
+    const count = (await bumpRates(deps.db, rt.site.id, [withToken.token!], now))[withToken.token!];
+    rate = { ip: 0, prefix: 0, token: count ?? 0 };
+  }
+  const j = await judge(rt, visitor, { rate, token, mode: policy.mode, extraSignals: clientSignals(visitor, { env: body.env }, false, { withBehavior: false }) }, deps);
+  const { step } = stepFromAction(rt, deps, visitor, j, now);
+  return {
+    step,
+    event: { mode: policy.mode, kind: 'request', action: j.action, reasons: j.reasons, score: j.score, path: page, hasToken: token?.result.ok === true, trace: makeTrace(j.stages, j.signals) },
+  };
+}
+
+/** 脚本交卷：工作量的解，或交互题的答案。 */
+export async function verifyShield(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor, body: ShieldVerifyBody, now = new Date()): Promise<Outcome> {
+  const policy = rt.policy;
+  const nowSec = Math.floor(now.getTime() / 1000);
+  const pre = await precheck(deps, rt, visitor, now, { issue: false });
+  if (pre) return { step: pre.step, why: 'blocked', event: { mode: policy.mode, kind: 'request', action: 'block', reasons: pre.reasons, score: 100, hasToken: false, trace: makeTrace(pre.stages, pre.signals) } };
+
+  if (body.challengeId) {
+    return verifyPuzzle(deps, rt, visitor, { challengeId: body.challengeId, answer: body.answer, trail: body.trail, touch: body.touch, keyboard: body.keyboard, env: body.env, behavior: body.behavior }, { now, nowSec, captcha: false });
+  }
+
+  // ---- 工作量证明 ----
+  if (!body.pow) return { step: powStep(rt, visitor, 'silent', deps.attackRatio(rt.site.id)) };
+  const binding = powBinding(rt.powKey, visitor.prefix, visitor.uaHash);
+  const result = verifyPowSolution({ token: body.pow.token, counter: body.pow.counter, key: rt.powKey, binding, now: nowSec });
+  const kind: 'silent' | 'light' = result.ok && result.challenge.k === 'light' ? 'light' : 'silent';
+  const ms = normalizeBehavior(body.behavior).durationMs;
+  const keys = rateKeys(visitor);
+
+  if (!result.ok) {
+    const fails = (await bumpRates(deps.db, rt.site.id, [keys.fail], now))[keys.fail] ?? 0;
+    const sig = [signal(`pow.${result.reason}`, 50, true, `工作量证明没通过：${POW_REASON_LABEL[result.reason] ?? result.reason}`)];
+    const stages: Stage[] = [{ stage: 'challenge', verdict: 'fail', summary: sig[0]!.detail }];
+    const base: EventInput = { mode: policy.mode, kind: 'challenge', action: 'challenge', reasons: ['R_POW_INVALID'], score: 30, hasToken: false, challenge: { type: kind, outcome: 'failed', ms, attempts: fails }, trace: makeTrace(stages, sig) };
+    if (attemptsLeft(fails, rt) === 0) return { step: blockedStep(MESSAGES.exhausted, now), why: 'blocked', event: { ...base, reasons: ['R_CHALLENGE_EXHAUSTED'], score: 60 } };
+    // 过期、难度不够、绑定不符都重新出一题，让脚本接着做。
+    return { step: powStep(rt, visitor, kind, deps.attackRatio(rt.site.id)), why: 'expired', event: { ...base, challenge: { ...base.challenge!, outcome: result.reason === 'expired' ? 'timeout' : 'failed' } } };
+  }
+  if (!(await consumeChallenge(deps.db, `pow:${result.challenge.n}`, rt.site.id, new Date(result.challenge.e * 1000)))) {
+    return { step: blockedStep(MESSAGES.replay, now), why: 'blocked', event: { mode: policy.mode, kind: 'challenge', action: 'challenge', reasons: ['R_POW_REPLAY'], score: 70, hasToken: false, challenge: { type: kind, outcome: 'failed', ms }, trace: makeTrace([{ stage: 'challenge', verdict: 'fail', summary: '这个解已经用过一次' }], [signal('pow.replay', 50, true, '重复提交')]) } };
+  }
+
+  const client = clientSignals(visitor, body, false, { withBehavior: true });
+  const score = scoreOfSignals(client);
+  const reasons = reasonsFor(client);
+  const t = policy.thresholds;
+  const passed: EventInput = { mode: policy.mode, kind: 'challenge', action: 'challenge', reasons, score, hasToken: false, challenge: { type: kind, outcome: 'passed', ms }, trace: makeTrace([{ stage: 'challenge', verdict: 'pass', summary: `工作量证明通过（${result.bits} 位），客户端信号风险分 ${score}` }], client) };
+  if (score >= t.block) return { step: blockedStep(MESSAGES.automation, now), why: 'blocked', event: { ...passed, reasons: reasonsFor(client, ['R_SCORE_BLOCK']), challenge: { type: kind, outcome: 'failed', ms } } };
+  if (score >= t.interactive) {
+    const issued = issueInteractive(rt, deps, visitor, now);
+    return { step: interactiveStep(issued, now), event: passed };
+  }
+  if (score >= t.light && kind === 'silent') return { step: powStep(rt, visitor, 'light', deps.attackRatio(rt.site.id)), event: passed };
+  const issuedToken = issueClearance(rt, visitor, kind, nowSec);
+  return { step: { status: 'pass', token: issuedToken.token, expiresAt: issuedToken.expiresAt, level: kind }, event: passed };
+}
+
+// ---------- 交互题的判分 ----------
+
+interface PuzzleContext {
+  now: Date;
+  nowSec: number;
+  /** true：人机验证组件，发的是表单凭证；false：防护盾，发的是通行令牌。 */
+  captcha: boolean;
+}
+
+/**
+ * 交互题的判分：先验题目的封印（没被改、没过期、没交过），再看答案和轨迹，
+ * 最后合上客户端信号决定发令牌、换题还是拒绝。
+ */
+async function verifyPuzzle(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor, body: { challengeId: string; answer: unknown; trail?: unknown; touch?: boolean; keyboard?: boolean; env?: unknown; behavior?: unknown }, ctx: PuzzleContext): Promise<Outcome> {
+  const { now, nowSec, captcha } = ctx;
+  const policy = rt.policy;
+  const ms = normalizeBehavior(body.behavior).durationMs;
+  const eventOf = (outcome: 'passed' | 'failed', reasons: string[], score: number, attempts: number, stages: Stage[], signals: Signal[]): EventInput => ({
+    mode: policy.mode,
+    kind: 'challenge',
+    action: 'challenge',
+    reasons,
+    score,
+    hasToken: false,
+    challenge: { type: 'interactive', outcome, ms, attempts },
+    trace: makeTrace(stages, signals),
+  });
+  const keys = rateKeys(visitor);
+  const noteFail = async (): Promise<number> => (await bumpRates(deps.db, rt.site.id, [keys.fail], now))[keys.fail] ?? 0;
+  const currentFails = async (): Promise<number> => (await readRates(deps.db, rt.site.id, [keys.fail], now))[keys.fail] ?? 0;
+  const consumedKey = (n: string): string => (captcha ? 'cap:' : 'pz:') + n;
+
+  const sealed = openPuzzle(body.challengeId, rt.puzzleKey);
+  if (!sealed) {
+    const fails = await noteFail();
+    return puzzleFailure(deps, rt, visitor, now, { fails, reasons: ['R_INTERACTIVE_FAIL'], score: 40, stages: [{ stage: 'challenge', verdict: 'fail', summary: '题目无法识别或已被改动' }], signals: [], eventOf, why: 'invalid', captcha });
+  }
+  if (sealed.exp <= nowSec) {
+    // 题目过期不算访客的失败，换一道就行。
+    return puzzleFailure(deps, rt, visitor, now, { fails: await currentFails(), reasons: ['R_POW_INVALID'], score: 20, stages: [{ stage: 'challenge', verdict: 'fail', summary: '题目过期了' }], signals: [], eventOf, why: 'expired', captcha });
+  }
+  if (sealed.bind !== powBinding(rt.powKey, visitor.prefix, visitor.uaHash)) {
+    return { step: blockedStep(MESSAGES.binding, now), why: 'blocked', event: eventOf('failed', ['R_POW_INVALID'], 60, 0, [{ stage: 'challenge', verdict: 'fail', summary: '题目的绑定值和当前访客对不上' }], []) };
+  }
+  if (!(await consumeChallenge(deps.db, consumedKey(sealed.n), rt.site.id, new Date(sealed.exp * 1000)))) {
+    return { step: blockedStep(MESSAGES.replay, now), why: 'blocked', event: eventOf('failed', ['R_POW_REPLAY'], 70, 0, [{ stage: 'challenge', verdict: 'fail', summary: '这道题已经交过卷了' }], [signal('pow.replay', 50, true, '重复提交')]) };
+  }
+
+  // 失败计数只在真失败时才加。这里先读出来，用来记「这是第几次尝试」。
+  const priorFails = await currentFails();
+  const client = clientSignals(visitor, body, true, { withBehavior: true });
+  const extra: Signal[] = [];
+  let ok = false;
+  let human = true;
+  let summary = '';
+  if (sealed.k === 'slider') {
+    const x = typeof body.answer === 'number' ? body.answer : Number.NaN;
+    ok = checkSlider(x, sealed.x, sealed.w);
+    const trail = analyzeSliderTrail(normalizeTrail(body.trail), { touch: body.touch === true || visitor.mobile, moved: Number.isFinite(x) ? Math.abs(x) : 0 });
+    // 用键盘（方向键）移过去的没有轨迹可查。这是给不方便用鼠标的人留的路。
+    human = body.keyboard === true || trail.human;
+    const offset = Number.isFinite(x) ? Math.round(x - sealed.x) : null;
+    summary = `落点偏差 ${offset ?? '?'} 像素，${ok ? '在容差内' : '超出容差'}`;
+    if (!ok) extra.push(signal('slider.miss', 60, true, summary));
+    if (!human) {
+      extra.push(signal('trail.bot', 50, true, trail.reasons.join('；')));
+      summary += `；${trail.reasons.join('；')}`;
+    }
+  } else {
+    const ids = Array.isArray(body.answer) ? body.answer.map((v) => String(v)) : [];
+    ok = checkClickOrder(ids, sealed.order);
+    summary = ok ? '点击顺序正确' : '点击顺序不对';
+    if (!ok) extra.push(signal('click.wrong', 60, true, summary));
+  }
+  const signals = [...client, ...extra];
+  const score = scoreOfSignals(signals);
+  const stages: Stage[] = [{ stage: 'challenge', verdict: ok && human && score < policy.thresholds.block ? 'pass' : 'fail', summary: `${summary}；客户端信号风险分 ${score}` }];
+
+  if (ok && human && score < policy.thresholds.block) {
+    const attempts = priorFails;
+    if (captcha) {
+      const issued = issueToken({ secret: rt.secret, type: 'captcha', siteKey: rt.site.site_key, level: 'interactive', ipPrefix: visitor.prefix, uaHash: visitor.uaHash, ttlSec: CAPTCHA_TTL_SEC, now: nowSec, kind: sealed.k });
+      return { step: { status: 'pass', token: issued.token, expiresAt: issued.expiresAt, level: 'interactive' }, event: eventOf('passed', reasonsFor(client), score, attempts, stages, signals) };
+    }
+    const issued = issueClearance(rt, visitor, 'interactive', nowSec);
+    return { step: { status: 'pass', token: issued.token, expiresAt: issued.expiresAt, level: 'interactive' }, event: eventOf('passed', reasonsFor(client), score, attempts, stages, signals) };
+  }
+  const why: PuzzleFailure = score >= policy.thresholds.block ? 'blocked' : ok ? 'unhuman' : 'wrong';
+  const reasons = reasonsFor(signals, why === 'blocked' ? ['R_SCORE_BLOCK'] : ['R_INTERACTIVE_FAIL']);
+  const fails = await noteFail();
+  if (why === 'blocked') return { step: blockedStep(MESSAGES.automation, now), why, event: eventOf('failed', reasons, score, fails, stages, signals) };
+  return puzzleFailure(deps, rt, visitor, now, { fails, reasons, score: 40, stages, signals, eventOf, why, captcha });
+}
+
+/** 没通过：次数用尽就拒绝，否则换一道题再来。 */
+async function puzzleFailure(
+  deps: EngineDeps,
+  rt: SiteRuntime,
+  visitor: Visitor,
+  now: Date,
+  input: { fails: number; reasons: string[]; score: number; stages: Stage[]; signals: Signal[]; eventOf: (outcome: 'passed' | 'failed', reasons: string[], score: number, attempts: number, stages: Stage[], signals: Signal[]) => EventInput; why: PuzzleFailure; captcha: boolean },
+): Promise<Outcome> {
+  const fails = Math.max(0, input.fails);
+  const event = input.eventOf('failed', input.reasons, input.score, fails, input.stages, input.signals);
+  if (attemptsLeft(fails, rt) === 0) {
+    const reasons = ['R_CHALLENGE_EXHAUSTED'];
+    return { step: blockedStep(MESSAGES.exhausted, now), why: 'blocked', event: { ...event, reasons } };
+  }
+  const issued = issueInteractive(rt, deps, visitor, now);
+  if (!issued) return { step: blockedStep(MESSAGES.unavailable, now), why: 'blocked', event };
+  return { step: interactiveStep(issued, now), why: input.why, event };
+}
+
+/** 把下一步翻译成人机验证组件的结果形态。 */
+export function captchaResult(out: Outcome, maxAttempts: number): CaptchaVerifyResult {
+  const { step, why, event } = out;
+  if (step.status === 'pass') return { success: true, token: step.token, expiresAt: step.expiresAt };
+  if (step.status === 'pow') return { success: false, error: 'invalid', attemptsLeft: 0 };
+  const attempts = event?.challenge?.attempts;
+  const left = attempts === undefined ? undefined : Math.max(0, maxAttempts - attempts);
+  if (step.status === 'interactive') {
+    const error: CaptchaVerifyResult['error'] = why === 'expired' || why === 'invalid' ? 'expired' : why === 'unhuman' ? 'unhuman' : 'wrong-answer';
+    return { success: false, error, retry: step.challenge, ...(left !== undefined ? { attemptsLeft: left } : {}) };
+  }
+  const error: CaptchaVerifyResult['error'] =
+    step.message === MESSAGES.exhausted || step.message === MESSAGES.blocklisted || step.message === MESSAGES.automation
+      ? 'blocked'
+      : step.message === MESSAGES.rateLimited
+        ? 'rate-limited'
+        : step.message === MESSAGES.disabled
+          ? 'site-disabled'
+          : step.message === MESSAGES.replay || step.message === MESSAGES.binding
+            ? 'expired'
+            : 'invalid';
+  return { success: false, error, attemptsLeft: 0 };
+}
+
+// ---------- 人机验证组件 ----------
+
+export async function beginCaptcha(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor, body: { kind?: ChallengeKindParam; env?: unknown }, now = new Date()): Promise<{ issued: IssuedPuzzle | null; error?: CaptchaVerifyResult['error']; event?: EventInput }> {
+  const page = '/captcha';
+  if (rt.policy.mode === 'off') return { issued: null, error: 'site-disabled', event: { mode: 'off', kind: 'request', action: 'block', reasons: ['R_OBSERVE'], score: 0, path: page, hasToken: false } };
+  const pre = await precheck(deps, rt, visitor, now, { issue: true });
+  if (pre) {
+    const blocked = pre.reasons.some((r) => r === 'R_IP_BLOCKLIST' || r === 'R_ASN_BLOCKLIST' || r === 'R_JA3_TOOL' || r === 'R_CHALLENGE_EXHAUSTED' || r === 'R_SCORE_BLOCK');
+    return { issued: null, error: blocked ? 'blocked' : 'rate-limited', event: { mode: rt.policy.mode, kind: 'request', action: 'block', reasons: pre.reasons, score: 100, path: page, hasToken: false, trace: makeTrace(pre.stages, pre.signals) } };
+  }
+  // 环境里已经有自动化工具的明显痕迹时，不给题，直接按拒绝处理。省下出题和下载图片的流量。
+  const env = evaluateEnvSignals(body.env === undefined ? null : normalizeEnvReport(body.env), visitor.ua).signals;
+  const score = scoreOfSignals(env);
+  if (score >= rt.policy.thresholds.block) {
+    return { issued: null, error: 'blocked', event: { mode: rt.policy.mode, kind: 'request', action: 'block', reasons: reasonsFor(env, ['R_SCORE_BLOCK']), score, path: page, hasToken: false, trace: makeTrace([{ stage: 'scoring', verdict: 'block', summary: '取题请求的环境里有明显的自动化痕迹' }], env) } };
+  }
+  const issued = issueInteractive(rt, deps, visitor, now, body.kind);
+  return { issued, error: issued ? undefined : 'invalid' };
+}
+
+export async function verifyCaptcha(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor, body: { challengeId: string; answer: unknown; trail?: unknown; env?: unknown; behavior?: unknown; touch?: boolean; keyboard?: boolean }, now = new Date()): Promise<{ result: CaptchaVerifyResult; event?: EventInput }> {
+  const pre = await precheck(deps, rt, visitor, now, { issue: false });
+  if (pre) {
+    const blocked = pre.reasons.some((r) => r === 'R_IP_BLOCKLIST' || r === 'R_ASN_BLOCKLIST' || r === 'R_JA3_TOOL' || r === 'R_CHALLENGE_EXHAUSTED' || r === 'R_SCORE_BLOCK');
+    return {
+      result: { success: false, error: blocked ? 'blocked' : 'rate-limited', attemptsLeft: 0 },
+      event: { mode: rt.policy.mode, kind: 'request', action: 'block', reasons: pre.reasons, score: 100, path: '/captcha', hasToken: false, trace: makeTrace(pre.stages, pre.signals) },
+    };
+  }
+  const out = await verifyPuzzle(deps, rt, visitor, body, { now, nowSec: Math.floor(now.getTime() / 1000), captcha: true });
+  return { result: captchaResult(out, rt.policy.challenge.maxAttempts), event: out.event };
+}
+
+// ---------- 网站后端校验凭证 ----------
+
+export type SiteverifyDeps = { db: Db; store: { bySiteKey(siteKey: string): Promise<SiteRuntime | null> } };
+
+/**
+ * 网站后端拿着 secret 和凭证来校验。凭证是 HS256 的 JWT，先用调用方给的 secret 验签；
+ * 验过了再确认这把 secret 就是这个站点现在用的那把（密钥轮换后旧密钥立刻作废）。
+ * 失败时为了分清「密钥错了」还是「凭证错了」，按凭证里声称的站点去查一次真正的密钥。
+ */
+export async function siteverify(deps: SiteverifyDeps, secret: string, response: string, remoteip?: string): Promise<SiteverifyResult> {
+  const fail = (code: SiteverifyError): SiteverifyResult => ({ success: false, error_codes: [code] });
+  if (!secret) return fail('missing-input-secret');
+  if (!response) return fail('missing-input-response');
+  if (response.length > 4096 || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(response)) return fail('invalid-input-response');
+
+  let ipPrefixValue: string | null | undefined;
+  if (remoteip) {
+    const ip = normalizeIp(remoteip);
+    if (!ip) return fail('bad-request');
+    ipPrefixValue = ipPrefix(ip);
+  }
+  // 先按表单凭证验，再按通行令牌验。两种凭证只是 typ 不同。
+  const asCaptcha = verifyToken({ token: response, secret, type: 'captcha', siteKey: null, ipPrefix: ipPrefixValue, uaHash: undefined });
+  let verified = asCaptcha;
+  if (!verified.ok && verified.reason !== 'expired' && verified.reason !== 'binding') {
+    verified = verifyToken({ token: response, secret, type: 'clearance', siteKey: null, ipPrefix: ipPrefixValue, uaHash: undefined });
+  }
+
+  if (!verified.ok) {
+    if (verified.reason === 'expired') return fail('expired-input-response');
+    if (verified.reason === 'binding') return fail('ip-mismatch');
+    // 分不清是密钥错还是凭证错：看看凭证里说的站点真正用的密钥是不是调用方给的这把。
+    const site = await deps.store.bySiteKey(siteKeyOf(response) ?? '');
+    if (!site || site.secret !== secret) return fail('invalid-input-secret');
+    return fail('invalid-input-response');
+  }
+
+  const c = verified.claims;
+  // 签名对，还要是当前的密钥。轮换过的旧密钥签出来的凭证不再认。
+  const site = await deps.store.bySiteKey(c.sub);
+  if (!site || site.secret !== secret) return fail('invalid-input-secret');
+  // 表单凭证只能用一次。通行令牌在一次通行里会被后端反复校验，不做一次性。
+  if (c.typ === 'captcha' && !(await consumeChallenge(deps.db, `cap:${c.jti}`, c.sub, new Date(c.exp * 1000)))) return fail('timeout-or-duplicate');
+  return { success: true, challenge_ts: new Date(c.iat * 1000).toISOString(), sitekey: c.sub, level: c.lvl, ...(c.kind ? { kind: c.kind } : {}) };
+}
+
+/** 从没验签的凭证里读站点标识，只为失败时查密钥用。读不到就当没有。 */
+function siteKeyOf(token: string): string | null {
+  try {
+    const payload = JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8')) as { sub?: unknown };
+    return typeof payload.sub === 'string' && payload.sub.length <= 64 ? payload.sub : null;
+  } catch {
+    return null;
+  }
+}

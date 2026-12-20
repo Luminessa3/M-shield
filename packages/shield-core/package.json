@@ -1,0 +1,22 @@
+{
+  "name": "@mshield/shield-core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "M-Shield 的核心判定逻辑：工作量证明、令牌、访客 IP 解析、信号评分、轨迹分析。纯计算，不做 I/O。",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --import tsx --test \"test/**/*.test.ts\""
+  },
+  "devDependencies": {
+    "@types/node": "20.19.43",
+    "tsx": "4.23.16",
+    "typescript": "5.9.3"
+  }
+}

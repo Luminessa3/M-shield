@@ -1,0 +1,24 @@
+{
+  "name": "mshield",
+  "version": "0.1.0",
+  "private": true,
+  "description": "M-Shield：网站防 CC 盾 + 人机验证 + 控制台",
+  "packageManager": "pnpm@11.9.0",
+  "engines": {
+    "node": ">=20.19"
+  },
+  "scripts": {
+    "dev": "pnpm -r --parallel run dev",
+    "dev:api": "pnpm --filter @mshield/api run dev",
+    "dev:console": "pnpm --filter @mshield/console run dev",
+    "build": "pnpm --filter @mshield/console run build",
+    "preview": "pnpm --filter @mshield/console exec vite preview --host 127.0.0.1 --port 4173 --strictPort",
+    "typecheck": "pnpm -r run typecheck",
+    "test": "pnpm -r --if-present run test",
+    "seed": "pnpm --filter @mshield/api exec tsx scripts/seed-dev.ts",
+    "sdk": "pnpm --filter @mshield/sdk run build",
+    "assets": "pnpm --filter @mshield/api run assets",
+    "e2e": "pnpm --filter @mshield/api exec tsx scripts/e2e-browser.ts",
+    "smoke": "pnpm --filter @mshield/console run smoke"
+  }
+}
