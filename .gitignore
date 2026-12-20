@@ -2,6 +2,7 @@ node_modules/
 dist/
 coverage/
 .data/
+release/
 *.tsbuildinfo
 .env
 .env.*
@@ -11,3 +12,4 @@ coverage/
 Thumbs.db
 .idea/
 .vscode/
+apps/api/mshield-release.zip

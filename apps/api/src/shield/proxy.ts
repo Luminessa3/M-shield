@@ -20,18 +20,45 @@ export class OriginError extends Error {
     readonly kind: OriginFailure,
   ) {
     super(message);
+    this.name = 'OriginError';
   }
+}
+
+/** 把 Node 的网络错误变成一句能看懂的话：错误码、系统调用、主机名。 */
+function describeErrno(err: NodeJS.ErrnoException & { hostname?: string }): string {
+  return [err.code, err.syscall, err.hostname, err.message].filter(Boolean).join(' ');
+}
+
+/** 回源失败的原因，记进事件、也写进日志。没有它，线上只能看到「连不上源站」，查不出为什么。 */
+export function describeOriginError(err: unknown): string {
+  return err instanceof OriginError ? `${err.kind}: ${err.message}` : describeErrno(err as NodeJS.ErrnoException);
 }
 
 /** 逐跳的头：只管这一次连接，不能往下一跳传。 */
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'proxy-connection']);
 
-function makeAgent(): http.Agent {
+function makeHttpAgent(): http.Agent {
   // 空闲连接留着复用；60 秒没用上就关掉，不占源站的连接数。
   return new http.Agent({ keepAlive: true, keepAliveMsecs: 15_000, maxSockets: 256, timeout: 60_000 });
 }
 
-const agents = { http: makeAgent(), https: makeAgent() as https.Agent };
+/** 额外信任的 CA 证书（PEM 内容）。源站用的是私有 CA 签的证书时，由 MESHIELD_ORIGIN_CA_FILE 配进来；不配就只信任系统自带的根证书。 */
+let extraCa: string | undefined;
+
+function makeHttpsAgent(): https.Agent {
+  // 必须是 https.Agent：它负责建 TLS 连接。传 http.Agent 进去的话连接不会握手，请求会一直挂到超时。
+  // 2026-12-20 线上首次部署就是这样：所有本地测试用的源站都是 http，到了线上对着 https 的源站全部 502。
+  return new https.Agent({ keepAlive: true, keepAliveMsecs: 15_000, maxSockets: 256, timeout: 60_000, ...(extraCa ? { ca: [extraCa] } : {}) });
+}
+
+const agents = { http: makeHttpAgent(), https: makeHttpsAgent() };
+
+/** 设定额外信任的 CA。服务启动时调一次；已有的空闲连接会被关掉，之后的回源用新的信任列表。 */
+export function setOriginCa(pem: string | null | undefined): void {
+  extraCa = pem ?? undefined;
+  agents.https.destroy();
+  agents.https = makeHttpsAgent();
+}
 
 export interface OriginRequestInit {
   method: string;
@@ -43,34 +70,36 @@ export interface OriginRequestInit {
 
 /** 发出请求，等到源站的响应头回来。之后响应体还在 res 里，由调用方读。 */
 export function requestOrigin(url: URL, init: OriginRequestInit): Promise<IncomingMessage> {
+  const secure = url.protocol === 'https:';
+  const client = secure ? https : http;
   return new Promise((resolve, reject) => {
-    const client = url.protocol === 'https:' ? https : http;
     let settled = false;
     const fail = (err: unknown, kind: OriginFailure): void => {
       if (settled) return;
       settled = true;
-      reject(err instanceof OriginError ? err : new OriginError(err instanceof Error ? err.message : String(err), kind));
+      reject(err instanceof OriginError ? err : new OriginError(describeErrno(err as NodeJS.ErrnoException), kind));
     };
     const req = client.request(
       url,
-      { method: init.method, headers: init.headers, agent: url.protocol === 'https:' ? agents.https : agents.http, servername: url.hostname },
+      { method: init.method, headers: init.headers, agent: secure ? agents.https : agents.http, servername: url.hostname },
       (res) => {
         if (settled) {
           res.destroy();
           return;
         }
         settled = true;
-        res.setTimeout(init.bodyIdleMs, () => res.destroy(new OriginError('源站响应中断', 'timeout')));
+        res.setTimeout(init.bodyIdleMs, () => res.destroy(new OriginError('源站响应中途断开', 'timeout')));
         resolve(res);
       },
     );
+    // 等响应头的超时。边缘 30 秒会断开，所以这个值必须比它短。
     req.setTimeout(init.headersTimeoutMs, () => {
-      req.destroy(new OriginError('源站没有及时响应', 'timeout'));
-      fail(new OriginError('源站没有及时响应', 'timeout'), 'timeout');
+      req.destroy(new OriginError(`源站 ${url.hostname} 在 ${Math.round(init.headersTimeoutMs / 1000)} 秒内没有响应`, 'timeout'));
+      fail(new OriginError(`源站 ${url.hostname} 在 ${Math.round(init.headersTimeoutMs / 1000)} 秒内没有响应`, 'timeout'), 'timeout');
     });
     req.on('error', (err: NodeJS.ErrnoException) => {
       const kind: OriginFailure = err.code === 'ETIMEDOUT' || err.code === 'ESOCKETTIMEDOUT' ? 'timeout' : err.code === 'ECONNRESET' && settled ? 'aborted' : 'connect';
-      fail(new OriginError(err.message, kind), kind);
+      fail(new OriginError(describeErrno(err), kind), kind);
     });
     if (init.body) {
       init.body.on('error', () => req.destroy(new OriginError('访客中断了上传', 'aborted')));

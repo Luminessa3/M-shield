@@ -3,9 +3,10 @@ import cookie from '@fastify/cookie';
 import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import type { Config } from './config';
+import { registerConsole } from './console';
 import { openDatabase, type Db } from './db/db';
 import { runMigrations } from './db/migrate';
-import { setErrorHandler } from './lib/errors';
+import { setErrorHandler, setJsonNotFoundHandler } from './lib/errors';
 import { bootstrapOwner } from './modules/auth';
 import { registerAuthHooks } from './plugins/auth';
 import { registerRoutes } from './routes';
@@ -26,6 +27,8 @@ export interface BuiltServer {
   migrations: string[];
   bootstrap: 'created' | 'skipped' | 'none';
   shield: ShieldServices;
+  /** 是否在同一个站点里发出了控制台的页面。 */
+  consoleMounted: boolean;
 }
 
 export async function buildServer(config: Config, opts: BuildServerOptions = {}): Promise<BuiltServer> {
@@ -74,10 +77,14 @@ export async function buildServer(config: Config, opts: BuildServerOptions = {})
     build: await detectClientBuild(settings.clientDir),
     originHeadersTimeoutMs: settings.originHeadersTimeoutMs,
     originBodyIdleMs: settings.originBodyIdleMs,
+    originCaFile: settings.originCaFile,
     cookieSecure: config.cookieSecure,
   });
   app.decorate('shield', shield);
   await app.register(shieldPlugin);
+  // 控制台的页面在同一个站点里时，由它接管「没有对应路由的网页请求」；否则一律按接口返回 JSON 404。
+  const consoleMounted = registerConsole(app, config);
+  if (!consoleMounted) setJsonNotFoundHandler(app);
 
   if (ownsDb) {
     app.addHook('onClose', async () => {
@@ -94,5 +101,8 @@ export async function buildServer(config: Config, opts: BuildServerOptions = {})
   if (!shield.deps.pack.ready) {
     app.log.warn({ dir: settings.assetsDir }, '没有找到题目素材，交互验证会返回「暂时不可用」。运行 pnpm assets 生成素材。');
   }
-  return { app, db, migrations, bootstrap, shield };
+  if (config.env === 'production' && config.database.mode !== 'postgres') {
+    app.log.warn('生产环境没有配置 MESHIELD_DATABASE_URL：数据只存在实例本地，实例休眠或重启后会丢失。');
+  }
+  return { app, db, migrations, bootstrap, shield, consoleMounted };
 }

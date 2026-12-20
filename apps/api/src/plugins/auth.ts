@@ -43,6 +43,22 @@ export function isAllowedOrigin(origin: string, config: Pick<Config, 'corsOrigin
   return config.env === 'development' && isLoopbackOrigin(origin);
 }
 
+/** 这次请求自己所在的源：协议取 X-Forwarded-Proto（在反向代理后面时由代理写入），没有就看连接是否加密。 */
+export function requestOrigin(req: FastifyRequest): string {
+  const forwarded = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0]?.trim();
+  const proto = forwarded || ((req.raw.socket as { encrypted?: boolean } | undefined)?.encrypted ? 'https' : 'http');
+  return `${proto}://${req.headers.host ?? ''}`;
+}
+
+/**
+ * 请求里带的 Origin 是不是就是请求自己的源。同源的写请求天然可信，不用进白名单：
+ * 控制台和接口部署在同一个站点时，站长不用再把自己的域名填进 CORS 白名单。
+ */
+export function isSameOrigin(req: FastifyRequest): boolean {
+  const origin = req.headers.origin;
+  return origin !== undefined && origin === requestOrigin(req);
+}
+
 /**
  * 控制台接口（/api/ 下）的跨域处理。访客的浏览器调用的防护盾接口在 shield/api.ts 里另有一套（全开，不带 Cookie）。
  * 为什么不用 @fastify/cors：它对预检请求的处理是全局的，会把防护盾接口的预检也按控制台的白名单拦下来。
@@ -50,7 +66,7 @@ export function isAllowedOrigin(origin: string, config: Pick<Config, 'corsOrigin
 export function handleConsoleCors(app: FastifyInstance, req: FastifyRequest, reply: FastifyReply): boolean {
   if (!req.url.startsWith('/api/')) return false;
   const origin = req.headers.origin;
-  const allowed = origin !== undefined && isAllowedOrigin(origin, app.config);
+  const allowed = origin !== undefined && (isSameOrigin(req) || isAllowedOrigin(origin, app.config));
   if (allowed) {
     reply.header('access-control-allow-origin', origin).header('vary', 'Origin').header('access-control-allow-credentials', 'true');
   }
@@ -73,9 +89,9 @@ export async function registerAuthHooks(app: FastifyInstance): Promise<void> {
     if (!req.url.startsWith('/api/')) return;
     if (handleConsoleCors(app, req, reply)) return;
     if (MUTATING_METHODS.has(req.method)) {
-      // Cookie 已经是 SameSite=Lax，这里再做一层：浏览器发来的写请求，来源必须在白名单里。
+      // Cookie 已经是 SameSite=Lax，这里再做一层：浏览器发来的写请求，来源必须是同一个源，或者在白名单里。
       const origin = req.headers.origin;
-      if (origin && !isAllowedOrigin(origin, app.config)) {
+      if (origin && !isSameOrigin(req) && !isAllowedOrigin(origin, app.config)) {
         throw new AppError(403, 'ORIGIN_NOT_ALLOWED', '请求来源不被允许');
       }
     }

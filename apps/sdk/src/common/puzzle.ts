@@ -41,10 +41,16 @@ export function renderSlider(container: HTMLElement, puzzle: SliderPuzzle, asset
     const bg = h('img', { src: assetUrl(puzzle.bgUrl, assetBase), alt: '', draggable: 'false' });
     bg.style.width = `${displayWidth}px`;
     bg.style.height = `${displayHeight}px`;
-    const piece = h('img', { class: 'ms-piece', src: assetUrl(puzzle.pieceUrl, assetBase), alt: '', draggable: 'false' });
+    // 拼块可能是一张单独的图片，也可能是图集里的一块。统一用背景图来画：把整张图按显示比例缩放
+    // （比例 = 拼块的显示宽度 ÷ 拼块在图里的宽度），再用背景位置把要的那一块挪进来。
+    const piece = h('div', { class: 'ms-piece', 'aria-hidden': 'true' });
+    const pieceScale = pieceWidth / puzzle.pw;
     piece.style.width = `${pieceWidth}px`;
     piece.style.height = `${pieceHeight}px`;
     piece.style.top = `${Math.round(puzzle.pieceY / scale)}px`;
+    piece.style.backgroundImage = `url("${assetUrl(puzzle.pieceUrl, assetBase)}")`;
+    piece.style.backgroundSize = `${(puzzle.pieceSheetW * pieceScale).toFixed(3)}px ${(puzzle.pieceSheetH * pieceScale).toFixed(3)}px`;
+    piece.style.backgroundPosition = `${-(puzzle.pieceSx * pieceScale).toFixed(3)}px ${-(puzzle.pieceSy * pieceScale).toFixed(3)}px`;
     const thumb = h('div', { class: 'ms-thumb', role: 'slider', tabindex: '0', 'aria-label': '拖动滑块完成验证', 'aria-valuemin': '0', 'aria-valuemax': String(Math.round(maxLeft)), 'aria-valuenow': '0' }, '⟨⟩');
     const track = h('div', { class: 'ms-track' }, thumb);
     const hint = h('div', { class: 'ms-hint', 'aria-live': 'polite' }, '拖动滑块，把拼块移到缺口处');
@@ -157,12 +163,23 @@ export function renderClickText(container: HTMLElement, puzzle: ClickTextPuzzle,
       hint.textContent = picked.length === 0 ? `按顺序点击 ${puzzle.prompt.length} 个字` : `已点击 ${picked.length} / ${puzzle.prompt.length}`;
     };
     for (const cell of puzzle.cells) {
-      const el = h('div', { class: 'ms-cell', 'data-id': cell.id, role: 'button', tabindex: '0', 'aria-label': `第 ${picked.length + 1} 个字` }, h('img', { src: assetUrl(cell.img, assetBase), alt: '', draggable: 'false' }));
-      el.style.width = `${Math.round(puzzle.cell * scale)}px`;
-      el.style.height = `${Math.round(puzzle.cell * scale)}px`;
+      const el = h('div', { class: 'ms-cell', 'data-id': cell.id, role: 'button', tabindex: '0', 'aria-label': '一个字' });
+      const size = puzzle.cell * scale;
+      el.style.width = `${Math.round(size)}px`;
+      el.style.height = `${Math.round(size)}px`;
       el.style.left = `${Math.round(cell.x * scale)}px`;
       el.style.top = `${Math.round(cell.y * scale)}px`;
       el.style.transform = `rotate(${cell.r}deg)`;
+      const src = assetUrl(cell.img, assetBase);
+      if (cell.ow && cell.oh && cell.sw && cell.sh) {
+        // 图集里的一块：按显示大小和这个字的原始大小之比缩放整张图集，再用背景位置挪到这个字。
+        const k = size / cell.ow;
+        el.style.backgroundImage = `url("${src}")`;
+        el.style.backgroundSize = `${(cell.sw * k).toFixed(3)}px ${(cell.sh * k).toFixed(3)}px`;
+        el.style.backgroundPosition = `${(-(cell.ox ?? 0) * k).toFixed(3)}px ${(-(cell.oy ?? 0) * k).toFixed(3)}px`;
+      } else {
+        el.append(h('img', { src, alt: '', draggable: 'false' }));
+      }
       el.addEventListener('click', () => pick(cell.id));
       el.addEventListener('keydown', (e) => {
         if (e.key === 'Enter' || e.key === ' ') {

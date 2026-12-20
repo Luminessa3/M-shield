@@ -1,4 +1,4 @@
-import { PGlite } from '@electric-sql/pglite';
+import type { PGlite } from '@electric-sql/pglite';
 import pg from 'pg';
 
 export type DbMode = 'pglite' | 'postgres';
@@ -45,6 +45,8 @@ function wrapClient(client: MiniClient): Queryable {
 }
 
 async function openPglite(dir: string): Promise<Db> {
+  // 动态引入：生产环境的发布包用外部 Postgres，不带这个包（它带着十几兆的 WASM）。只在真的要用时才加载。
+  const { PGlite } = (await import('@electric-sql/pglite')) as typeof import('@electric-sql/pglite');
   const client = dir === ':memory:' ? new PGlite() : new PGlite(dir);
   await client.waitReady;
   const main = wrapClient(client as unknown as MiniClient);

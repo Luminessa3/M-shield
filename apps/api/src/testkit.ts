@@ -128,8 +128,10 @@ export function testConfig(overrides: Partial<Config> = {}): Config {
       assetsDir: dirs.assetsDir,
       originHeadersTimeoutMs: 3_000,
       originBodyIdleMs: 3_000,
+      originCaFile: null,
       maintenanceIntervalMs: 0,
     },
+    consoleDir: join(dirs.clientDir, 'no-console'),
     ...overrides,
   };
 }

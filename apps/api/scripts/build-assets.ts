@@ -14,7 +14,7 @@
  * 环境变量 ASSET_BACKGROUNDS 控制取多少张壁纸（默认 36）。
  */
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
@@ -23,14 +23,18 @@ import { downloadImage, fetchWallpaper } from '../src/modules/assets/wallpaper';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const OUT = resolve(here, '..', 'assets');
-const BACKGROUNDS = Number(process.env.ASSET_BACKGROUNDS ?? 36);
+const BACKGROUNDS = Number(process.env.ASSET_BACKGROUNDS ?? 48);
 const VARIANTS_PER_BG = 2;
 const BG_W = 520;
 const BG_H = 260;
 const PIECE = 62;
 /** 形状的凸起会超出 62×62，所以拼块图上下各多留 10 像素。 */
 const PIECE_PAD = 10;
-const GLYPH_VARIANTS = 3;
+/**
+ * 每个字几张字形图。默认 1：平台限制部署包最多 1000 个文件，素材要省着用；
+ * 变体只是观感上的多样，对防识别没有实质贡献（起作用的是干扰线和旋转）。
+ */
+const GLYPH_VARIANTS = Number(process.env.ASSET_GLYPH_VARIANTS ?? 1);
 const GLYPH_SIZE = 112;
 
 /** 点字用的字表：千字文里挑的字，都是常见字，字形各不相同。 */
@@ -88,11 +92,14 @@ async function buildPuzzles(): Promise<void> {
   const dir = join(OUT, 'puzzles');
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
-  const backgrounds: Array<{ id: string; file: string; w: number; h: number; pieces: Array<{ id: string; file: string; x: number; y: number; w: number; h: number }> }> = [];
+  type Piece = { id: string; x: number; y: number; w: number; h: number; buf: Buffer };
+  const pieces: Piece[] = [];
+  const backgrounds: Array<{ id: string; file: string; w: number; h: number; pieces: Array<{ id: string }> }> = [];
   const seen = new Set<string>();
   let ok = 0;
   let attempts = 0;
   const failures: string[] = [];
+  const pieceH = PIECE + PIECE_PAD * 2;
   while (ok < BACKGROUNDS && attempts < BACKGROUNDS * 4) {
     attempts += 1;
     try {
@@ -111,18 +118,17 @@ async function buildPuzzles(): Promise<void> {
         const x = Math.round(70 + rng() * (BG_W - PIECE - 140));
         const y = Math.round(24 + rng() * (BG_H - PIECE - 48));
         const path = piecePath(PIECE, rng);
-        const pieceH = PIECE + PIECE_PAD * 2;
         const mask = await sharp(svg(PIECE, pieceH, `<path d="${path}" transform="translate(0,${PIECE_PAD})" fill="#fff"/>`), { density: 144 }).resize(PIECE, pieceH).png().toBuffer();
         const region = await base.clone().extract({ left: x, top: y - PIECE_PAD, width: PIECE, height: pieceH }).ensureAlpha().png().toBuffer();
         const pieceBuf = await sharp(region).composite([{ input: mask, blend: 'dest-in' }]).png({ compressionLevel: 9 }).toBuffer();
-        const pieceFile = hashName(`${bgHash}-p${v}`, pieceBuf, 'png');
-        writeFileSync(join(dir, pieceFile), pieceBuf);
+        const id = `${bgHash}-p${v}`;
+        pieces.push({ id, x, y: y - PIECE_PAD, w: PIECE, h: pieceH, buf: pieceBuf });
 
         const hole = await sharp(svg(BG_W, BG_H, `<path d="${path}" transform="translate(${x},${y})" fill="rgba(0,0,0,0.62)" stroke="rgba(255,255,255,0.92)" stroke-width="2"/>`), { density: 144 }).resize(BG_W, BG_H).png().toBuffer();
         const bgBuf = await base.clone().composite([{ input: hole, blend: 'over' }]).jpeg({ quality: 82 }).toBuffer();
         const bgFile = hashName(`${bgHash}-v${v}`, bgBuf, 'jpg');
         writeFileSync(join(dir, bgFile), bgBuf);
-        backgrounds.push({ id: `${bgHash}-v${v}`, file: bgFile, w: BG_W, h: BG_H, pieces: [{ id: `${bgHash}-p${v}`, file: pieceFile, x, y: y - PIECE_PAD, w: PIECE, h: pieceH }] });
+        backgrounds.push({ id: `${bgHash}-v${v}`, file: bgFile, w: BG_W, h: BG_H, pieces: [{ id }] });
       }
       ok += 1;
       process.stdout.write(`  滑块背景 ${ok}/${BACKGROUNDS}\r`);
@@ -131,9 +137,27 @@ async function buildPuzzles(): Promise<void> {
       await sleep(500);
     }
   }
-  writeFileSync(join(dir, 'index.json'), JSON.stringify({ version: sha(backgrounds.map((b) => b.file).join(','), 10), backgrounds }, null, 0));
-  console.log(`\n滑块素材：${backgrounds.length} 组（取图尝试 ${attempts} 次${failures.length ? `，失败 ${failures.length} 次：${failures[0]}` : ''}）`);
   if (backgrounds.length === 0) throw new Error('一张滑块素材都没生成，检查壁纸接口是否可用');
+
+  // 所有拼块合成一张图集。平台限制部署包里最多 200 个图片文件，拼块和字形都靠图集来省文件数；
+  // 浏览器端用 CSS 背景图按偏移裁出每一块（见 apps/sdk/src/common/puzzle.ts）。
+  const cols = 10;
+  const rows = Math.ceil(pieces.length / cols);
+  const sheet = sharp({ create: { width: cols * PIECE, height: rows * pieceH, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } }).composite(
+    pieces.map((p, i) => ({ input: p.buf, left: (i % cols) * PIECE, top: Math.floor(i / cols) * pieceH })),
+  );
+  const sheetBuf = await sheet.png({ compressionLevel: 9 }).toBuffer();
+  const sheetFile = hashName('pieces', sheetBuf, 'png');
+  writeFileSync(join(dir, sheetFile), sheetBuf);
+  const byId = new Map(pieces.map((p, i) => [p.id, { ...p, sx: (i % cols) * PIECE, sy: Math.floor(i / cols) * pieceH }]));
+  for (const bg of backgrounds) {
+    const p = byId.get(bg.pieces[0]!.id)!;
+    bg.pieces = [{ id: p.id, file: sheetFile, sx: p.sx, sy: p.sy, w: p.w, h: p.h, x: p.x, y: p.y }];
+  }
+  const imageCount = backgrounds.length + 1;
+  const sheets = { [sheetFile]: { w: cols * PIECE, h: rows * pieceH } };
+  writeFileSync(join(dir, 'index.json'), JSON.stringify({ version: sha(`${backgrounds.map((b) => b.file).join(',')},${sheetFile}`, 10), sheets, backgrounds }, null, 0));
+  console.log(`\n滑块素材：${backgrounds.length} 组，${pieces.length} 块拼块合成 1 张图集（${(sheetBuf.length / 1024).toFixed(0)} KB）；图片文件共 ${imageCount} 个`);
 }
 
 async function buildGlyphs(): Promise<void> {
@@ -146,7 +170,7 @@ async function buildGlyphs(): Promise<void> {
   try {
     const page = await browser.newPage();
     await page.setContent('<html><body></body></html>');
-    const glyphs: Array<{ id: string; file: string; char: string }> = [];
+    const rendered: Array<{ id: string; char: string; buf: Buffer }> = [];
     let index = 0;
     for (const char of CHARS) {
       for (let v = 0; v < GLYPH_VARIANTS; v += 1) {
@@ -185,14 +209,30 @@ async function buildGlyphs(): Promise<void> {
           })(${JSON.stringify([char, index * 7919 + v * 104729 + 13, GLYPH_SIZE])})`,
         )) as string;
         const bytes = Buffer.from(dataUrl.split(',')[1]!, 'base64');
-        const file = hashName(`g-${char.codePointAt(0)!.toString(16)}-${v}`, bytes, 'png');
-        writeFileSync(join(dir, file), bytes);
-        glyphs.push({ id: `g${index}`, file, char });
+        rendered.push({ id: `g${index}`, char, buf: bytes });
         index += 1;
       }
     }
-    writeFileSync(join(dir, 'index.json'), JSON.stringify({ version: sha(glyphs.map((g) => g.file).join(','), 10), glyphs }, null, 0));
-    console.log(`点字素材：${CHARS.length} 个字 × ${GLYPH_VARIANTS} 张 = ${glyphs.length} 张`);
+    // 每 36 个字形（6×6）合成一张图集。
+    const PER_SHEET = 36;
+    const GRID = 6;
+    const glyphs: Array<{ id: string; file: string; char: string; sx: number; sy: number; w: number; h: number }> = [];
+    const sheetFiles: string[] = [];
+    const sheets: Record<string, { w: number; h: number }> = {};
+    for (let s = 0; s * PER_SHEET < rendered.length; s += 1) {
+      const part = rendered.slice(s * PER_SHEET, (s + 1) * PER_SHEET);
+      const sheetBuf = await sharp({ create: { width: GRID * GLYPH_SIZE, height: GRID * GLYPH_SIZE, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
+        .composite(part.map((g, i) => ({ input: g.buf, left: (i % GRID) * GLYPH_SIZE, top: Math.floor(i / GRID) * GLYPH_SIZE })))
+        .png({ compressionLevel: 9 })
+        .toBuffer();
+      const file = hashName(`glyphs-${s}`, sheetBuf, 'png');
+      writeFileSync(join(dir, file), sheetBuf);
+      sheetFiles.push(file);
+      sheets[file] = { w: GRID * GLYPH_SIZE, h: GRID * GLYPH_SIZE };
+      part.forEach((g, i) => glyphs.push({ id: g.id, file, char: g.char, sx: (i % GRID) * GLYPH_SIZE, sy: Math.floor(i / GRID) * GLYPH_SIZE, w: GLYPH_SIZE, h: GLYPH_SIZE }));
+    }
+    writeFileSync(join(dir, 'index.json'), JSON.stringify({ version: sha(sheetFiles.join(','), 10), sheets, glyphs }, null, 0));
+    console.log(`点字素材：${CHARS.length} 个字 × ${GLYPH_VARIANTS} 张 = ${glyphs.length} 张字形，合成 ${sheetFiles.length} 张图集`);
   } finally {
     await browser.close();
   }
@@ -202,7 +242,8 @@ async function main(): Promise<void> {
   mkdirSync(OUT, { recursive: true });
   await buildPuzzles();
   await buildGlyphs();
-  console.log(`素材已写入 ${OUT}`);
+  const images = readdirSync(OUT, { recursive: true }).filter((f) => /\.(png|jpe?g|gif|webp|svg)$/i.test(f));
+  console.log(`素材已写入 ${OUT}（图片文件 ${images.length} 个）`);
 }
 
 main().catch((err) => {

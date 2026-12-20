@@ -59,7 +59,7 @@ export const CSS = `
 @keyframes ms-shake{0%,100%{transform:translateX(0)}20%,60%{transform:translateX(-6px)}40%,80%{transform:translateX(6px)}}
 .ms-slider{position:relative;border-radius:6px;overflow:hidden;touch-action:none;background:#eee}
 .ms-slider img{display:block;width:100%;height:auto;pointer-events:none;-webkit-user-drag:none}
-.ms-piece{position:absolute;top:0;left:0;cursor:grab;-webkit-user-drag:none;filter:drop-shadow(0 2px 3px rgba(0,0,0,.45))}
+.ms-piece{position:absolute;top:0;left:0;cursor:grab;-webkit-user-drag:none;filter:drop-shadow(0 2px 3px rgba(0,0,0,.45));background-repeat:no-repeat}
 .ms-piece:active{cursor:grabbing}
 .ms-track{position:relative;height:36px;margin-top:10px;border-radius:18px;background:#e9edf3}
 .ms-thumb{position:absolute;top:0;left:0;width:36px;height:36px;border-radius:50%;background:#fff;border:1px solid #d9d9d9;box-shadow:0 1px 3px rgba(0,0,0,.2);display:flex;align-items:center;justify-content:center;cursor:grab;color:#888;font-size:12px;user-select:none;touch-action:none}
@@ -67,7 +67,7 @@ export const CSS = `
 .ms-track.is-done .ms-thumb{background:#16a34a;border-color:#16a34a;color:#fff}
 .ms-hint{margin-top:6px;font-size:12px;color:#767676;text-align:center}
 .ms-grid{position:relative;background:#f7f8fa;border-radius:6px;overflow:hidden}
-.ms-cell{position:absolute;cursor:pointer;border-radius:8px;transition:transform .08s,box-shadow .08s}
+.ms-cell{position:absolute;cursor:pointer;border-radius:8px;transition:transform .08s,box-shadow .08s;background-repeat:no-repeat}
 .ms-cell img{display:block;width:100%;height:100%;border-radius:8px;pointer-events:none;-webkit-user-drag:none}
 .ms-cell:hover{transform:scale(1.06)}
 .ms-cell.is-picked{box-shadow:0 0 0 3px ${BRAND}}

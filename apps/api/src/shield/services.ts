@@ -20,6 +20,8 @@ export interface ShieldSettings {
   originHeadersTimeoutMs: number;
   /** 回源时响应体两个数据块之间的最长空闲时间。 */
   originBodyIdleMs: number;
+  /** 额外信任的 CA 证书文件（PEM）。null 表示只信任系统自带的根证书。 */
+  originCaFile: string | null;
   /** Cookie 是否只走 HTTPS。 */
   cookieSecure: boolean;
 }

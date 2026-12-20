@@ -10,14 +10,23 @@ import { layoutClickCells, randomId, seal, unseal } from '@mshield/shield-core';
  * 题目的答案封在 challengeId 里（AES-GCM），客户端拿不到；一个 challengeId 只能提交一次。
  */
 
+/**
+ * 题目素材的索引项。
+ * file 指向的可能是单独的图片，也可能是图集（sprite sheet）：图集里每一块的位置由 sx、sy 给出，宽高是 w、h。
+ * 平台限制部署包里最多 200 个图片文件，所以正式素材的拼块和字形都是合在图集里的；测试素材是单独的小图，sx、sy 为 0。
+ */
 export interface PuzzlePiece {
   id: string;
+  /** 图片或图集的文件名。 */
   file: string;
-  /** 拼块在背景图里的正确位置和尺寸，单位像素，按背景图的原始尺寸计。 */
+  /** 拼块在背景图里的正确位置，单位像素，按背景图的原始尺寸计。 */
   x: number;
   y: number;
   w: number;
   h: number;
+  /** 在图集里的左上角。单独图片时为 0。 */
+  sx?: number;
+  sy?: number;
 }
 
 export interface PuzzleBackground {
@@ -25,23 +34,38 @@ export interface PuzzleBackground {
   file: string;
   w: number;
   h: number;
-  /** 这张背景配套的拼块。每块的位置和形状都不一样。 */
+  /** 这张背景配套的拼块。 */
   pieces: PuzzlePiece[];
 }
 
 export interface GlyphItem {
   id: string;
+  /** 图片或图集的文件名。 */
   file: string;
   char: string;
+  /** 在图集里的左上角和尺寸。单独图片时偏移为 0。 */
+  sx?: number;
+  sy?: number;
+  w?: number;
+  h?: number;
+}
+
+/** 一张图片（或图集）的原始尺寸。客户端按显示比例缩放整张图时要用。 */
+export interface SheetSize {
+  w: number;
+  h: number;
 }
 
 interface PuzzlesIndex {
   version: string;
+  /** 图片文件的原始尺寸。文件名 → 宽高。 */
+  sheets?: Record<string, { w: number; h: number }>;
   backgrounds: PuzzleBackground[];
 }
 
 interface GlyphsIndex {
   version: string;
+  sheets?: Record<string, { w: number; h: number }>;
   glyphs: GlyphItem[];
 }
 
@@ -51,12 +75,15 @@ export class AssetPack {
   readonly version: string;
   readonly backgrounds: PuzzleBackground[];
   readonly glyphs: GlyphItem[];
+  /** 每个图片文件的原始尺寸。 */
+  readonly sheets: ReadonlyMap<string, SheetSize>;
   private readonly glyphsByChar = new Map<string, GlyphItem[]>();
 
-  constructor(version: string, backgrounds: PuzzleBackground[], glyphs: GlyphItem[]) {
+  constructor(version: string, backgrounds: PuzzleBackground[], glyphs: GlyphItem[], sheets: Record<string, { w: number; h: number }> = {}) {
     this.version = version;
     this.backgrounds = backgrounds;
     this.glyphs = glyphs;
+    this.sheets = new Map(Object.entries(sheets));
     for (const g of glyphs) {
       const list = this.glyphsByChar.get(g.char) ?? [];
       list.push(g);
@@ -70,12 +97,17 @@ export class AssetPack {
     const puzzles = JSON.parse(puzzlesRaw) as PuzzlesIndex;
     const glyphs = JSON.parse(glyphsRaw) as GlyphsIndex;
     const backgrounds = (Array.isArray(puzzles.backgrounds) ? puzzles.backgrounds : []).filter((b) => b && Array.isArray(b.pieces) && b.pieces.length > 0);
-    return new AssetPack(`${puzzles.version ?? '0'}/${glyphs.version ?? '0'}`, backgrounds, Array.isArray(glyphs.glyphs) ? glyphs.glyphs : []);
+    return new AssetPack(`${puzzles.version ?? '0'}/${glyphs.version ?? '0'}`, backgrounds, Array.isArray(glyphs.glyphs) ? glyphs.glyphs : [], { ...puzzles.sheets, ...glyphs.sheets });
   }
 
   /** 没有素材时的空包。出题会返回「暂时不可用」，但服务不会崩。 */
   static empty(): AssetPack {
     return new AssetPack('none', [], []);
+  }
+
+  /** 一张图片（或图集）的原始尺寸。索引里没记的，按图片本身就是那一块来算。 */
+  sheetOf(file: string, fallbackW: number, fallbackH: number): SheetSize {
+    return this.sheets.get(file) ?? { w: fallbackW, h: fallbackH };
   }
 
   get sliderReady(): boolean {
@@ -95,9 +127,9 @@ export class AssetPack {
     return ready[Math.floor(Math.random() * ready.length)] ?? null;
   }
 
-  /** 随机取若干个互不相同的字。 */
-  randomChars(count: number): string[] {
-    const chars = [...this.glyphsByChar.keys()];
+  /** 随机取若干个互不相同的字。exclude 里的字不会被取到（比如已经当过目标字的）。 */
+  randomChars(count: number, exclude: readonly string[] = []): string[] {
+    const chars = [...this.glyphsByChar.keys()].filter((c) => !exclude.includes(c));
     const out: string[] = [];
     while (out.length < count && chars.length > 0) {
       const c = chars.splice(Math.floor(Math.random() * chars.length), 1)[0];
@@ -151,6 +183,11 @@ export interface SliderClientView {
   pw: number;
   ph: number;
   pieceY: number;
+  /** 拼块所在图片（或图集）的原始尺寸和拼块在其中的左上角。客户端据此按比例裁出拼块。 */
+  pieceSheetW: number;
+  pieceSheetH: number;
+  pieceSx: number;
+  pieceSy: number;
 }
 
 const slugOf = (value: string): string => value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 24);
@@ -162,6 +199,7 @@ export function issueSlider(pack: AssetPack, puzzleKey: Buffer, binding: string,
   const piece = bg.pieces[Math.floor(Math.random() * bg.pieces.length)];
   if (!piece) return null;
   const sealed: SealedSlider = { k: 'slider', n: randomId(12), exp: Math.floor(now.getTime() / 1000) + CHALLENGE_TTL_SEC, bind: binding, w: bg.w, x: piece.x, y: piece.y };
+  const sheet = pack.sheetOf(piece.file, piece.w, piece.h);
   const view: SliderClientView = {
     bgUrl: `${PUZZLE_ASSET_PATH}/puzzles/${bg.file}`,
     pieceUrl: `${PUZZLE_ASSET_PATH}/puzzles/${piece.file}`,
@@ -170,6 +208,10 @@ export function issueSlider(pack: AssetPack, puzzleKey: Buffer, binding: string,
     pw: piece.w,
     ph: piece.h,
     pieceY: piece.y,
+    pieceSheetW: sheet.w,
+    pieceSheetH: sheet.h,
+    pieceSx: piece.sx ?? 0,
+    pieceSy: piece.sy ?? 0,
   };
   return { sealed, challenge: { challengeId: seal(sealed, puzzleKey), kind: 'slider', slider: view } };
 }
@@ -189,21 +231,33 @@ const CLICK_DECOYS = 3;
 export function issueClickText(pack: AssetPack, puzzleKey: Buffer, binding: string, now: Date): { challenge: CaptchaChallenge; sealed: SealedClickText } | null {
   const targets = pack.randomChars(CLICK_TARGETS);
   if (targets.length < Math.min(2, CLICK_TARGETS)) return null;
-  const decoys = pack.randomChars(CLICK_DECOYS);
-  const items: { id: string; img: string }[] = [];
+  // 干扰字不能和目标字相同，否则题面里会出现两个一模一样的格子。
+  const decoys = pack.randomChars(CLICK_DECOYS, targets);
+  const picked: GlyphItem[] = [];
   const order: string[] = [];
   for (const char of targets) {
     const glyph = pack.randomGlyph(char);
     if (!glyph) return null;
-    items.push({ id: glyph.id, img: `${PUZZLE_ASSET_PATH}/glyphs/${glyph.file}` });
+    picked.push(glyph);
     order.push(glyph.id);
   }
   for (const char of decoys) {
     const glyph = pack.randomGlyph(char);
-    if (glyph) items.push({ id: glyph.id, img: `${PUZZLE_ASSET_PATH}/glyphs/${glyph.file}` });
+    if (glyph) picked.push(glyph);
   }
-  if (items.length < order.length + 2) return null;
-  const cells: ClickCell[] = layoutClickCells(items, { width: CLICK_WIDTH, height: CLICK_HEIGHT, cell: CLICK_CELL, cols: 3, random: Math.random });
+  if (picked.length < order.length + 2) return null;
+  // 每个字形在图片（或图集）里的位置和尺寸也告诉客户端，客户端按它裁出来显示。
+  const meta = new Map(picked.map((g) => [g.id, g]));
+  const cells: ClickCell[] = layoutClickCells(
+    picked.map((g) => ({ id: g.id, img: `${PUZZLE_ASSET_PATH}/glyphs/${g.file}` })),
+    { width: CLICK_WIDTH, height: CLICK_HEIGHT, cell: CLICK_CELL, cols: 3, random: Math.random },
+  ).map((cell) => {
+    const g = meta.get(cell.id)!;
+    const glyphW = g.w ?? 0;
+    const glyphH = g.h ?? 0;
+    const sheet = pack.sheetOf(g.file, glyphW, glyphH);
+    return { ...cell, ox: g.sx ?? 0, oy: g.sy ?? 0, ow: glyphW, oh: glyphH, sw: sheet.w, sh: sheet.h };
+  });
   const sealed: SealedClickText = { k: 'click', n: randomId(12), exp: Math.floor(now.getTime() / 1000) + CHALLENGE_TTL_SEC, bind: binding, order };
   return {
     sealed,

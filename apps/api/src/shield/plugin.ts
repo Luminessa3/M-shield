@@ -19,11 +19,12 @@ import {
   stepFromAction,
   type EventInput,
   type JudgeOptions,
+  type Trace,
 } from './engine';
 import { EventRecorder } from './events';
 import { pageHeaders, renderChallengePage, type PageConfig } from './page';
 import { AssetPack } from './puzzles';
-import { buildClientHeaders, buildOriginHeaders, OriginError, requestOrigin, sendOriginError } from './proxy';
+import { buildClientHeaders, buildOriginHeaders, describeOriginError, OriginError, requestOrigin, sendOriginError, setOriginCa } from './proxy';
 import { bumpRates } from './rate';
 import { SearchBotVerifier } from './searchbot';
 import type { ShieldServices, ShieldSettings } from './services';
@@ -45,6 +46,17 @@ export async function createShieldServices(db: Db, masterKey: Buffer, settings: 
   const store = new SiteStore(db, masterKey);
   const recorder = new EventRecorder(db);
   const verifier = new SearchBotVerifier();
+  // 源站用私有 CA 签的证书时，把那张 CA 加进回源的信任列表。文件读不到就直接报错：配了却没生效比报错更糟。
+  if (settings.originCaFile) {
+    let pem: string;
+    try {
+      pem = await readFile(settings.originCaFile, 'utf8');
+    } catch (err) {
+      throw new Error(`MESHIELD_ORIGIN_CA_FILE 指向的文件读不到：${settings.originCaFile}（${err instanceof Error ? err.message : String(err)}）`);
+    }
+    if (!/BEGIN CERTIFICATE/.test(pem)) throw new Error(`MESHIELD_ORIGIN_CA_FILE 里不是 PEM 格式的证书：${settings.originCaFile}`);
+    setOriginCa(pem);
+  }
   let pack: AssetPack;
   try {
     pack = await AssetPack.load(settings.assetsDir);
@@ -252,6 +264,12 @@ interface ForwardOptions {
   level?: string | null;
 }
 
+/** 在判定过程后面再补一步。事件是放完响应才记的，所以回源这一步是最后加上去的。 */
+function withStage(trace: EventInput['trace'], stage: { stage: string; verdict: 'pass' | 'fail' | 'challenge' | 'block' | 'skip'; summary?: string }): Trace | undefined {
+  if (!trace) return undefined;
+  return { ...trace, stages: [...trace.stages, stage] };
+}
+
 /** 回源并把响应流回去。有事件要记时，等响应传完再记，这样能带上状态码和字节数。 */
 async function forward(svc: ShieldServices, req: FastifyRequest, reply: FastifyReply, rt: NonNullable<Awaited<ReturnType<SiteStore['bySlug']>>>, visitor: ReturnType<typeof visitorFromRequest>, target: Target, opts: ForwardOptions): Promise<void> {
   const { settings } = svc;
@@ -265,8 +283,11 @@ async function forward(svc: ShieldServices, req: FastifyRequest, reply: FastifyR
   } catch (err) {
     // 访客自己断开的，不用再回什么。
     if (err instanceof OriginError && err.kind === 'aborted') return;
+    // 真正的原因写进日志，也记进事件：线上看不到进程日志时，控制台的事件详情里也能查到。
+    const reason = describeOriginError(err);
+    req.log.warn({ err, siteId: rt.site.id, origin: target.origin.host, reason }, 'origin request failed');
     const failed = sendOriginError(reply, err);
-    if (opts.event) svc.recorder.record(rt.site.id, visitor, { ...opts.event, status: failed.status, bytes: 0 });
+    if (opts.event) svc.recorder.record(rt.site.id, visitor, { ...opts.event, status: failed.status, bytes: 0, trace: withStage(opts.event.trace, { stage: 'origin', verdict: 'fail', summary: reason }) });
     return;
   }
   const status = res.statusCode ?? 502;
@@ -274,7 +295,7 @@ async function forward(svc: ShieldServices, req: FastifyRequest, reply: FastifyR
     // 不做 WebSocket 之类的协议升级。
     res.destroy();
     reply.header('cache-control', 'no-store').code(502).type('text/plain; charset=utf-8').send('M-Shield: 这个入口不支持协议升级。\n');
-    if (opts.event) svc.recorder.record(rt.site.id, visitor, { ...opts.event, status: 502, bytes: 0 });
+    if (opts.event) svc.recorder.record(rt.site.id, visitor, { ...opts.event, status: 502, bytes: 0, trace: withStage(opts.event.trace, { stage: 'origin', verdict: 'fail', summary: '源站要求升级协议，不支持' }) });
     return;
   }
   reply.code(status).headers(buildClientHeaders(res));
@@ -283,7 +304,12 @@ async function forward(svc: ShieldServices, req: FastifyRequest, reply: FastifyR
   const record = (): void => {
     if (recorded || !opts.event) return;
     recorded = true;
-    svc.recorder.record(rt.site.id, visitor, { ...opts.event, status, bytes });
+    svc.recorder.record(rt.site.id, visitor, {
+      ...opts.event,
+      status,
+      bytes,
+      trace: withStage(opts.event.trace, { stage: 'origin', verdict: status >= 400 ? 'fail' : 'pass', summary: `源站返回 ${status}${bytes ? `，${Math.round(bytes / 1024)} KB` : ''}` }),
+    });
   };
   if (req.method === 'HEAD') {
     res.resume();

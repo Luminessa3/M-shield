@@ -1,0 +1,177 @@
+/**
+ * 发布包的冒烟测试：真的把 release/server.mjs 跑起来，从外面当它是线上服务来检查。
+ *   - 进程能起、迁移能跑、健康检查通过
+ *   - 控制台页面、脚本、素材能取到；未知地址按接口返回 JSON 404
+ *   - 登录 → 建站 → 浏览器打开受保护的站点 → 无感验证 → 进入源站
+ *   - 冷启动时间（进程启动到健康检查通过）
+ *
+ * 运行：pnpm --filter @mshield/api exec node scripts/release-smoke.mjs [发布目录]
+ * 不碰 release/.env 里的数据库：用环境变量把 PGlite 指到临时目录。要是配了外部 Postgres，这个测试也会真连它（只读）。
+ */
+import assert from 'node:assert/strict';
+import { spawn, execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright-core';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const release = resolve(process.argv[2] ?? join(here, '..', 'release'));
+const PORT = Number(process.env.RELEASE_SMOKE_PORT ?? 4789);
+const BASE = `http://127.0.0.1:${PORT}`;
+const BROWSERS = ['C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', 'C:/Program Files/Microsoft/Edge/Application/msedge.exe', 'C:/Program Files/Google/Chrome/Application/chrome.exe'];
+const HIDE = `Object.defineProperty(Navigator.prototype,'webdriver',{get:function(){return false},configurable:true});(function(){var d=console.debug.bind(console);console.debug=function(){var a=Array.prototype.map.call(arguments,function(x){return typeof x==='object'&&x!==null?'[object]':x});d.apply(console,a)}})();`;
+const HUMAN_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const results = [];
+const check = (name, ok, detail = '') => {
+  results.push({ name, ok });
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? ` — ${detail}` : ''}`);
+};
+
+async function main() {
+  assert.ok(existsSync(join(release, 'server.mjs')), `发布目录里没有 server.mjs：${release}`);
+  const dataDir = mkdtempSync(join(tmpdir(), 'mshield-release-smoke-'));
+  const envText = existsSync(join(release, 'mshield.env')) ? readFileSync(join(release, 'mshield.env'), 'utf8') : '';
+  const hasPostgres = /^MESHIELD_DATABASE_URL=\S+/m.test(envText);
+  // 和 run.sh 做的一样：把 mshield.env 里的配置加载进环境。这里直接启动 node，不经过 run.sh。
+  const fileEnv = Object.fromEntries(
+    envText.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#') && /^[A-Za-z_][A-Za-z0-9_]*=/.test(l)).map((l) => {
+      const i = l.indexOf('=');
+      return [l.slice(0, i), l.slice(i + 1)];
+    }),
+  );
+
+    // 测试里的源站是本机的假站；生产默认不许源站指向内网，所以这一项只在这次测试里放开。
+    // 对外地址和监听地址也改成本机的：配置里写的是线上域名。
+    const smokeEnv = { ...process.env, ...fileEnv, NODE_ENV: 'production', HOST: '127.0.0.1', PORT: String(PORT), MESHIELD_PGLITE_DIR: join(dataDir, 'pglite'), MESHIELD_CORS_ORIGINS: `http://127.0.0.1:${PORT}`, MESHIELD_PUBLIC_URL: BASE, MESHIELD_ALLOW_PRIVATE_ORIGINS: 'true' };
+    delete smokeEnv.MESHIELD_DATABASE_URL;
+    const child = spawn(process.execPath, ['server.mjs'], {
+      cwd: release,
+      env: smokeEnv,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let logs = '';
+  child.stdout.on('data', (d) => (logs += d.toString()));
+  child.stderr.on('data', (d) => (logs += d.toString()));
+
+  const t0 = Date.now();
+  let ready = false;
+  for (let i = 0; i < 150; i += 1) {
+    try {
+      const res = await fetch(`${BASE}/healthz`, { signal: AbortSignal.timeout(1000) });
+      if (res.ok) {
+        ready = true;
+        break;
+      }
+    } catch {
+      // 还没起来
+    }
+    await sleep(200);
+  }
+  const coldMs = Date.now() - t0;
+  if (!ready) {
+    console.log(logs.slice(-3000));
+    throw new Error('服务没有起来');
+  }
+  check('发布包：服务启动、健康检查通过', ready, `冷启动 ${coldMs} ms${hasPostgres ? '（外部 Postgres）' : '（PGlite）'}`);
+
+  const readyRes = await fetch(`${BASE}/readyz`);
+  check('发布包：数据库可用', (await readyRes.json()).ok === true);
+  const index = await fetch(`${BASE}/`, { headers: { accept: 'text/html' } });
+  const indexText = await index.text();
+  check('发布包：根路径是控制台页面', index.status === 200 && /<div id="root">/.test(indexText) && indexText.includes('/assets/'));
+  const assetMatch = /src="(\/assets\/index-[^"]+\.js)"/.exec(indexText);
+  const asset = await fetch(`${BASE}${assetMatch?.[1] ?? '/assets/none.js'}`);
+  check('发布包：控制台脚本能取到、长缓存', asset.status === 200 && /immutable/.test(asset.headers.get('cache-control') ?? ''));
+  const spa = await fetch(`${BASE}/sites/abc/setup`, { headers: { accept: 'text/html' } });
+  check('发布包：前端路由的地址也给控制台页面（不缓存）', spa.status === 200 && /no-cache/.test(spa.headers.get('cache-control') ?? '') && /<div id="root">/.test(await spa.text()));
+  const api404 = await fetch(`${BASE}/api/v1/nope`, { headers: { accept: 'text/html' } });
+  check('发布包：未知接口是 JSON 404', api404.status === 404 && (api404.headers.get('content-type') ?? '').includes('json'));
+  const ping = await (await fetch(`${BASE}/shield/api/v1/ping`)).json();
+  const script = await fetch(`${BASE}/shield/cdn/v/${ping.build}/captcha.js`);
+  check('发布包：访客脚本和素材能取到', script.status === 200 && (await fetch(`${BASE}/shield/assets/puzzles/index.json`)).status === 200, `脚本版本 ${ping.build}`);
+
+  // 读配置里的站长账号来登录（没有就跳过登录后的检查）。
+  const email = /^MESHIELD_BOOTSTRAP_EMAIL=(.+)$/m.exec(envText)?.[1]?.trim();
+  const password = /^MESHIELD_BOOTSTRAP_PASSWORD=(.+)$/m.exec(envText)?.[1]?.trim();
+  if (email && password) {
+    const login = await fetch(`${BASE}/api/v1/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json', origin: BASE }, body: JSON.stringify({ email, password }) });
+    check('发布包：站长账号能登录', login.status === 200, `HTTP ${login.status}`);
+    const cookie = login.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
+    const site = await (
+      await fetch(`${BASE}/api/v1/sites`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: BASE, cookie },
+        body: JSON.stringify({ name: `发布冒烟 ${Date.now()}`, slug: `rel-${Date.now().toString(36)}`, hostnames: ['smoke.example.com'], origin: { url: 'http://127.0.0.1:9' }, initialMode: 'protect' }),
+      })
+    ).json();
+    check('发布包：能建站并拿到 siteKey', /^sk_[0-9a-f]{20}$/.test(site.site?.siteKey ?? ''));
+    if (site.site) {
+      // 把源站指到一个本机的假站，再用浏览器走一遍。
+      const origin = http.createServer((req, res) => {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end('<!doctype html><html><body><h1 id="origin-ok">源站内容</h1></body></html>');
+      });
+      await new Promise((r) => origin.listen(0, '127.0.0.1', r));
+      const put = await fetch(`${BASE}/api/v1/sites/${site.site.id}/origin`, { method: 'PUT', headers: { 'content-type': 'application/json', origin: BASE, cookie }, body: JSON.stringify({ url: `http://127.0.0.1:${origin.address().port}`, requireSignature: false }) });
+      assert.equal(put.status, 200, await put.text());
+      const executablePath = BROWSERS.find((p) => existsSync(p));
+      if (executablePath) {
+        const browser = await chromium.launch({ channel: 'msedge', headless: true }).catch(() => chromium.launch({ executablePath, headless: true }));
+        const context = await browser.newContext({ locale: 'zh-CN', userAgent: HUMAN_UA });
+        const page = await context.newPage();
+        await page.addInitScript(HIDE);
+        const errors = [];
+        page.on('pageerror', (e) => errors.push(e.message));
+        page.on('console', (m) => {
+          if (m.type() !== 'error') return;
+          // 拦截页是 403 下发的、未登录时会话检查是 401：这两条是预期行为，不算错误。
+          if (/status of 403/.test(m.text()) || /Failed to load resource.*401/.test(m.text())) return;
+          errors.push(m.text());
+        });
+        const t1 = Date.now();
+        await page.goto(`${BASE}/s/${site.site.slug}/`, { waitUntil: 'domcontentloaded' });
+        await page.locator('#origin-ok').waitFor({ timeout: 20_000 });
+        check('发布包：浏览器走通「打开站点 → 验证 → 源站」', true, `${Date.now() - t1} ms`);
+        const clear = (await context.cookies([`${BASE}/s/${site.site.slug}/`])).find((c) => c.name === '__mshield_clearance');
+        check('发布包：通行令牌写进了 Cookie', Boolean(clear?.httpOnly), clear ? `Secure=${clear.secure}` : '没找到');
+        // 控制台页面能渲染、能登录。
+        await page.goto(`${BASE}/login`, { waitUntil: 'networkidle' });
+        check('发布包：控制台登录页渲染', await page.getByRole('button', { name: /登\s*录/ }).isVisible());
+        await page.getByLabel('邮箱').fill(email);
+        await page.getByLabel('密码').fill(password);
+        await page.getByRole('button', { name: /登\s*录/ }).click();
+        await page.waitForURL((u) => new URL(u.toString()).pathname === '/', { timeout: 20_000 });
+        await page.getByText('总请求', { exact: true }).first().waitFor({ timeout: 20_000 });
+        check('发布包：控制台登录后进入总览', true);
+        check('发布包：页面没有脚本错误', errors.length === 0, errors.slice(0, 3).join(' | '));
+        await browser.close();
+        // 实例休眠或重启后令牌还在不在，取决于数据库；这里至少确认事件落了库。
+        const events = await (await fetch(`${BASE}/api/v1/sites/${site.site.id}/events?limit=5`, { headers: { cookie } })).json();
+        check('发布包：验证过程记成了事件', events.items?.some((e) => e.kind === 'challenge' && e.challenge?.outcome === 'passed') ?? false);
+      }
+      await new Promise((r) => origin.close(() => r()));
+      const del = await fetch(`${BASE}/api/v1/sites/${site.site.id}`, { method: 'DELETE', headers: { cookie, origin: BASE } });
+      check('发布包：清理测试站点', del.status === 204);
+    }
+  } else {
+    console.log('配置里没有站长账号，跳过登录相关的检查');
+  }
+
+  child.kill();
+  await new Promise((r) => child.on('exit', r));
+  rmSync(dataDir, { recursive: true, force: true });
+  const failed = results.filter((r) => !r.ok);
+  console.log(`\n发布包检查：${results.length - failed.length}/${results.length} 通过`);
+  if (failed.length > 0) process.exit(1);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+void execFileSync;

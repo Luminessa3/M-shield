@@ -18,6 +18,7 @@
     "seed": "pnpm --filter @mshield/api exec tsx scripts/seed-dev.ts",
     "sdk": "pnpm --filter @mshield/sdk run build",
     "assets": "pnpm --filter @mshield/api run assets",
+    "release": "pnpm sdk && pnpm assets && pnpm build && pnpm --filter @mshield/api run release",
     "e2e": "pnpm --filter @mshield/api exec tsx scripts/e2e-browser.ts",
     "smoke": "pnpm --filter @mshield/console run smoke"
   }

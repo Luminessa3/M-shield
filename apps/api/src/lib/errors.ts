@@ -61,7 +61,10 @@ export function setErrorHandler(app: FastifyInstance): void {
       },
     });
   });
+}
 
+/** 没有对应路由的请求：按接口返回 JSON 的 404。发布时控制台和接口同站点，那个版本的在 console.ts 里。 */
+export function setJsonNotFoundHandler(app: FastifyInstance): void {
   app.setNotFoundHandler((req, reply) => {
     reply.code(404).send({ error: { code: 'NOT_FOUND', message: `没有这个接口：${req.method} ${req.url}` } });
   });

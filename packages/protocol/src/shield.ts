@@ -21,6 +21,11 @@ export const SliderPuzzleSchema = Type.Object(
     pw: Type.Integer(),
     ph: Type.Integer(),
     pieceY: Type.Integer(),
+    /** 拼块所在图片（或图集）的原始尺寸，以及拼块在其中的左上角。客户端按显示比例缩放整张图，再按偏移裁出拼块。 */
+    pieceSheetW: Type.Integer({ minimum: 1 }),
+    pieceSheetH: Type.Integer({ minimum: 1 }),
+    pieceSx: Type.Integer({ minimum: 0 }),
+    pieceSy: Type.Integer({ minimum: 0 }),
   },
   { additionalProperties: false },
 );
@@ -35,6 +40,13 @@ export const ClickCellSchema = Type.Object(
     y: Type.Integer(),
     /** 旋转角度。 */
     r: Type.Integer(),
+    /** 字形在图片（或图集）里的左上角和尺寸，以及整张图片的原始尺寸。没有表示整张图片就是这个字。 */
+    ox: Type.Optional(Type.Integer({ minimum: 0 })),
+    oy: Type.Optional(Type.Integer({ minimum: 0 })),
+    ow: Type.Optional(Type.Integer({ minimum: 1 })),
+    oh: Type.Optional(Type.Integer({ minimum: 1 })),
+    sw: Type.Optional(Type.Integer({ minimum: 1 })),
+    sh: Type.Optional(Type.Integer({ minimum: 1 })),
   },
   { additionalProperties: false },
 );

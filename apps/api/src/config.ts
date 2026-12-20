@@ -42,9 +42,13 @@ export interface Config {
     originHeadersTimeoutMs: number;
     /** 回源时响应体两个数据块之间的最长空闲时间。 */
     originBodyIdleMs: number;
+    /** 额外信任的 CA 证书文件（PEM）。源站用私有 CA 签的证书时配置。 */
+    originCaFile: string | null;
     /** 定时清理过期的计数、挑战编号，并刷新站点缓存的间隔。0 表示不做。 */
     maintenanceIntervalMs: number;
   };
+  /** 控制台构建产物的目录。部署时和接口同站点；本地开发走 Vite，目录不存在就不发。 */
+  consoleDir: string;
 }
 
 type Env = Record<string, string | undefined>;
@@ -166,8 +170,10 @@ export function loadConfig(env: Env = process.env, cwd: string = process.cwd()):
       assetsDir: env.MESHIELD_ASSETS_DIR?.trim() || firstExisting(cwd, ['assets', 'apps/api/assets', '../../apps/api/assets'], 'assets'),
       originHeadersTimeoutMs: parseIntOpt(env.MESHIELD_ORIGIN_HEADERS_TIMEOUT_MS, 25_000, 'MESHIELD_ORIGIN_HEADERS_TIMEOUT_MS'),
       originBodyIdleMs: parseIntOpt(env.MESHIELD_ORIGIN_BODY_IDLE_MS, 60_000, 'MESHIELD_ORIGIN_BODY_IDLE_MS'),
+      originCaFile: env.MESHIELD_ORIGIN_CA_FILE?.trim() || null,
       maintenanceIntervalMs: parseIntOpt(env.MESHIELD_MAINTENANCE_INTERVAL_MS, 300_000, 'MESHIELD_MAINTENANCE_INTERVAL_MS'),
     },
+    consoleDir: env.MESHIELD_CONSOLE_DIR?.trim() || firstExisting(cwd, ['console', 'apps/console/dist', '../../apps/console/dist'], 'console'),
   };
 }
 

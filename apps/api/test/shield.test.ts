@@ -696,18 +696,24 @@ describe('防护盾', () => {
   it('点字题：按顺序点对才通过', async () => {
     const rt = await ctx.app.shield.store.bySiteKey(siteKey());
     if (!rt) throw new Error('站点没了');
-    const take = async () => JSON.parse((await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'click-text', env: CLEAN_ENV })).body) as { challengeId: string; kind: string; clickText: { prompt: string[]; cells: { id: string }[] } };
+    const take = async () => JSON.parse((await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'click-text', env: CLEAN_ENV })).body) as { challengeId: string; kind: string; clickText: { prompt: string[]; cells: { id: string; img: string }[] } };
     const order = (challengeId: string): string[] => {
       const sealed = openPuzzle(challengeId, rt.puzzleKey);
       if (!sealed || sealed.k !== 'click') throw new Error('应为点字题');
       return sealed.order;
     };
+    // 连出 25 道题（单 IP 每分钟最多取 30 道）：格子不能重复，目标字和干扰字不能重叠。
+    for (let i = 0; i < 25; i += 1) {
+      const c = await take();
+      const ids = c.clickText.cells.map((cell) => cell.id);
+      assert.equal(new Set(ids).size, ids.length, '格子不重复');
+      assert.equal(c.clickText.prompt.length, 3);
+      assert.ok(c.clickText.cells.length >= 5);
+      assert.ok(order(c.challengeId).every((id) => ids.includes(id)), '要点的字都在题面里');
+    }
     const c = await take();
     assert.equal(c.kind, 'click-text');
-    assert.equal(c.clickText.prompt.length, 3);
-    assert.ok(c.clickText.cells.length >= 5);
-    const ids = new Set(c.clickText.cells.map((cell) => cell.id));
-    assert.equal(ids.size, c.clickText.cells.length, '格子不重复');
+    assert.ok(c.clickText.cells.every((cell) => cell.img.includes('/shield/assets/glyphs/')), JSON.stringify(c.clickText.cells[0]));
     const wrong = body<{ success: boolean; error?: string }>(await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId: c.challengeId, answer: [...order(c.challengeId)].reverse(), env: CLEAN_ENV, behavior: BEHAVIOR }));
     assert.equal(wrong.success, false);
     assert.equal(wrong.error, 'wrong-answer');
