@@ -2,7 +2,7 @@
 
 网站防 CC 盾 + 人机验证 + 控制台。怎么用见 [docs/使用说明.md](docs/使用说明.md)；要做什么、为什么这样做、平台实测结论见 [PLAN.md](PLAN.md)。
 
-**当前状态（2026-12-20）**：三件产品都能用了，已经部署在 <https://37quvjkwsrvuhuo1p3x.traesite.cn>。
+**当前状态（2026-12-20）**：三件产品都能用了，已经部署在 <https://m-shield.traesite.cn>。
 
 - 整站防护（反向代理 `/s/<短名>/`）、嵌入式防护盾（页面里放一段脚本）、人机验证组件（滑块、点字），控制台十个页面。
 - 线上现在跑在实例自带的临时库上，**实例休眠后数据会丢**。填上 `apps/api/.env.prod` 里的 `MESHIELD_DATABASE_URL` 再 `pnpm release` 部署一次，才是持久的。
