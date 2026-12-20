@@ -1,0 +1,9 @@
+{
+  "name": "mshield-examples-node",
+  "private": true,
+  "description": "M-Shield 使用说明里的 Node 示例。npm install 后可以直接跑；由 apps/api/scripts/examples-check.ts 用真实令牌验证。",
+  "dependencies": {
+    "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.2"
+  }
+}

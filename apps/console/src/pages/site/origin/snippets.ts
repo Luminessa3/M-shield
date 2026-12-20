@@ -45,12 +45,21 @@ export function expressSnippet(keyId: string): string {
   ].join('\n');
 }
 
+/**
+ * Fastify 的源站签名校验。
+ * 导出的是一个普通函数，不是插件：必须在根实例上直接调用（mshieldSignatureGuard(app)），钩子才对之后注册的所有路由生效。
+ * 写成插件再 app.register() 的话，钩子只作用于插件自己作用域里的路由，根上的业务路由不受保护（实测过）。
+ */
 export function fastifySnippet(keyId: string): string {
   return [
-    '// M-Shield 源站签名校验（Fastify 5）。要注册在业务路由之前。',
+    '// M-Shield 源站签名校验（Fastify 5）。',
+    '// 用法：在注册任何业务路由之前，对根实例直接调用一次：',
+    '//   const mshieldSignatureGuard = require(\'./mshield-signature-guard\');',
+    '//   mshieldSignatureGuard(app);',
+    '// 不要用 app.register()：那样钩子只作用于插件自己作用域里的路由，根上的路由不受保护。',
     ...COMMON_HEAD(keyId),
     '',
-    'async function mshieldSignatureGuard(app) {',
+    'function mshieldSignatureGuard(app) {',
     "  app.addHook('onRequest', async (req, reply) => {",
     '    // Fastify 里 req.url 是带查询串的路径。',
     '    const why = checkSignature(req.headers[HEADER], req.method, req.url);',

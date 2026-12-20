@@ -28,14 +28,29 @@ export function expandIpv6(ip: string): string[] | null {
   if (isIP(ip) !== 6) return null;
   const halves = ip.split('::');
   if (halves.length > 2) return null;
-  const head = halves[0] ? halves[0].split(':') : [];
-  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const head = halves[0] ? splitGroups(halves[0]) : [];
+  const tail = halves.length === 2 && halves[1] ? splitGroups(halves[1]) : [];
   const groups = [...head, ...tail];
   if (groups.some((g) => !/^[0-9a-fA-F]{1,4}$/.test(g))) return null;
   const missing = 8 - groups.length;
   if (missing < 0 || (halves.length === 1 && missing !== 0)) return null;
   const full = halves.length === 2 ? [...head, ...Array.from({ length: missing }, () => '0'), ...tail] : groups;
   return full.map((g) => parseInt(g, 16).toString(16));
+}
+
+/**
+ * 把一段地址拆成分组。最后一段可以是 IPv4 的点分写法（64:ff9b::1.2.3.4 这种 NAT64 地址），
+ * 按规定它等于两个十六进制分组。
+ */
+function splitGroups(text: string): string[] {
+  const parts = text.split(':');
+  const last = parts[parts.length - 1] ?? '';
+  if (last.includes('.')) {
+    if (isIP(last) !== 4) return parts;
+    const [a = 0, b = 0, c = 0, d = 0] = last.split('.').map(Number);
+    return [...parts.slice(0, -1), ((a << 8) | b).toString(16), ((c << 8) | d).toString(16)];
+  }
+  return parts;
 }
 
 function compressIpv6(groups: readonly string[]): string {

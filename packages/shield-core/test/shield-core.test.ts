@@ -11,6 +11,8 @@ import {
   evaluateBehaviorSignals,
   evaluateEnvSignals,
   evaluateServerSignals,
+  expandIpv6,
+  ipPrefix,
   issueToken,
   leadingZeroBits,
   levelSatisfies,
@@ -187,6 +189,16 @@ describe('访客 IP 解析', () => {
 
   it('IPv4 映射的 IPv6 写法会被还原', () => {
     assert.equal(clientIpFromHeaders({ ...hops, 'x-forwarded-for': '::ffff:203.0.113.7, 150.139.140.77,10.97.94.208' })?.ip, '203.0.113.7');
+  });
+
+  it('各种 IPv6 写法的网段', () => {
+    assert.equal(ipPrefix('240e:346:e44:5a00:257e:c9e5:59d9:8ad5'), '240e:346:e44:5a00::/64');
+    assert.equal(ipPrefix('240e:346:0:0:0:0:0:1'), '240e:346::/64', '末尾的零并进 ::');
+    assert.equal(ipPrefix('2001:0:0:1:0:0:0:1'), '2001:0:0:1::/64', '中间的零不压，只压最长的那一串');
+    assert.equal(ipPrefix('::1'), '::/64');
+    // NAT64 网络里的访客会是这种嵌入 IPv4 的写法。
+    assert.equal(ipPrefix('64:ff9b::1.2.3.4'), '64:ff9b::/64');
+    assert.deepEqual(expandIpv6('::ffff:192.0.2.1'), ['0', '0', '0', '0', '0', 'ffff', 'c000', '201']);
   });
 });
 
