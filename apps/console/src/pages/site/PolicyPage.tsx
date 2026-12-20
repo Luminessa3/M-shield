@@ -214,7 +214,29 @@ export function PolicyPage() {
         </Col>
 
         <Col xs={24} xl={9}>
-          <Card size="small" title="路径规则" extra={<Typography.Text type="secondary" style={{ fontSize: 12 }}>先于阈值生效</Typography.Text>}>
+            <Card size="small" title="防护规则">
+              <div style={{ marginBottom: 6 }}>蜜罐路径</div>
+              <Select
+                mode="tags"
+                value={doc.waf.honeypotPaths}
+                onChange={(values: string[]) => edit((d) => ({ ...d, waf: { ...d.waf, honeypotPaths: values.map((v) => v.trim().toLowerCase()).filter(Boolean) } }))}
+                tokenSeparators={[',', ' ', '\n']}
+                open={false}
+                suffixIcon={null}
+                style={{ width: '100%' }}
+                placeholder="以 / 开头，输入后回车添加"
+                aria-label="蜜罐路径"
+              />
+              <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 8, marginBottom: 0 }}>
+                正常访客不会访问这些地址，访问了直接拒绝，并且把来源记下来。一行一个，不区分大小写。清单太短会误伤，别加 <span className="mshield-mono">/a</span> 这种。
+              </Typography.Paragraph>
+              <Divider style={{ margin: '12px 0' }} />
+              <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 0 }}>
+                带路径穿越、SQL 注入、跨站脚本这类扫描器特征的请求，不在这里配，防护盾一律直接拒绝。
+              </Typography.Paragraph>
+            </Card>
+
+            <Card size="small" title="路径规则" style={{ marginTop: 16 }} extra={<Typography.Text type="secondary" style={{ fontSize: 12 }}>先于阈值生效</Typography.Text>}>
             <PathRulesEditor rules={doc.pathRules} onChange={(pathRules: PathRule[]) => edit((d) => ({ ...d, pathRules }))} />
             <Divider style={{ margin: '12px 0' }} />
             <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 0 }}>

@@ -1,5 +1,6 @@
 import { Avatar, Badge, Button, Dropdown, Layout, Menu, Select, Tag, Tooltip, Typography, theme as antdTheme } from 'antd';
 import {
+  AimOutlined,
   BulbFilled,
   BulbOutlined,
   DashboardOutlined,
@@ -97,6 +98,7 @@ function GlobalMenu({ selected }: { selected: string }) {
       items={[
         { key: '/', icon: <DashboardOutlined />, label: '总览' },
         { key: '/sites', icon: <GlobalOutlined />, label: '站点' },
+        { key: '/ips', icon: <AimOutlined />, label: 'IP 查询' },
       ]}
     />
   );
@@ -168,7 +170,7 @@ export function AppShell() {
   const { token } = antdTheme.useToken();
 
   const tab = useMemo(() => (siteId ? siteTabFromPath(location.pathname) : null), [siteId, location.pathname]);
-  const globalKey = location.pathname === '/sites' || location.pathname.startsWith('/sites/') ? '/sites' : '/';
+  const globalKey = location.pathname.startsWith('/sites') ? '/sites' : location.pathname.startsWith('/ips') ? '/ips' : '/';
 
   return (
     <Layout style={{ minHeight: '100vh' }}>

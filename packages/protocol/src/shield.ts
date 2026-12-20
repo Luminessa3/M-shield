@@ -217,3 +217,28 @@ export type ShieldStartBody = Static<typeof ShieldStartBody>;
 
 /** 取到通行令牌后跳回网站时带的参数名。 */
 export { RETURN_TOKEN_PARAM, CLEARANCE_COOKIE, RETURN_TOKEN_MODES } from './constants';
+
+/**
+ * 控制台「接入指引」页需要的信息：防护盾对外的地址、脚本的完整地址等。
+ * 站长照着这些地址和代码片段接入，不用自己拼。
+ */
+export const IntegrationInfo = Type.Object(
+  {
+    /** 防护盾对外的访问地址，例如 https://m-shield.traesite.cn。 */
+    baseUrl: Type.String(),
+    /** 脚本的版本号。 */
+    build: Type.String(),
+    /** 人机验证组件脚本的完整地址（带版本号，可以长缓存）。 */
+    captchaScript: Type.String(),
+    /** 嵌入式防护盾脚本的完整地址。 */
+    shieldScript: Type.String(),
+    /** 通行令牌的 Cookie 名。 */
+    cookieName: Type.String(),
+    /** 跳回网站时带令牌的参数名。 */
+    returnParam: Type.String(),
+    /** 一张滑块背景图的地址，控制台预览外观时用。没有素材时为 null。 */
+    sampleBackground: Type.Union([Type.String(), Type.Null()]),
+  },
+  { additionalProperties: false },
+);
+export type IntegrationInfo = Static<typeof IntegrationInfo>;

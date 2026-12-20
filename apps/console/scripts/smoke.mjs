@@ -152,8 +152,70 @@ async function main() {
     }
     await shot(page, '05-origin.png');
 
+    // 接入指引：三种接入方式的地址和代码。
+    await page.getByRole('tab', { name: '接入指引' }).click();
+    await page.getByText('访问地址', { exact: true }).waitFor({ timeout: 10_000 });
+    check('接入指引：有 siteKey', (await page.locator('.mshield-mono', { hasText: /^sk_[0-9a-f]{20}$/ }).count()) > 0);
+    check('接入指引：有访问地址', await page.getByText(/\/s\/[a-z0-9-]+\/$/).first().isVisible());
+    check('接入指引：整站代理的代码片段', (await page.locator('.mshield-pre').count()) >= 2);
+    await page.getByRole('tab', { name: '人机验证组件' }).click();
+    await page.getByText('mshield-captcha-response', { exact: false }).first().waitFor({ timeout: 5_000 });
+    check('接入指引：组件的接入片段', (await page.locator('.mshield-pre', { hasText: 'mshield-captcha' }).count()) >= 1);
+    check('接入指引：有 siteverify 和离线校验两种写法', await page.getByRole('tab', { name: '离线校验（Node）' }).isVisible());
+    await page.getByRole('tab', { name: '亲自试一试' }).click();
+    await page.locator('.ms-captcha').first().waitFor({ timeout: 15_000 });
+    check('接入指引：真实组件在控制台里渲染出来', await page.locator('.ms-captcha-row').first().isVisible());
+    await page.waitForTimeout(500);
+    await shot(page, '05b-setup.png');
+
+    // 挑战外观：改标题，预览跟着变，保存生效。
+    await page.getByRole('tab', { name: '挑战外观' }).click();
+    const titleInput = page.getByLabel('标题');
+    await titleInput.waitFor({ timeout: 10_000 });
+    // 上一轮可能已经把这个标题存进去了，按当前值选一个不同的，保证每轮都真的产生改动。
+    const currentTitle = await titleInput.inputValue();
+    const nextTitle = currentTitle === '请稍等，马上就好' ? '马上就好，请稍候' : '请稍等，马上就好';
+    await titleInput.fill(nextTitle);
+    check('挑战外观：预览跟着变', await page.locator('.ant-card', { hasText: '预览' }).getByText(nextTitle).isVisible());
+    await page.getByRole('button', { name: '保存并生效' }).click();
+    await page.getByText('外观已保存并生效').waitFor({ timeout: 10_000 });
+    check('挑战外观：保存并生效', true);
+    await page.waitForTimeout(400);
+    await shot(page, '05c-challenge.png');
+
+    // 实时页。
+    await page.getByRole('tab', { name: '实时' }).click();
+    await page.getByText('最近 15 分钟的请求', { exact: true }).waitFor({ timeout: 10_000 });
+    check('实时：有事件流卡片', await page.getByText('事件流', { exact: true }).isVisible());
+    check('实时：有最近一分钟的指标卡', await page.getByText('最近一分钟', { exact: true }).isVisible());
+    await page.waitForTimeout(1200);
+    await shot(page, '05d-realtime.png');
+
+    // 设置页。
+    await page.getByRole('tab', { name: '设置' }).click();
+    await page.getByText('路径短名', { exact: true }).waitFor({ timeout: 10_000 });
+    check('设置：能改路径短名', await page.getByLabel('路径短名').isVisible());
+    check('设置：有导出按钮', await page.getByRole('button', { name: '导出最近 24 小时的事件' }).isVisible());
+
+    // IP 查询：拿事件里出现过的 IP 来查。表格里等宽字体的单元格有好几个（时间、路径、IP），按 IPv4 的样子挑。
+    await page.goto(`${BASE}/sites/${siteId}/events`, { waitUntil: 'networkidle' });
+    await page.locator('.ant-table-row').first().waitFor({ timeout: 15_000 });
+    const monoTexts = await page.locator('.ant-table-row .mshield-mono').allTextContents();
+    const anIp = monoTexts.map((t) => t.trim()).find((t) => /^\d{1,3}(\.\d{1,3}){3}$/.test(t)) ?? '';
+    await page.goto(`${BASE}/ips`, { waitUntil: 'networkidle' });
+    check('IP 查询：菜单和页面可达', await page.getByRole('heading', { name: 'IP 查询' }).isVisible());
+    if (anIp) {
+      await page.getByLabel('IP 地址').fill(anIp);
+      await page.getByRole('button', { name: /查\s*询/ }).click();
+      await page.getByText('信誉分', { exact: true }).waitFor({ timeout: 10_000 });
+      check('IP 查询：查到信誉', true, anIp);
+      await shot(page, '05e-ip.png', false);
+    } else {
+      check('IP 查询：查到信誉', false, `事件里没找到 IP（${anIp}）`);
+    }
+
     // 没开发的页面如实说明。
-    await page.goto(`${BASE}/sites/${siteId}/realtime`, { waitUntil: 'networkidle' });
+    await page.goto(`${BASE}/sites/${siteId}/alerts`, { waitUntil: 'networkidle' });
     check('未开发页面：显示开发中说明', await page.getByText('还在开发', { exact: false }).first().isVisible());
 
     // 站点列表与向导。
@@ -180,12 +242,23 @@ async function main() {
     await page.getByRole('button', NEXT_BUTTON).click();
     await page.getByRole('button', { name: '创建站点' }).click();
     await page.getByText('站点已创建', { exact: false }).first().waitFor({ timeout: 15_000 });
-    check('向导：建站成功并显示接入说明', await page.getByText('让流量先到防护网关', { exact: false }).first().isVisible());
+    check('向导：建站成功并显示接入说明', await page.getByText('到「接入指引」页拿到访问地址', { exact: false }).first().isVisible());
+    check('向导：站点密钥只显示这一次', await page.getByText('站点密钥：只显示这一次', { exact: true }).isVisible());
+    check('向导：有「去接入指引」按钮', await page.getByRole('button', { name: '去接入指引' }).isVisible());
     const created = (await apiGet('/api/v1/sites')).json?.find((s) => s.name === '冒烟测试站');
     check('向导：新建的站点出现在列表接口里', Boolean(created));
     if (created) {
-      const removed = await context.request.delete(`${BASE}/api/v1/sites/${created.id}`);
-      check('删除站点接口：204', removed.status() === 204);
+      // 用设置页的删除功能删掉它，不给本地库留垃圾：删除按钮要输入站点名才能点。
+      await page.goto(`${BASE}/sites/${created.id}/settings`, { waitUntil: 'networkidle' });
+      await page.getByRole('button', { name: '删除这个站点' }).click();
+      const confirmBox = page.locator('.ant-popconfirm, .ant-popover').last();
+      await confirmBox.waitFor({ timeout: 5_000 });
+      const confirmDelete = confirmBox.getByRole('button', { name: /删\s*除/ });
+      check('设置：不输入站点名时删除按钮不可点', await confirmDelete.isDisabled());
+      await confirmBox.locator('input').fill('冒烟测试站');
+      await confirmDelete.click();
+      await page.waitForURL((url) => pathOf(url.toString()) === '/sites', { timeout: 10_000 });
+      check('设置：输入站点名后能删除，并回到站点列表', true);
       check('删除后接口返回 404', (await apiGet(`/api/v1/sites/${created.id}`)).status === 404);
     }
     await context.close();

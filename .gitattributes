@@ -1,0 +1,10 @@
+# 仓库里一律用 LF。Windows 上检出时也不要转成 CRLF：
+# 部署包里的 build.sh、run.sh 必须 是 LF，平台那边按字节执行。
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.woff binary
+*.woff2 binary

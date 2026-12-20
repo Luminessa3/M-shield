@@ -1,17 +1,17 @@
 import {
+  ApiOutlined,
   AuditOutlined,
   BellOutlined,
   DashboardOutlined,
   EyeOutlined,
   CloudServerOutlined,
   SafetyCertificateOutlined,
-  SafetyOutlined,
   SettingOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons';
 import type { ReactNode } from 'react';
 
-export type SiteTabKey = 'overview' | 'events' | 'policy' | 'origin' | 'challenge' | 'captcha' | 'realtime' | 'alerts' | 'settings';
+export type SiteTabKey = 'overview' | 'setup' | 'events' | 'policy' | 'challenge' | 'origin' | 'realtime' | 'alerts' | 'settings';
 
 export interface SiteTabDef {
   key: SiteTabKey;
@@ -27,14 +27,14 @@ export interface SiteTabDef {
 /** 站点内部的页面。顺序就是菜单顺序。没开发的页面如实标注，不放空壳。 */
 export const SITE_TABS: readonly SiteTabDef[] = [
   { key: 'overview', path: '', label: '概览', icon: <DashboardOutlined />, available: true },
+  { key: 'setup', path: 'setup', label: '接入指引', icon: <ApiOutlined />, available: true },
   { key: 'events', path: 'events', label: '安全事件', icon: <AuditOutlined />, available: true },
   { key: 'policy', path: 'policy', label: '策略', icon: <SafetyCertificateOutlined />, available: true },
+  { key: 'challenge', path: 'challenge', label: '挑战外观', icon: <EyeOutlined />, available: true },
   { key: 'origin', path: 'origin', label: '源站', icon: <CloudServerOutlined />, available: true },
-  { key: 'challenge', path: 'challenge', label: '挑战外观', icon: <EyeOutlined />, available: false, stage: 'P2' },
-  { key: 'captcha', path: 'captcha', label: '人机验证', icon: <SafetyOutlined />, available: false, stage: 'P3' },
-  { key: 'realtime', path: 'realtime', label: '实时', icon: <ThunderboltOutlined />, available: false, stage: 'P4' },
+  { key: 'realtime', path: 'realtime', label: '实时', icon: <ThunderboltOutlined />, available: true },
   { key: 'alerts', path: 'alerts', label: '告警', icon: <BellOutlined />, available: false, stage: 'P4' },
-  { key: 'settings', path: 'settings', label: '设置', icon: <SettingOutlined />, available: false, stage: 'P4' },
+  { key: 'settings', path: 'settings', label: '设置', icon: <SettingOutlined />, available: true },
 ];
 
 export function sitePath(siteId: string, tab: SiteTabKey = 'overview'): string {

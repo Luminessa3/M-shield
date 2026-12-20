@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import type { FastifyPluginAsyncTypebox } from '@fastify/type-provider-typebox';
 import { authRoutes } from './auth.routes';
 import { eventsRoutes } from './events.routes';
+import { integrationRoutes } from './integration.routes';
 import { internalRoutes } from './internal.routes';
 import { listsRoutes } from './lists.routes';
 import { metaRoutes } from './meta.routes';
@@ -19,6 +20,7 @@ export const ROUTES: FastifyPluginAsyncTypebox[] = [
   eventsRoutes,
   metricsRoutes,
   originRoutes,
+  integrationRoutes,
   internalRoutes,
 ];
 

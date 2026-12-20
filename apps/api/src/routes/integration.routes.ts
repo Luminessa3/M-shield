@@ -1,0 +1,27 @@
+import type { FastifyPluginAsyncTypebox } from '@fastify/type-provider-typebox';
+import { IntegrationInfo } from '@mshield/protocol';
+import { CLEARANCE_COOKIE, RETURN_TOKEN_PARAM } from '@mshield/protocol';
+import { requireAuth } from '../plugins/auth';
+import { PUZZLE_ASSET_PATH } from '../shield/puzzles';
+
+export const integrationRoutes: FastifyPluginAsyncTypebox = async (app) => {
+  // 接入指引要用的地址。对外地址优先取配置里的 MESHIELD_PUBLIC_URL；没配就按这次请求的协议和主机名推算
+  // （本地开发时是 http://127.0.0.1:端口）。
+  app.get('/api/v1/integration', { preHandler: requireAuth, schema: { response: { 200: IntegrationInfo } } }, async (req) => {
+    const { settings, deps } = app.shield;
+    const host = String(req.headers.host ?? '').trim();
+    const proto = String(req.headers['x-forwarded-proto'] ?? 'http').split(',')[0]?.trim() || 'http';
+    const baseUrl = settings.publicUrl ?? (host ? `${proto}://${host}` : '');
+    const versioned = (name: string): string => `${baseUrl}/shield/cdn/v/${encodeURIComponent(settings.build)}/${name}`;
+    const sample = deps.pack.randomBackground();
+    return {
+      baseUrl,
+      build: settings.build,
+      captchaScript: versioned('captcha.js'),
+      shieldScript: versioned('shield.js'),
+      cookieName: CLEARANCE_COOKIE,
+      returnParam: RETURN_TOKEN_PARAM,
+      sampleBackground: sample ? `${baseUrl}${PUZZLE_ASSET_PATH}/puzzles/${sample.file}` : null,
+    };
+  });
+};

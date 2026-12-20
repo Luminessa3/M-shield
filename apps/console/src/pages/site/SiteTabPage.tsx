@@ -3,11 +3,7 @@ import { useNavigate, useParams } from 'react-router';
 import { SITE_TABS, sitePath } from '../../sites/siteNav';
 
 const UPCOMING: Record<string, string> = {
-  challenge: '挑战页的 Logo、文案、语言、主题色，以及「亲自试一次」。',
-  captcha: 'sitekey 和密钥、接入代码、滑块、点字、图像九宫格。',
-  realtime: '当前 QPS、拦截率、事件流，以及攻击进行中的提示。',
   alerts: 'Webhook 和邮件通知、触发阈值、历史告警。',
-  settings: '删除站点、导出数据。',
 };
 
 /** 直接输入地址进入还没开发的页面时看到的说明。不放空壳，如实告诉还差什么。 */

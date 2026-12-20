@@ -184,13 +184,31 @@ export function CreateSiteWizard({ onDone }: { onDone: () => void }) {
               extra={
                 <Space direction="vertical" size={12} style={{ width: '100%' }} styles={{ item: { width: '100%' } }}>
                   <ol style={{ paddingInlineStart: 20, lineHeight: 1.9, textAlign: 'left', marginBottom: 0 }}>
-                    <li>让流量先到防护网关。用自己的域名时，把域名解析到你的转发层，由转发层转到网关并保留原始主机名。</li>
-                    <li>{result.site.origin?.requireSignature ? '在源站装上签名校验，防止有人绕过网关直连源站。' : '到「源站」页做一次连通性检测。'}</li>
+                    <li>到「接入指引」页拿到访问地址和代码片段。整站代理、嵌入式防护盾、人机验证组件三种方式都在那里。</li>
+                    <li>{result.site.origin?.requireSignature ? '在源站装上签名校验，防止有人绕过防护盾直连源站。' : '到「源站」页配置源站地址。'}</li>
                     <li>
                       站点现在是「{SITE_MODE_LABELS[result.site.mode]}」模式
                       {result.site.mode === 'observe' ? '。跑几天，到「策略」页看影响预览，再决定是否开启防护。' : '。'}
                     </li>
                   </ol>
+                  {result.secret ? (
+                    <Alert
+                      type="warning"
+                      showIcon
+                      message="站点密钥：只显示这一次"
+                      description={
+                        <div>
+                          <div style={{ marginBottom: 6 }}>
+                            密钥编号：<span className="mshield-mono">{result.secret.keyId}</span>
+                          </div>
+                          <Typography.Text copyable code className="mshield-mono">
+                            {result.secret.secret}
+                          </Typography.Text>
+                          <div style={{ marginTop: 8, fontSize: 12, opacity: 0.75 }}>网站后端用它校验人机验证的凭证和防护盾的通行令牌。丢了可以在「接入指引」里轮换，旧密钥会立即作废。</div>
+                        </div>
+                      }
+                    />
+                  ) : null}
                   {result.originSecret ? (
                     <Alert
                       type="warning"
@@ -210,9 +228,10 @@ export function CreateSiteWizard({ onDone }: { onDone: () => void }) {
                     />
                   ) : null}
                   <Space wrap>
-                    <Button type="primary" onClick={() => navigate(sitePath(result.site.id))}>
-                      进入站点
+                    <Button type="primary" onClick={() => navigate(sitePath(result.site.id, 'setup'))}>
+                      去接入指引
                     </Button>
+                    <Button onClick={() => navigate(sitePath(result.site.id))}>进入站点</Button>
                     <Button onClick={reset}>再建一个</Button>
                     <Button type="text" onClick={onDone}>
                       关闭

@@ -5,6 +5,7 @@ import type {
   EventListQuery,
   EventPageDto,
   ImpactDto,
+  IntegrationInfo,
   ListAction,
   ListEntriesDto,
   ListEntryDto,
@@ -14,11 +15,13 @@ import type {
   PolicyVersionDto,
   ReasonCategory,
   RotateOriginKeyResult,
+  RotateSiteKeyResult,
   SavePolicyBody,
   SelectorType,
   SeriesBucket,
   SeriesDto,
   SiteDto,
+  SiteKeysDto,
   TopDto,
   TopKind,
   UpdateOriginBody,
@@ -114,6 +117,62 @@ export function useUpdateSite(siteId: string) {
   return useMutation({
     mutationFn: (body: UpdateSiteBody) => api.patch<SiteDto>(`/sites/${siteId}`, body),
     onSuccess: () => invalidateSite(qc, siteId),
+  });
+}
+
+export function useDeleteSite() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (siteId: string) => api.delete<void>(`/sites/${siteId}`),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['sites'] });
+      void qc.invalidateQueries({ queryKey: ['overview'] });
+    },
+  });
+}
+
+// ---------- 站点密钥（人机验证组件、嵌入式防护盾用） ----------
+
+export function useSiteKeys(siteId: string) {
+  return useQuery({
+    queryKey: ['site', siteId, 'keys'],
+    queryFn: (ctx) => api.get<SiteKeysDto>(`/sites/${siteId}/keys`, undefined, ctx.signal),
+    enabled: siteId.length > 0,
+  });
+}
+
+export function useRotateSiteKey(siteId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.post<RotateSiteKeyResult>(`/sites/${siteId}/keys/rotate`),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['site', siteId, 'keys'] }),
+  });
+}
+
+// ---------- 接入信息 ----------
+
+export function useIntegration() {
+  return useQuery({ queryKey: ['integration'], queryFn: (ctx) => api.get<IntegrationInfo>('/integration', undefined, ctx.signal), staleTime: 60_000 });
+}
+
+// ---------- IP 查询 ----------
+
+export interface IpLookupResult {
+  ip: string;
+  prefix: string | null;
+  reputation: { score: number; failed: number; passed: number; blocked: number; updatedAt: string } | null;
+  events24h: number;
+  blocked24h: number;
+}
+
+export function useIpLookup(ip: string) {
+  const clean = ip.trim();
+  return useQuery({
+    queryKey: ['ip-lookup', clean],
+    queryFn: (ctx) => api.get<IpLookupResult>(`/ips/${encodeURIComponent(clean)}`, undefined, ctx.signal),
+    enabled: clean.length > 0,
+    retry: false,
+    staleTime: 30_000,
   });
 }
 
