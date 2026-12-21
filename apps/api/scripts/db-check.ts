@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import tls from 'node:tls';
 import pg from 'pg';
 import { loadConfig } from '../src/config';
-import { openDatabase, resolveSslRootCert } from '../src/db/db';
+import { openDatabase, prepareDatabaseUrl } from '../src/db/db';
 import { runMigrations } from '../src/db/migrate';
 import { MIGRATIONS } from '../src/db/migrations';
 import { bootstrapOwner } from '../src/modules/auth';
@@ -35,7 +35,7 @@ function prodEnv(): NodeJS.ProcessEnv {
 }
 
 async function clientLegTls(url: string): Promise<Record<string, unknown>> {
-  const pool = new pg.Pool({ connectionString: resolveSslRootCert(url), max: 1 });
+  const pool = new pg.Pool({ connectionString: prepareDatabaseUrl(url), max: 1 });
   try {
     const client = await pool.connect();
     const stream = (client as unknown as { connection: { stream: unknown } }).connection.stream;

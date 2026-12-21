@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { X509Certificate } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { isConnectionError, openDatabase, resolveSslRootCert } from '../src/db/db';
+import { isConnectionError, openDatabase, prepareDatabaseUrl, resolveSslRootCert } from '../src/db/db';
 import { cleanupEvents, cleanupRollups, ingestEvents } from '../src/modules/events';
 import { EventRecorder } from '../src/shield/events';
 import type { EventInput } from '../src/shield/engine';
@@ -71,6 +74,25 @@ describe('事件采样、清理与外部数据库连接', () => {
     assert.equal(await cleanupRollups(ctx.db, 0), 0);
     assert.ok((await cleanupRollups(ctx.db, 90)) >= 1);
     assert.equal(await scalar('SELECT COUNT(*) AS n FROM rollups_1m WHERE site_id = $1', [site.id]), 1, '最近的留下');
+  });
+
+  it('连接串用内置的根证书：写到临时目录、换成路径；证书和参考副本一字不差、没过期', async () => {
+    const prepared = new URL(prepareDatabaseUrl('postgresql://u:p@aws-1-ap-northeast-1.pooler.supabase.com:5432/postgres?sslmode=verify-full&sslrootcert=builtin%3Asupabase-root-2021'));
+    const file = prepared.searchParams.get('sslrootcert') ?? '';
+    assert.ok(isAbsolute(file), `应换成绝对路径：${file}`);
+    assert.equal(prepared.searchParams.get('sslmode'), 'verify-full', '其它参数不动');
+    assert.equal(prepared.searchParams.get('sslrootcert')?.includes('builtin'), false);
+    const written = await readFile(file, 'utf8');
+    const reference = await readFile(join(import.meta.dirname, '..', 'certs', 'supabase-root-2021-ca.pem'), 'utf8');
+    assert.equal(written.trim(), reference.trim(), '内置的证书和 apps/api/certs/ 里的参考副本一致');
+    const cert = new X509Certificate(written);
+    assert.equal(cert.subject.split('\n').find((l) => l.startsWith('CN=')), 'CN=Supabase Root 2021 CA');
+    assert.equal(cert.fingerprint256, '80:70:25:AD:50:D4:ED:21:9D:2C:9C:7D:29:9C:00:4F:82:4E:B0:0C:F7:F6:5A:FE:F6:07:D0:7B:72:E6:CA:FA');
+    assert.ok(new Date(cert.validTo).getTime() - Date.now() > 365 * 24 * 3600 * 1000, `证书快到期了（${cert.validTo}），要换成新的根证书`);
+    // 名字叫错了直接报错，不要带着错误的配置去连数据库。
+    assert.throws(() => prepareDatabaseUrl('postgresql://u:p@db:5432/x?sslrootcert=builtin%3Anope'), /没有叫这个名字的内置根证书/);
+    // 没有用内置写法的连接串原样通过。
+    assert.equal(prepareDatabaseUrl('postgresql://u:p@db:5432/x?sslmode=require'), 'postgresql://u:p@db:5432/x?sslmode=require');
   });
 
   it('只有「连接断了」才算连接错误', () => {

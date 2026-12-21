@@ -1,9 +1,10 @@
 /**
  * 对着一个真的 Postgres 把整套 API 测试跑一遍（平时测试用的是进程内的 PGlite）。
  *
- *   pnpm --filter @mshield/api exec node scripts/test-on-postgres.mjs
+ *   pnpm --filter @mshield/api exec node --import tsx scripts/test-on-postgres.mjs
  *
  * 连接串取环境变量 MESHIELD_DATABASE_URL，没设就读 apps/api/.env.prod 里的那一行（也就是线上在用的数据库服务器）。
+ * 连接串里的 sslrootcert=builtin:…（内置根证书）由 src/db/db.ts 处理，所以要带 --import tsx 才能跑。
  * 脚本会在同一台服务器上建一个叫 mshield_test 的数据库来跑测试：每个测试文件用一个全新的空库，互不干扰；
  * 正式库（postgres）只用来建、删这个测试库，别的一概不碰。跑完把测试库删掉。
  *
@@ -14,6 +15,7 @@ import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
+import { prepareDatabaseUrl } from '../src/db/db.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const apiRoot = resolve(here, '..');
@@ -60,7 +62,7 @@ const files = readdirSync(join(apiRoot, 'test'))
   .sort();
 if (files.length === 0) throw new Error('没有匹配的测试文件');
 
-const url = adminUrl();
+const url = prepareDatabaseUrl(adminUrl());
 const parsed = new URL(url);
 console.log(`数据库服务器：${parsed.hostname}:${parsed.port || 5432}（正式库 ${parsed.pathname.slice(1)} 不会被写入）`);
 const pool = new pg.Pool({ connectionString: url, max: 1 });

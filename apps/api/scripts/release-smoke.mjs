@@ -6,7 +6,9 @@
  *   - 冷启动时间（进程启动到健康检查通过）
  *
  * 运行：pnpm --filter @mshield/api exec node scripts/release-smoke.mjs [发布目录]
- * 不碰 release/.env 里的数据库：用环境变量把 PGlite 指到临时目录。要是配了外部 Postgres，这个测试也会真连它（只读）。
+ * 数据库：按 mshield.env 里的配置来。配了外部 Postgres 就真的连它（建一个测试站点、记几条事件，测完删掉站点）；
+ * 没配就用 PGlite，目录指到临时目录。不想碰外部数据库时设 RELEASE_SMOKE_SKIP_EXTERNAL_DB=1。
+ * 这个测试直接启动 node，不经过 run.sh；run.sh 加载配置那一步由 build-release.mjs 用真实的 sh 验证。
  */
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
@@ -37,18 +39,26 @@ async function main() {
   const dataDir = mkdtempSync(join(tmpdir(), 'mshield-release-smoke-'));
   const envText = existsSync(join(release, 'mshield.env')) ? readFileSync(join(release, 'mshield.env'), 'utf8') : '';
   const hasPostgres = /^MESHIELD_DATABASE_URL=\S+/m.test(envText);
-  // 和 run.sh 做的一样：把 mshield.env 里的配置加载进环境。这里直接启动 node，不经过 run.sh。
+  // 和 run.sh 一样把 mshield.env 里的配置加载进环境（run.sh 用 POSIX shell 点进来；这里用 JS 解析，值的单引号要去掉）。
+  // shell 加载这一步本身由 build-release.mjs 用真实的 sh 验证过。
   const fileEnv = Object.fromEntries(
     envText.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#') && /^[A-Za-z_][A-Za-z0-9_]*=/.test(l)).map((l) => {
       const i = l.indexOf('=');
-      return [l.slice(0, i), l.slice(i + 1)];
+      let value = l.slice(i + 1);
+      if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) value = value.slice(1, -1).replace(/'\\''/g, "'");
+      else if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) value = value.slice(1, -1);
+      return [l.slice(0, i), value];
     }),
   );
 
     // 测试里的源站是本机的假站；生产默认不许源站指向内网，所以这一项只在这次测试里放开。
     // 对外地址和监听地址也改成本机的：配置里写的是线上域名。
     const smokeEnv = { ...process.env, ...fileEnv, NODE_ENV: 'production', HOST: '127.0.0.1', PORT: String(PORT), MESHIELD_PGLITE_DIR: join(dataDir, 'pglite'), MESHIELD_CORS_ORIGINS: `http://127.0.0.1:${PORT}`, MESHIELD_PUBLIC_URL: BASE, MESHIELD_ALLOW_PRIVATE_ORIGINS: 'true' };
-    delete smokeEnv.MESHIELD_DATABASE_URL;
+    // 配了外部数据库就真的连它（会建一个测试站点、记几条事件，测完删掉站点）——发布包连不连得上配置里的数据库，正是这里要回答的问题。
+    // 设 RELEASE_SMOKE_SKIP_EXTERNAL_DB=1 可以不用外部数据库（这时下面的「数据库」标签写的是 PGlite）。
+    const usesExternalDb = hasPostgres && process.env.RELEASE_SMOKE_SKIP_EXTERNAL_DB !== '1';
+    if (!usesExternalDb) delete smokeEnv.MESHIELD_DATABASE_URL;
+    const dbLabel = usesExternalDb ? '外部 Postgres' : 'PGlite';
     const child = spawn(process.execPath, ['server.mjs'], {
       cwd: release,
       env: smokeEnv,
@@ -77,10 +87,10 @@ async function main() {
     console.log(logs.slice(-3000));
     throw new Error('服务没有起来');
   }
-  check('发布包：服务启动、健康检查通过', ready, `冷启动 ${coldMs} ms${hasPostgres ? '（外部 Postgres）' : '（PGlite）'}`);
-
-  const readyRes = await fetch(`${BASE}/readyz`);
-  check('发布包：数据库可用', (await readyRes.json()).ok === true);
+  check('发布包：服务启动、健康检查通过', ready, `冷启动 ${coldMs} ms（${dbLabel}）`);
+  // 数据库必须是配置里指定的那一个：2026-12-21 线上出过「配置了外部数据库、服务却悄悄用回临时库」的事。
+  const readyBody = await (await fetch(`${BASE}/readyz`)).json();
+  check('发布包：数据库可用，而且是配置里指定的那一个', readyBody.ok === true && readyBody.database === (usesExternalDb ? 'postgres' : 'pglite'), `database=${readyBody.database}，期望 ${usesExternalDb ? 'postgres' : 'pglite'}`);
   const index = await fetch(`${BASE}/`, { headers: { accept: 'text/html' } });
   const indexText = await index.text();
   check('发布包：根路径是控制台页面', index.status === 200 && /<div id="root">/.test(indexText) && indexText.includes('/assets/'));
@@ -93,11 +103,20 @@ async function main() {
   check('发布包：未知接口是 JSON 404', api404.status === 404 && (api404.headers.get('content-type') ?? '').includes('json'));
   const ping = await (await fetch(`${BASE}/shield/api/v1/ping`)).json();
   const script = await fetch(`${BASE}/shield/cdn/v/${ping.build}/captcha.js`);
-  check('发布包：访客脚本和素材能取到', script.status === 200 && (await fetch(`${BASE}/shield/assets/puzzles/index.json`)).status === 200, `脚本版本 ${ping.build}`);
+  check('发布包：访客脚本能取到', script.status === 200, `脚本版本 ${ping.build}`);
+  // 题目素材只给图片。索引文件记着每个字形是哪个字、每张背景的缺口在哪，给了它脚本不用看图就能查表解题（2026-12-21 发现线上在给）。
+  const packIndex = JSON.parse(readFileSync(join(release, 'assets', 'puzzles', 'index.json'), 'utf8'));
+  const sampleImage = packIndex.backgrounds[0].file;
+  const [indexPuzzles, indexGlyphs, image] = await Promise.all([fetch(`${BASE}/shield/assets/puzzles/index.json`), fetch(`${BASE}/shield/assets/glyphs/index.json`), fetch(`${BASE}/shield/assets/puzzles/${sampleImage}`)]);
+  check(
+    '发布包：题目素材的图片能取到，索引文件取不到',
+    image.status === 200 && (image.headers.get('content-type') ?? '').startsWith('image/') && indexPuzzles.status === 404 && indexGlyphs.status === 404,
+    `${sampleImage} → ${image.status}；两个索引 → ${indexPuzzles.status} / ${indexGlyphs.status}`,
+  );
 
   // 读配置里的站长账号来登录（没有就跳过登录后的检查）。
-  const email = /^MESHIELD_BOOTSTRAP_EMAIL=(.+)$/m.exec(envText)?.[1]?.trim();
-  const password = /^MESHIELD_BOOTSTRAP_PASSWORD=(.+)$/m.exec(envText)?.[1]?.trim();
+  const email = fileEnv.MESHIELD_BOOTSTRAP_EMAIL?.trim();
+  const password = fileEnv.MESHIELD_BOOTSTRAP_PASSWORD?.trim();
   if (email && password) {
     const login = await fetch(`${BASE}/api/v1/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json', origin: BASE }, body: JSON.stringify({ email, password }) });
     check('发布包：站长账号能登录', login.status === 200, `HTTP ${login.status}`);

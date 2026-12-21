@@ -56,7 +56,9 @@ async function main() {
   const health = await json('/healthz');
   check('线上：健康检查', health.status === 200, `${Date.now() - started} ms`);
   const ready = await json('/readyz');
-  check('线上：数据库就绪', ready.body?.ok === true, `database=${ready.body?.database}`);
+  // 线上必须用外部数据库。2026-12-21 出过配置没生效、服务悄悄用回临时库的事（数据不持久），只打印不报错是发现不了的。
+  const expectDb = process.env.LIVE_EXPECT_DATABASE ?? 'postgres';
+  check('线上：数据库就绪，而且是持久化的那一个', ready.body?.ok === true && ready.body?.database === expectDb, `database=${ready.body?.database}，期望 ${expectDb}`);
   const trace = await (await fetch(`${BASE}/cdn-cgi/trace`)).text();
   const ipLine = trace.split('\n').find((l) => l.startsWith('ip=')) ?? '';
   check('线上：从边缘的转发头里解析出访客 IP', /^ip=\d{1,3}(\.\d{1,3}){3}$|^ip=[0-9a-f:]+$/.test(ipLine) && !/ip=(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ipLine), ipLine);
@@ -79,11 +81,21 @@ async function main() {
   try {
     const script = await fetch(`${BASE}/shield/cdn/v/${integration.body.build}/captcha.js`);
     check('线上：访客脚本能取到', script.status === 200 && /javascript/.test(script.headers.get('content-type') ?? ''));
-    const sheet = await fetch(`${BASE}/shield/assets/puzzles/index.json`);
-    const puzzles = sheet.ok ? await sheet.json() : null;
-    const piece = puzzles?.backgrounds?.[0]?.pieces?.[0];
-    const pieceRes = piece ? await fetch(`${BASE}/shield/assets/puzzles/${piece.file}`) : null;
-    check('线上：题目素材（图集）能取到', pieceRes?.status === 200 && (pieceRes.headers.get('content-type') ?? '').includes('image/png'), piece ? `${piece.file} ${pieceRes?.headers.get('content-length') ?? '?'}B` : '索引里没有拼块');
+    // 题目素材：图片能取到；索引文件不能。索引记着每个字形是哪个字、每张背景的缺口在哪，2026-12-21 发现线上在给，
+    // 脚本不用看图、查表就能解题。样本图片的文件名从本地素材目录的索引里拿（线上已经不给索引了）。
+    const localIndex = JSON.parse(readFileSync(resolve(here, '..', 'assets', 'puzzles', 'index.json'), 'utf8'));
+    const sample = localIndex.backgrounds[0];
+    const [bgRes, pieceRes, indexPuzzles, indexGlyphs] = await Promise.all([
+      fetch(`${BASE}/shield/assets/puzzles/${sample.file}`),
+      sample?.pieces?.[0] ? fetch(`${BASE}/shield/assets/puzzles/${sample.pieces[0].file}`) : Promise.resolve(null),
+      fetch(`${BASE}/shield/assets/puzzles/index.json`),
+      fetch(`${BASE}/shield/assets/glyphs/index.json`),
+    ]);
+    check(
+      '线上：题目素材的图片能取到，索引文件取不到',
+      bgRes.status === 200 && /image\//.test(bgRes.headers.get('content-type') ?? '') && pieceRes?.status === 200 && /image\//.test(pieceRes.headers.get('content-type') ?? '') && indexPuzzles.status === 404 && indexGlyphs.status === 404,
+      `${sample.file} → ${bgRes.status}，拼块图集 → ${pieceRes?.status}，两个索引 → ${indexPuzzles.status} / ${indexGlyphs.status}`,
+    );
 
     const browser = await chromium.launch({ channel: 'msedge', headless: true });
     try {

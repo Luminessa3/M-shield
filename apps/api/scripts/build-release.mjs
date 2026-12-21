@@ -12,14 +12,14 @@
  *   assets/         题目素材
  *   console/        控制台的页面
  *   mshield.env     生产配置（含密钥，不进版本库），run.sh 启动时加载
- *   certs/          校验外部数据库服务器用的根证书（公开的 CA 证书，见 apps/api/certs/README.md）
+ *                   （校验数据库服务器用的根证书不在这里：平台不允许源码包里有 .pem，公开的 CA 证书内置在 src/db/db.ts）
  *   run.sh          启动脚本；build.sh 是平台部署时跑的：装 PGlite，再把文件挪到 dist/
  *   mshield-release.zip  上传给平台用的压缩包
  *   本地验证用的 node_modules/（平台禁止源码包带它，上传前的目录里不放）
  *
  * 用环境变量 MESHIELD_RELEASE_ENV 指定用哪份配置（默认 apps/api/.env.prod）。
  */
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -80,12 +80,8 @@ const sizeOf = (dir) =>
 console.log(`client/           ${(sizeOf(join(release, 'client')) / 1024).toFixed(0)} KB`);
 console.log(`assets/           ${(sizeOf(join(release, 'assets')) / 1024 / 1024).toFixed(1)} MB`);
 console.log(`console/          ${(sizeOf(join(release, 'console')) / 1024 / 1024).toFixed(1)} MB`);
-// 校验外部数据库用的根证书。不是密钥，但 MESHIELD_DATABASE_URL 会按相对路径引用它，所以必须和 server.mjs 放在一起。
-const certsDir = join(apiRoot, 'certs');
-if (existsSync(certsDir)) {
-  cpSync(certsDir, join(release, 'certs'), { recursive: true });
-  console.log(`certs/            ${(sizeOf(join(release, 'certs')) / 1024).toFixed(1)} KB`);
-}
+// 校验数据库服务器用的根证书不进发布包：平台不允许源码包里出现 .pem 文件（2026-12-21 部署时被拒：
+// HIGH_RISK_FILE: certs/supabase-root-2021-ca.pem）。公开的 CA 证书内置在 src/db/db.ts 里，连接串写 sslrootcert=builtin:<名字>。
 
 // ---------- 3. 依赖声明、配置、脚本 ----------
 const apiPkg = JSON.parse(readFileSync(join(apiRoot, 'package.json'), 'utf8'));
@@ -97,20 +93,71 @@ writeFileSync(
 
 const env = readFileSync(envFile, 'utf8');
 // 配置不写成点开头的 .env：平台的打包器会不会带上这种文件没有验证过。改成普通文件名，run.sh 启动时加载。
-const envLines = env
+// 每个值都加上单引号：run.sh 是用 POSIX shell「点进来」加载的，值里不加引号的话，连接串里的 & 会被 shell 当成「放到后台运行」，
+// 变量就丢了（2026-12-21 线上就是这样：MESHIELD_DATABASE_URL 没生效，服务悄悄用回了临时库）。
+const quoteForSh = (value) => "'" + value.replace(/'/g, "'\\''") + "'";
+const envEntries = env
   .split(/\r?\n/)
   .map((line) => line.trim())
   .filter((line) => line !== '' && !line.startsWith('#'))
-  .map((line) => (/^[A-Za-z_][A-Za-z0-9_]*=/.test(line) ? line : `# ${line}`));
-if (!envLines.some((line) => line.startsWith('NODE_ENV='))) envLines.push('NODE_ENV=production');
-else envLines[envLines.findIndex((line) => line.startsWith('NODE_ENV='))] = 'NODE_ENV=production';
-// 配置里的连接串如果用 sslrootcert 指定了根证书（相对路径，相对运行目录），发布包里必须有这个文件，否则线上启动时连不上数据库。
-const sslRoot = env.match(/sslrootcert=([^&\s"']+)/);
-if (sslRoot && !/^[a-zA-Z]:[\\/]|^\//.test(sslRoot[1]) && !existsSync(join(release, ...sslRoot[1].split('/')))) {
-  console.error(`MESHIELD_DATABASE_URL 引用了根证书 ${sslRoot[1]}，但发布包里没有它。把证书放进 apps/api/certs/ 再打包。`);
+  .map((line) => {
+    const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line);
+    if (!m) return null;
+    let value = m[2];
+    // 源文件里带引号的值去掉引号（和 dotenv 的读法一致），输出时统一按 shell 的规则重新加引号。
+    if (value.length >= 2 && ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))) value = value.slice(1, -1);
+    return [m[1], value];
+  })
+  .filter((entry) => entry !== null);
+const envMap = new Map(envEntries);
+envMap.set('NODE_ENV', 'production');
+const envLines = [...envMap].map(([key, value]) => `${key}=${quoteForSh(value)}`);
+// 连接串里的 sslrootcert 只有三种写法能在线上跑：builtin:<名字>（内置证书）、绝对路径、发布包里确实有的相对路径。
+// 本地能连上不代表线上能连上，所以在这里就拦住。
+const sslRoot = /sslrootcert=([^&\s"']+)/.exec(env)?.[1];
+if (sslRoot && !sslRoot.startsWith('builtin:') && !/^[a-zA-Z]:[\\/]|^\//.test(sslRoot) && !existsSync(join(release, ...sslRoot.split('/')))) {
+  console.error(`MESHIELD_DATABASE_URL 引用了根证书 ${sslRoot}，但发布包里没有它（根证书文件不能进发布包）。改用内置的：sslrootcert=builtin:<名字>，见 src/db/db.ts。`);
   process.exit(1);
 }
-writeFileSync(join(release, 'mshield.env'), [`# M-Shield 生产配置。由 scripts/build-release.mjs 从 ${envFile} 生成。`, ...envLines, ''].join('\n'));
+// 发布包里不该有任何证书、密钥文件：平台会拒绝整个部署。
+for (const dir of [release]) {
+  const bad = readdirSync(dir, { recursive: true }).map((d) => String(d)).filter((d) => /\.(pem|key|crt|cer|p12|pfx)$/i.test(d));
+  if (bad.length > 0) {
+    console.error(`发布包里有证书或密钥文件，平台会拒绝：${bad.join('、')}`);
+    process.exit(1);
+  }
+}
+writeFileSync(join(release, 'mshield.env'), [`# M-Shield 生产配置。由 scripts/build-release.mjs 从 ${envFile} 生成。`, '# 每个值都用单引号包着：run.sh 用 POSIX shell 加载这个文件，不加引号的话值里的 & 会让变量丢失。', ...envLines, ''].join('\n'));
+
+// 光看文件不算数：用真实的 POSIX shell 按 run.sh 的方式加载一遍，逐个变量比对。本机没有 sh 就跳过并说明。
+{
+  const sh = ['sh', 'C:/Program Files/Git/bin/sh.exe', 'C:/Program Files/Git/usr/bin/sh.exe', '/bin/sh'].find((candidate) => {
+    if (candidate === 'sh') {
+      const found = spawnSync('sh', ['-c', 'true'], { encoding: 'utf8' });
+      return found.status === 0;
+    }
+    return existsSync(candidate);
+  });
+  if (!sh) {
+    console.warn('没有找到 POSIX sh，没法实际加载 mshield.env 验证。发布前请在有 sh 的机器上再打一次包。');
+  } else {
+    const keys = [...envMap.keys()];
+    // 每个变量一行，用不会出现在值里的分隔标记隔开，免得值里的换行把输出弄乱。
+    const script = ['set -e', 'set -a', '. ./mshield.env', 'set +a', ...keys.map((key) => `printf '%s\\000' "$${key}"`)].join('\n');
+    const loaded = spawnSync(sh, ['-c', script], { cwd: release, encoding: 'utf8' });
+    if (loaded.status !== 0) {
+      console.error(`用 sh 加载 mshield.env 失败（退出码 ${loaded.status}）：${loaded.stderr.trim().slice(0, 400)}`);
+      process.exit(1);
+    }
+    const values = loaded.stdout.split('\x00');
+    const wrong = keys.filter((key, i) => values[i] !== envMap.get(key));
+    if (wrong.length > 0) {
+      console.error(`mshield.env 经 sh 加载后，这些变量的值不对（多半是值里有 shell 的特殊字符）：${wrong.join('、')}`);
+      process.exit(1);
+    }
+    console.log(`mshield.env        ${keys.length} 项，已用 sh 实际加载并逐项比对`);
+  }
+}
 
 // 平台在构建阶段执行 build.sh，把它输出的 dist/ 当作运行目录；运行时在 dist/ 里执行 ./run.sh。
 // 这两个文件只能是 LF 行尾、纯 ASCII：平台的 shell 按字节读，CRLF 会让 shebang 失效。
