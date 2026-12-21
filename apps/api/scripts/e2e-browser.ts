@@ -69,7 +69,9 @@ function watch(page: Page): PageLogs {
       logs.challengeDocuments += 1;
       return;
     }
-    logs.errors.push(`console: ${text}`);
+    // 带上出错的地址，否则只看到一句「404」不知道是哪个文件。
+    const where = msg.location().url;
+    logs.errors.push(`console: ${text}${where ? ` ${where}` : ''}`);
   });
   return logs;
 }

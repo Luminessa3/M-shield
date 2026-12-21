@@ -31,11 +31,9 @@ export const SliderPuzzleSchema = Type.Object(
 );
 export type SliderPuzzle = Static<typeof SliderPuzzleSchema>;
 
-/** 点字题里的一个字或符号。 */
+/** 点字题里的一个字或符号。不告诉客户端它是哪个字：题面上是哪个字只能看图认。 */
 export const ClickGlyphSchema = Type.Object(
   {
-    /** 字形图片的不透明编号。客户端看不出它对应哪个字。 */
-    id: Type.String(),
     img: Type.String(),
     /** 在题面坐标系里的左上角和尺寸。坐标系见题面的 width / height，点击坐标也按它上报。 */
     x: Type.Integer(),

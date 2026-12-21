@@ -28,7 +28,7 @@ import { buildClientHeaders, buildOriginHeaders, describeOriginError, OriginErro
 import { bumpRates } from './rate';
 import { SearchBotVerifier } from './searchbot';
 import type { ShieldServices, ShieldSettings } from './services';
-import { sendStatic } from './static';
+import { IMAGE_EXTS, sendStatic } from './static';
 import { SiteStore } from './store';
 import { visitorFromRequest, decodePath, type HeaderMap } from './visitor';
 import { blockedBody, challengeRequiredBody, hostedRoutes, publicApiRoutes } from './api';
@@ -114,7 +114,8 @@ export const shieldPlugin: FastifyPluginAsyncTypebox = async (app) => {
     const rel = (req.params as { '*': string })['*'];
     return sendStatic(settings.clientDir, rel, req, reply, rel.startsWith('v/') ? 'public, max-age=31536000, immutable' : 'no-cache');
   });
-  app.get('/shield/assets/*', async (req, reply) => sendStatic(settings.assetsDir, (req.params as { '*': string })['*'], req, reply, 'public, max-age=2592000'));
+  // 题目素材只给图片。目录里的 index.json 记着每个字形是哪个字、每张背景的缺口在哪，给了它脚本不用看图就能查表解题。
+  app.get('/shield/assets/*', async (req, reply) => sendStatic(settings.assetsDir, (req.params as { '*': string })['*'], req, reply, 'public, max-age=2592000', IMAGE_EXTS));
 
   // ---------- 网站图标 ----------
   // 代理模式下，浏览器会向防护盾域名的根路径要 /favicon.ico（页面自己没声明图标的时候）。给它一个，免得控制台里多一条 404。

@@ -636,11 +636,19 @@ describe('防护盾', () => {
     assert.equal((await get('/shield/cdn/%2e%2e/build.json')).statusCode, 404);
     assert.equal((await get('/shield/cdn/v/../../build.json')).statusCode, 404);
     assert.equal((await get('/shield/cdn/build.json')).statusCode, 200);
-    const asset = await get('/shield/assets/puzzles/index.json');
+    // 题目素材只给图片。目录里的 index.json 记着每个字形是哪个字、每张背景的缺口在哪：
+    // 2026-12-21 发现它对外可访问（线上也是），脚本不用看图、查表就能解滑块和点字。
+    for (const path of ['/shield/assets/puzzles/index.json', '/shield/assets/glyphs/index.json', '/shield/assets/glyphs/INDEX.JSON', '/shield/assets/glyphs/index.json.', '/shield/assets/glyphs/index.json%20', '/shield/assets/index.json']) {
+      const res = await get(path);
+      assert.equal(res.statusCode, 404, `${path} 不应可访问`);
+      assert.doesNotMatch(res.body, /char|pieces/, `${path} 不应泄露内容`);
+    }
+    const asset = await get('/shield/assets/puzzles/bg0.png');
     assert.equal(asset.statusCode, 200);
+    assert.equal(asset.headers['content-type'], 'image/png');
     assert.match(String(asset.headers['cache-control']), /max-age=2592000/);
+    assert.equal((await get('/shield/assets/puzzles/bg0.png', { 'if-none-match': String(asset.headers.etag) })).statusCode, 304);
     assert.equal((await get('/shield/assets/../build.json')).statusCode, 404);
-    assert.equal((await get('/shield/assets/puzzles/index.json', { 'if-none-match': String(asset.headers.etag) })).statusCode, 304);
   });
 
   it('托管的挑战页：回跳地址必须是站点登记的主机名', async () => {
@@ -728,7 +736,8 @@ describe('防护盾', () => {
       const c = await take();
       const { glyphs, prompt, background, width, height } = c.clickText;
       assert.equal(c.kind, 'click-text');
-      assert.equal(new Set(glyphs.map((g) => g.id)).size, glyphs.length, '字不重复');
+      assert.equal(new Set(glyphs.map((g) => `${g.img}#${g.ox},${g.oy}`)).size, glyphs.length, '字不重复');
+      for (const g of glyphs) assert.equal('id' in g, false, '不告诉客户端字形的编号（编号能查表知道是哪个字）');
       assert.equal(prompt.length, 3);
       assert.ok(glyphs.length >= 5, '目标字之外还有干扰字');
       assert.ok(background.url.includes('/shield/assets/puzzles/'), '背景是一张壁纸');

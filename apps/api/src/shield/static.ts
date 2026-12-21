@@ -29,8 +29,11 @@ const MIME: Record<string, string> = {
   '.woff2': 'font/woff2',
 };
 
-/** 把请求里的相对路径变成磁盘上的绝对路径。越界、含控制字符、后缀不认识的一律返回 null。 */
-export function safeFilePath(root: string, requestPath: string): { abs: string; ext: string } | null {
+/** 题目素材目录只对外提供图片。索引文件（index.json）记着每个字形是哪个字、每张背景的缺口在哪，绝不能对外提供。 */
+export const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
+
+/** 把请求里的相对路径变成磁盘上的绝对路径。越界、含控制字符、后缀不认识的一律返回 null。传了 only 就再按它过滤后缀。 */
+export function safeFilePath(root: string, requestPath: string, only?: Set<string>): { abs: string; ext: string } | null {
   let decoded: string;
   try {
     decoded = decodeURIComponent(requestPath);
@@ -39,15 +42,15 @@ export function safeFilePath(root: string, requestPath: string): { abs: string; 
   }
   if (!decoded || /[\u0000-\u001f\\]/.test(decoded) || decoded.split('/').some((seg) => seg === '..')) return null;
   const ext = extname(decoded).toLowerCase();
-  if (!MIME[ext]) return null;
+  if (!MIME[ext] || (only && !only.has(ext))) return null;
   const base = resolve(root);
   const abs = resolve(base, `.${decoded.startsWith('/') ? '' : '/'}${decoded}`);
   if (abs !== base && !abs.startsWith(base + sep)) return null;
   return { abs, ext };
 }
 
-export async function sendStatic(root: string, requestPath: string, req: FastifyRequest, reply: FastifyReply, cacheControl: string): Promise<void> {
-  const safe = safeFilePath(root, requestPath);
+export async function sendStatic(root: string, requestPath: string, req: FastifyRequest, reply: FastifyReply, cacheControl: string, only?: Set<string>): Promise<void> {
+  const safe = safeFilePath(root, requestPath, only);
   if (!safe) {
     reply.code(404).send({ error: { code: 'NOT_FOUND', message: '没有这个文件' } });
     return;

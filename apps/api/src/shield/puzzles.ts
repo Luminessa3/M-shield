@@ -269,7 +269,6 @@ export function issueClickText(pack: AssetPack, puzzleKey: Buffer, binding: stri
     const glyphH = g.h ?? box.h;
     const sheet = pack.sheetOf(g.file, glyphW, glyphH);
     return {
-      id: g.id,
       img: `${PUZZLE_ASSET_PATH}/glyphs/${g.file}`,
       x: box.x,
       y: box.y,
