@@ -107,7 +107,12 @@ export const publicApiRoutes: FastifyPluginAsyncTypebox = async (app) => {
     const visitor = visitorOf(svc, req);
     const out = await beginCaptcha(svc.deps, rt, visitor, { kind: req.body.kind, env: req.body.env });
     if (out.event) svc.recorder.record(rt.site.id, visitor, out.event);
-    if (!out.issued) return reply.code(out.error === 'blocked' ? 403 : 429).send({ error: { code: out.error ?? 'invalid', message: CAPTCHA_ERROR_MESSAGE[out.error ?? 'invalid'] } });
+    if (!out.issued) {
+      const error = out.error ?? 'invalid';
+      return reply
+        .code(error === 'blocked' ? 403 : 429)
+        .send({ error: { code: error, message: out.message ?? CAPTCHA_ERROR_MESSAGE[error] }, ...(out.retryAfterSec !== undefined ? { retryAfterSec: out.retryAfterSec } : {}) });
+    }
     return out.issued.challenge;
   });
 

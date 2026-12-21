@@ -66,14 +66,20 @@ export const CSS = `
 .ms-thumb:active{cursor:grabbing}
 .ms-track.is-done .ms-thumb{background:#16a34a;border-color:#16a34a;color:#fff}
 .ms-hint{margin-top:6px;font-size:12px;color:#767676;text-align:center}
-.ms-grid{position:relative;background:#f7f8fa;border-radius:6px;overflow:hidden}
-.ms-cell{position:absolute;cursor:pointer;border-radius:8px;transition:transform .08s,box-shadow .08s;background-repeat:no-repeat}
-.ms-cell img{display:block;width:100%;height:100%;border-radius:8px;pointer-events:none;-webkit-user-drag:none}
-.ms-cell:hover{transform:scale(1.06)}
-.ms-cell.is-picked{box-shadow:0 0 0 3px ${BRAND}}
-.ms-cell.is-picked::after{content:attr(data-n);position:absolute;right:-6px;top:-6px;width:20px;height:20px;border-radius:50%;background:${BRAND};color:#fff;font-size:12px;display:flex;align-items:center;justify-content:center}
+.ms-canvas{display:block;max-width:100%;border-radius:6px;cursor:crosshair;outline:none;background:#e9edf3;touch-action:manipulation;-webkit-user-select:none;user-select:none}
+.ms-canvas:focus-visible{box-shadow:0 0 0 3px ${BRAND}}
+.ms-captcha.is-blocked .ms-captcha-box{border-color:#b91c1c;background:#b91c1c}
+.ms-cross{position:relative;width:16px;height:16px}
+.ms-cross::before,.ms-cross::after{content:'';position:absolute;left:7px;top:0;width:3px;height:16px;background:#fff;border-radius:2px}
+.ms-cross::before{transform:rotate(45deg)}
+.ms-cross::after{transform:rotate(-45deg)}
+.ms-pop-head button:disabled{opacity:.5;cursor:default}
 .ms-prompt{display:flex;align-items:center;gap:6px;margin-bottom:10px;flex-wrap:wrap}
 .ms-prompt span{display:inline-flex;align-items:center;justify-content:center;min-width:28px;height:28px;padding:0 6px;border-radius:6px;background:#eef2ff;color:#3730a3;font-weight:600;font-size:15px}
+.ms-click-body{max-width:100%;margin:0 auto}
+.ms-click-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:24px}
+.ms-click-foot .ms-hint{flex:1;margin-top:4px;text-align:left}
+.ms-click-foot button:disabled{opacity:.45;cursor:default}
 .ms-overlay{position:fixed;inset:0;z-index:2147483646;background:rgba(10,12,16,.55);display:flex;align-items:center;justify-content:center;padding:16px}
 .ms-overlay-card{width:100%;max-width:400px;background:#fff;color:#1a1d23;border-radius:16px;padding:24px 20px 16px;box-shadow:0 20px 50px rgba(0,0,0,.3);font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Segoe UI",Roboto,sans-serif}
 .ms-overlay-card h2{font-size:18px;margin:0 0 6px}

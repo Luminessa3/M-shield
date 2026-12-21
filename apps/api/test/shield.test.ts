@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { after, before, beforeEach, describe, it } from 'node:test';
-import type { CaptchaChallenge, CreateSiteResult, PolicyDocument, ShieldStep, SiteverifyResult } from '@mshield/protocol';
+import type { CaptchaChallenge, ClickTextPuzzle, CreateSiteResult, PolicyDocument, ShieldStep, SiteverifyResult } from '@mshield/protocol';
 import type { InjectOptions, LightMyRequestResponse } from 'fastify';
-import { solvePow, verifyToken, type EnvReport } from '@mshield/shield-core';
+import { solvePow, verifyToken, type ClickGlyphBox, type ClickPoint, type EnvReport } from '@mshield/shield-core';
 import { openPuzzle } from '../src/shield/puzzles';
 import { BROWSER_HEADERS, visitorHeaders } from '../src/testkit';
 import { verifyOriginSignature } from '../src/lib/crypto';
@@ -110,6 +110,8 @@ describe('防护盾', () => {
 
   const clearRates = async (pattern: string): Promise<void> => {
     await ctx.db.query('DELETE FROM rate_counters WHERE site_id = $1 AND key LIKE $2', [site.site.id, pattern]);
+    // 「连错到上限」的拦截标记带着到期时间（默认 10 分钟），要单独清。
+    await ctx.db.query("DELETE FROM used_challenges WHERE site_id = $1 AND id LIKE 'failblock:%'", [site.site.id]);
   };
 
   before(async () => {
@@ -247,6 +249,16 @@ describe('防护盾', () => {
     const s = await step(await post('/shield/api/v1/shield/start', { sitekey: siteKey(), env: headless }, visitorHeaders(IP, { 'user-agent': headless.ua })));
     assert.equal(s.status, 'blocked', JSON.stringify(s));
     assert.match(s.status === 'blocked' ? s.message : '', /自动化/);
+  });
+
+  it('人机验证组件：环境里有自动化工具痕迹的，不给题；提示语用笼统的说法，不透露原因，也不给倒计时', async () => {
+    const headless: EnvReport = { ...CLEAN_ENV, ua: 'Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/131.0.0.0 Safari/537.36', platform: 'Linux x86_64', plugins: 0, languages: [], webdriver: true, webglRenderer: 'ANGLE (Google, Vulkan SwiftShader)', uaData: { platform: 'Linux', mobile: false } };
+    const res = await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'click-text', env: headless }, visitorHeaders('203.0.113.191', { 'user-agent': headless.ua }));
+    assert.equal(res.statusCode, 403, res.body);
+    const parsed = body<{ error: { code: string; message?: string }; retryAfterSec?: number }>(res);
+    assert.equal(parsed.error.code, 'blocked');
+    assert.equal(parsed.error.message, '当前访问无法使用验证服务。');
+    assert.equal(parsed.retryAfterSec, undefined, '不是限时拦截');
   });
 
   it('验证期间桌面上没有任何鼠标、键盘、滚动：记 25 分；阈值调低时升级成轻量验证', async () => {
@@ -693,33 +705,65 @@ describe('防护盾', () => {
     void c4;
   });
 
-  it('点字题：按顺序点对才通过', async () => {
+  it('点字题：每次点击都要落在要点的字上，顺序也要对', async () => {
     const rt = await ctx.app.shield.store.bySiteKey(siteKey());
     if (!rt) throw new Error('站点没了');
-    const take = async () => JSON.parse((await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'click-text', env: CLEAN_ENV })).body) as { challengeId: string; kind: string; clickText: { prompt: string[]; cells: { id: string; img: string }[] } };
-    const order = (challengeId: string): string[] => {
+    const take = async (): Promise<{ challengeId: string; kind: string; clickText: ClickTextPuzzle }> =>
+      body(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'click-text', env: CLEAN_ENV }));
+    /** 封在题目里的答案：要点的字的范围，按顺序。测试拿它当标准答案。 */
+    const targets = (challengeId: string): ClickGlyphBox[] => {
       const sealed = openPuzzle(challengeId, rt.puzzleKey);
-      if (!sealed || sealed.k !== 'click') throw new Error('应为点字题');
-      return sealed.order;
+      if (!sealed || sealed.k !== 'click' || !Array.isArray(sealed.targets)) throw new Error('应为点字题');
+      return sealed.targets;
     };
-    // 连出 25 道题（单 IP 每分钟最多取 30 道）：格子不能重复，目标字和干扰字不能重叠。
+    /** 点在每个要点的字的正中。 */
+    const centers = (challengeId: string): ClickPoint[] => targets(challengeId).map((t) => [t.x + t.w / 2, t.y + t.h / 2]);
+    const verify = async (challengeId: string, answer: unknown, headers: Record<string, string> = visitorHeaders(IP)) =>
+      body<{ success: boolean; error?: string; retry?: unknown; retryAfterSec?: number }>(
+        await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId, answer, env: CLEAN_ENV, behavior: BEHAVIOR }, headers),
+      );
+    // 连出 25 道题（单 IP 每分钟最多取 30 道），检查题面本身。
+    const colors = new Set<string>();
     for (let i = 0; i < 25; i += 1) {
       const c = await take();
-      const ids = c.clickText.cells.map((cell) => cell.id);
-      assert.equal(new Set(ids).size, ids.length, '格子不重复');
-      assert.equal(c.clickText.prompt.length, 3);
-      assert.ok(c.clickText.cells.length >= 5);
-      assert.ok(order(c.challengeId).every((id) => ids.includes(id)), '要点的字都在题面里');
+      const { glyphs, prompt, background, width, height } = c.clickText;
+      assert.equal(c.kind, 'click-text');
+      assert.equal(new Set(glyphs.map((g) => g.id)).size, glyphs.length, '字不重复');
+      assert.equal(prompt.length, 3);
+      assert.ok(glyphs.length >= 5, '目标字之外还有干扰字');
+      assert.ok(background.url.includes('/shield/assets/puzzles/'), '背景是一张壁纸');
+      for (const g of glyphs) {
+        assert.ok(g.x >= 0 && g.y >= 0 && g.x + g.w <= width && g.y + g.h <= height, `字要在题面内：${JSON.stringify(g)}`);
+        assert.match(g.color, /^#[0-9a-f]{6}$/i, '颜色是 #rrggbb');
+        assert.ok(g.img.includes('/shield/assets/glyphs/'), JSON.stringify(g));
+        colors.add(g.color);
+      }
+      // 要点的字的范围必须和题面上画的某个字完全一致，否则照着题面点对了也会被判错。
+      for (const t of targets(c.challengeId)) assert.ok(glyphs.some((g) => g.x === t.x && g.y === t.y && g.w === t.w && g.h === t.h && g.r === t.r), '要点的字都在题面上');
     }
+    assert.ok(colors.size >= 3, `字不止一种颜色：${[...colors].join(', ')}`);
+
     const c = await take();
-    assert.equal(c.kind, 'click-text');
-    assert.ok(c.clickText.cells.every((cell) => cell.img.includes('/shield/assets/glyphs/')), JSON.stringify(c.clickText.cells[0]));
-    const wrong = body<{ success: boolean; error?: string }>(await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId: c.challengeId, answer: [...order(c.challengeId)].reverse(), env: CLEAN_ENV, behavior: BEHAVIOR }));
+    const wrong = await verify(c.challengeId, { points: [...centers(c.challengeId)].reverse() });
     assert.equal(wrong.success, false);
-    assert.equal(wrong.error, 'wrong-answer');
+    assert.equal(wrong.error, 'wrong-answer', '顺序反了');
+    assert.ok(wrong.retry, '还剩机会时给下一道题');
+    assert.equal((wrong.retry as { kind: string }).kind, 'click-text', '没过之后换的题仍是点字（不变成滑块）');
+    assert.equal((wrong.retry as { clickText?: ClickTextPuzzle }).clickText?.prompt.length, 3, '下一道题是完整的一道题');
     const c2 = await take();
-    const ok = body<{ success: boolean; token?: string }>(await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId: c2.challengeId, answer: order(c2.challengeId), env: CLEAN_ENV, behavior: BEHAVIOR }));
-    assert.equal(ok.success, true, JSON.stringify(ok));
+    const second = centers(c2.challengeId);
+    assert.equal((await verify(c2.challengeId, { points: [second[0]!, [0, 0], second[2]!] })).error, 'wrong-answer', '第二个点点到了空白处');
+    const c3 = await take();
+    assert.equal((await verify(c3.challengeId, { points: centers(c3.challengeId) })).success, true, '点在要点的字的正中');
+    const c4 = await take();
+    const edge = centers(c4.challengeId).map(([x, y], i): ClickPoint => (i === 2 ? [x + 200, y] : [x, y]));
+    assert.equal((await verify(c4.challengeId, { points: edge })).success, false, '第三个点偏到了别的地方');
+    assert.equal((await verify(c4.challengeId, { points: [[Number.NaN, 1], ...centers(c4.challengeId).slice(1)] })).success, false, '坐标不是数');
+    // 旧版脚本上报的是格子的编号，照样认。
+    const c5 = await take();
+    const sealed = openPuzzle(c5.challengeId, rt.puzzleKey);
+    if (!sealed || sealed.k !== 'click') throw new Error('应为点字题');
+    assert.equal((await verify(c5.challengeId, sealed.order)).success, true, '旧格式的答案');
   });
 
   it('自动出题两种都有', async () => {
@@ -728,19 +772,53 @@ describe('防护盾', () => {
     assert.deepEqual([...kinds].sort(), ['click-text', 'slider']);
   });
 
-  it('连错三次后这次不再给题', async () => {
+  it('连错三次后不再给题，这个访客被拦 10 分钟，别的访客不受影响', async () => {
     const headers = visitorHeaders('203.0.113.190');
     for (let i = 0; i < 3; i += 1) {
       const c = body<{ challengeId: string }>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'click-text' }, headers));
-      const r = body<{ success: boolean; error?: string }>(await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId: c.challengeId, answer: ['nope'], env: CLEAN_ENV, behavior: BEHAVIOR }, headers));
+      const r = body<{ success: boolean; error?: string; retryAfterSec?: number }>(await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId: c.challengeId, answer: ['nope'], env: CLEAN_ENV, behavior: BEHAVIOR }, headers));
       assert.equal(r.success, false);
-      if (i === 2) assert.equal(r.error, 'blocked');
+      if (i < 2) {
+        assert.equal(r.error, 'wrong-answer', '还没到上限时只是这一题没过');
+        assert.equal(r.retryAfterSec, undefined);
+      } else {
+        assert.equal(r.error, 'blocked', '第三次连错：验证失败');
+        assert.ok(r.retryAfterSec !== undefined && r.retryAfterSec > 500 && r.retryAfterSec <= 600, `告诉客户端还要等多久（约 10 分钟）：${r.retryAfterSec}`);
+      }
     }
     const denied = await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey() }, headers);
     assert.equal(denied.statusCode, 403);
-    assert.equal(body<{ error: { code: string } }>(denied).error.code, 'blocked');
+    const deniedBody = body<{ error: { code: string; message?: string }; retryAfterSec?: number }>(denied);
+    assert.equal(deniedBody.error.code, 'blocked');
+    assert.ok(deniedBody.retryAfterSec !== undefined && deniedBody.retryAfterSec > 500, '取题被拒时也带上还要等多久');
+    assert.match(deniedBody.error.message ?? '', /请 10 分钟后再试。$/, `提示语里说清楚要等多久：${deniedBody.error.message}`);
+    // 拦截按到期时间记，不是按分钟计数：过了几分钟（这里直接把计数清掉来模拟）也还是拦着。
+    await ctx.db.query('DELETE FROM rate_counters WHERE site_id = $1 AND key LIKE $2', [site.site.id, 'fail:%']);
+    assert.equal((await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey() }, headers)).statusCode, 403, '计数清掉了，拦截还在');
+    assert.equal((await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey() }, visitorHeaders('203.0.113.199'))).statusCode, 200, '别的访客照常取题');
     await clearRates('fail:%');
-    assert.equal((await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey() }, headers)).statusCode, 200, '失败计数清掉后恢复');
+    assert.equal((await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey() }, headers)).statusCode, 200, '拦截解除后恢复');
+  });
+
+  it('验证通过一次，之前的失败就不再累计', async () => {
+    const headers = visitorHeaders('203.0.113.193');
+    const rt = await ctx.app.shield.store.bySiteKey(siteKey());
+    if (!rt) throw new Error('站点没了');
+    const take = async (): Promise<string> => body<{ challengeId: string }>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'click-text' }, headers)).challengeId;
+    const verify = async (challengeId: string, answer: unknown): Promise<boolean> =>
+      body<{ success: boolean }>(await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId, answer, env: CLEAN_ENV, behavior: BEHAVIOR }, headers)).success;
+    const centers = (challengeId: string): ClickPoint[] => {
+      const sealed = openPuzzle(challengeId, rt.puzzleKey);
+      if (!sealed || sealed.k !== 'click' || !Array.isArray(sealed.targets)) throw new Error('应为点字题');
+      return sealed.targets.map((t) => [t.x + t.w / 2, t.y + t.h / 2]);
+    };
+    // 两轮「错两次、对一次」：一共错了 4 次，但从来没有连错到 3 次。
+    for (let round = 0; round < 2; round += 1) {
+      for (let i = 0; i < 2; i += 1) assert.equal(await verify(await take(), { points: [[1, 1], [2, 2], [3, 3]] }), false);
+      const good = await take();
+      assert.equal(await verify(good, { points: centers(good) }), true, '点对了');
+    }
+    assert.equal((await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey() }, headers)).statusCode, 200, '没有被拦');
   });
 
   it('取题太频繁会暂时拒绝', async () => {

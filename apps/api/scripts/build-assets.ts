@@ -4,14 +4,16 @@
  *
  *   滑块拼图：从小小API 的随机壁纸接口取图，裁成 520×260，在随机位置抠一块带缺口的拼块，
  *             背景上留下一个暗色的洞。一组 = 一张背景 + 一块拼块，洞和拼块形状严丝合缝。
- *   点字：     用浏览器把常用汉字画成带一点旋转和噪点的小图，一个字几张。
+ *   点字：     用浏览器把常用汉字和符号画成纯白的遮罩小图（只有形状）。旋转和颜色在出题时由客户端处理，
+ *             所以同一张图可以任意角度、任意颜色地用。每个字的墨迹会被量出来、居中、放大到统一大小。
  *
  * 输出到 apps/api/assets/：puzzles/、glyphs/ 各有一个 index.json，文件名带内容哈希。
  * 服务端出题时只读索引，不做任何图像处理。
  *
  * 依赖：sharp（裁图、合成）、playwright-core + 本机的 Edge（渲染字形）。
  * 壁纸接口是第三方服务，取不到图时这个脚本报错退出；已经生成过的素材不受影响。
- * 环境变量 ASSET_BACKGROUNDS 控制取多少张壁纸（默认 36）。
+ * 环境变量 ASSET_BACKGROUNDS 控制取多少张壁纸（默认 48）。
+ * 加 --glyphs-only 只重新生成字形，不去壁纸接口取图（改了字表或渲染方式时用）。
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -38,7 +40,12 @@ const GLYPH_VARIANTS = Number(process.env.ASSET_GLYPH_VARIANTS ?? 1);
 const GLYPH_SIZE = 112;
 
 /** 点字用的字表：千字文里挑的字，都是常见字，字形各不相同。 */
-const CHARS = '天地玄黄宇宙洪荒日月盈昃辰宿列张寒来暑往秋收冬藏闰余成岁律吕调阳云腾致雨露结为霜金生丽水玉出昆冈剑号巨阙珠称夜光果珍李柰菜重芥姜海咸河淡鳞潜羽翔龙师火帝鸟官人皇始制文字乃服衣裳推位让国有虞陶唐吊民伐罪周发殷汤坐朝问道垂拱平章爱育黎首臣伏戎羌遐迩一体率宾归王鸣凤在竹白驹食场化被草木赖及万方'.split('');
+/** 点字用的字表：前一半是千字文里挑的常见字，字形各不相同；后面是符号（标点、数学符号、几何图形），题面上照样要按顺序点。 */
+const HANZI = '天地玄黄宇宙洪荒日月盈昃辰宿列张寒来暑往秋收冬藏闰余成岁律吕调阳云腾致雨露结为霜金生丽水玉出昆冈剑号巨阙珠称夜光果珍李柰菜重芥姜海咸河淡鳞潜羽翔龙师火帝鸟官人皇始制文字乃服衣裳推位让国有虞陶唐吊民伐罪周发殷汤坐朝问道垂拱平章爱育黎首臣伏戎羌遐迩一体率宾归王鸣凤在竹白驹食场化被草木赖及万方';
+// 只收大小适中、一眼能分清的。引号、顿号这类太小的点起来太难点，不收。
+// 不收空心的形状（○◇□△▽）：画出来像一个空的选择框，访客分不清它是题面还是界面（2026-12-21 看截图发现）。实心的没有这个问题。
+const SYMBOLS = '，。、；：！？（）【】《》「」＋－×÷＝≠≈≤≥∞√π℃‰※●◎◆■▲▼★☆→←↑↓￥＄￡＃＆＠';
+const CHARS = (HANZI + SYMBOLS).split('');
 
 const BROWSERS = ['C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', 'C:/Program Files/Microsoft/Edge/Application/msedge.exe', '/usr/bin/google-chrome', '/usr/bin/chromium', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'];
 
@@ -190,24 +197,42 @@ async function buildGlyphs(): Promise<void> {
               return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
             };
             ctx.translate(size / 2, size / 2);
-            ctx.rotate((rnd() - 0.5) * 0.36);
-            const fontSize = size * (0.66 + rnd() * 0.12);
-            ctx.font = (rnd() < 0.3 ? '600 ' : '400 ') + fontSize + 'px "Microsoft YaHei", "PingFang SC", "Noto Sans SC", "Source Han Sans SC", sans-serif';
+            // 纯白的遮罩，不画旋转、不画干扰线：旋转和颜色都留到出题时由客户端做，同一张图可以任意角度、任意颜色地用。
+            const fontSize = size * (0.68 + rnd() * 0.08);
+            ctx.font = (rnd() < 0.35 ? '700 ' : '600 ') + fontSize + 'px "Microsoft YaHei", "Microsoft YaHei UI", "PingFang SC", "Noto Sans SC", "Source Han Sans SC", "Segoe UI Symbol", sans-serif';
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
-            ctx.fillStyle = 'hsl(' + Math.round(200 + rnd() * 40) + ' 45% ' + Math.round(22 + rnd() * 18) + '%)';
+            ctx.fillStyle = '#ffffff';
             ctx.fillText(ch, 0, 2);
-            for (let i = 0; i < 3; i += 1) {
-              ctx.beginPath();
-              ctx.strokeStyle = 'rgba(60,70,90,' + (0.1 + rnd() * 0.12) + ')';
-              ctx.lineWidth = 1 + rnd() * 1.5;
-              ctx.moveTo((rnd() - 0.5) * size, (rnd() - 0.5) * size);
-              ctx.bezierCurveTo((rnd() - 0.5) * size, (rnd() - 0.5) * size, (rnd() - 0.5) * size, (rnd() - 0.5) * size, (rnd() - 0.5) * size, (rnd() - 0.5) * size);
-              ctx.stroke();
+            // 量一下字迹的范围，把它挪到正中、放大到差不多占满格子。标点和符号的高低胖瘦差别很大，
+            // 不归一化的话有的会贴着边，题面上很难点中。
+            const data = ctx.getImageData(0, 0, size, size).data;
+            let minX = size, maxX = -1, minY = size, maxY = -1;
+            for (let y = 0; y < size; y += 1) {
+              for (let x = 0; x < size; x += 1) {
+                if (data[(y * size + x) * 4 + 3] > 24) {
+                  if (x < minX) minX = x;
+                  if (x > maxX) maxX = x;
+                  if (y < minY) minY = y;
+                  if (y > maxY) maxY = y;
+                }
+              }
             }
-            return canvas.toDataURL('image/png');
+            if (maxX < 0) return '';
+            const inkW = maxX - minX + 1;
+            const inkH = maxY - minY + 1;
+            const k = Math.min((size * 0.8) / inkW, (size * 0.8) / inkH, 1.4);
+            const off = document.createElement('canvas');
+            off.width = size;
+            off.height = size;
+            const octx = off.getContext('2d');
+            octx.translate(size / 2 - ((minX + maxX + 1) / 2) * k, size / 2 - ((minY + maxY + 1) / 2) * k);
+            octx.scale(k, k);
+            octx.drawImage(canvas, 0, 0);
+            return off.toDataURL('image/png');
           })(${JSON.stringify([char, index * 7919 + v * 104729 + 13, GLYPH_SIZE])})`,
         )) as string;
+        if (!dataUrl) throw new Error(`字「${char}」（U+${char.codePointAt(0)!.toString(16)}）没有渲染出来：本机的字体里可能没有它，把它从字表里去掉`);
         const bytes = Buffer.from(dataUrl.split(',')[1]!, 'base64');
         rendered.push({ id: `g${index}`, char, buf: bytes });
         index += 1;
@@ -232,7 +257,7 @@ async function buildGlyphs(): Promise<void> {
       part.forEach((g, i) => glyphs.push({ id: g.id, file, char: g.char, sx: (i % GRID) * GLYPH_SIZE, sy: Math.floor(i / GRID) * GLYPH_SIZE, w: GLYPH_SIZE, h: GLYPH_SIZE }));
     }
     writeFileSync(join(dir, 'index.json'), JSON.stringify({ version: sha(sheetFiles.join(','), 10), sheets, glyphs }, null, 0));
-    console.log(`点字素材：${CHARS.length} 个字 × ${GLYPH_VARIANTS} 张 = ${glyphs.length} 张字形，合成 ${sheetFiles.length} 张图集`);
+    console.log(`点字素材：${CHARS.length} 个字和符号 × ${GLYPH_VARIANTS} 张 = ${glyphs.length} 张字形（白色遮罩），合成 ${sheetFiles.length} 张图集`);
   } finally {
     await browser.close();
   }
@@ -240,7 +265,9 @@ async function buildGlyphs(): Promise<void> {
 
 async function main(): Promise<void> {
   mkdirSync(OUT, { recursive: true });
-  await buildPuzzles();
+  const glyphsOnly = process.argv.includes('--glyphs-only');
+  if (glyphsOnly) console.log('只重新生成字形（--glyphs-only），滑块素材保持不变');
+  else await buildPuzzles();
   await buildGlyphs();
   const images = readdirSync(OUT, { recursive: true }).filter((f) => /\.(png|jpe?g|gif|webp|svg)$/i.test(f));
   console.log(`素材已写入 ${OUT}（图片文件 ${images.length} 个）`);

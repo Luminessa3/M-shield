@@ -17,7 +17,9 @@ describe('登录与会话', () => {
     assert.deepEqual(body(alive), { ok: true });
     const ready = await ctx.app.inject({ method: 'GET', url: '/readyz' });
     assert.equal(ready.statusCode, 200);
-    assert.equal(body<{ database: string }>(ready).database, 'pglite');
+    // 按实际配置的库来判断（平时是进程内的 PGlite；用 scripts/test-on-postgres.mjs 跑时是外部 Postgres）。
+    assert.equal(body<{ ok: boolean; database: string }>(ready).database, ctx.config.database.mode, '就绪检查要真的查一次数据库');
+    assert.equal(body<{ ok: boolean }>(ready).ok, true);
   });
 
   it('密码正确时登录成功，Cookie 带 HttpOnly', async () => {

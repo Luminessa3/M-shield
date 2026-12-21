@@ -31,15 +31,21 @@ export const SliderPuzzleSchema = Type.Object(
 );
 export type SliderPuzzle = Static<typeof SliderPuzzleSchema>;
 
-export const ClickCellSchema = Type.Object(
+/** 点字题里的一个字或符号。 */
+export const ClickGlyphSchema = Type.Object(
   {
     /** 字形图片的不透明编号。客户端看不出它对应哪个字。 */
     id: Type.String(),
     img: Type.String(),
+    /** 在题面坐标系里的左上角和尺寸。坐标系见题面的 width / height，点击坐标也按它上报。 */
     x: Type.Integer(),
     y: Type.Integer(),
-    /** 旋转角度。 */
+    w: Type.Integer({ minimum: 1 }),
+    h: Type.Integer({ minimum: 1 }),
+    /** 旋转角度（度）。 */
     r: Type.Integer(),
+    /** 颜色，#rrggbb。字形图是白色的遮罩，客户端按这个颜色染。 */
+    color: Type.String({ pattern: '^#[0-9a-fA-F]{6}$' }),
     /** 字形在图片（或图集）里的左上角和尺寸，以及整张图片的原始尺寸。没有表示整张图片就是这个字。 */
     ox: Type.Optional(Type.Integer({ minimum: 0 })),
     oy: Type.Optional(Type.Integer({ minimum: 0 })),
@@ -50,16 +56,19 @@ export const ClickCellSchema = Type.Object(
   },
   { additionalProperties: false },
 );
-export type ClickCell = Static<typeof ClickCellSchema>;
+export type ClickGlyph = Static<typeof ClickGlyphSchema>;
 
 export const ClickTextPuzzleSchema = Type.Object(
   {
-    /** 要按顺序点击的字，直接以文字给出。 */
-    prompt: Type.Array(Type.String(), { minItems: 2, maxItems: 5 }),
-    cells: Type.Array(ClickCellSchema, { minItems: 3, maxItems: 12 }),
-    width: Type.Integer(),
-    height: Type.Integer(),
-    cell: Type.Integer(),
+    /** 要按顺序点击的字或符号，直接以文字给出。 */
+    prompt: Type.Array(Type.String({ minLength: 1, maxLength: 8 }), { minItems: 2, maxItems: 5 }),
+    /** 题面的逻辑尺寸（像素）。点击坐标以左上角为原点、按这个坐标系上报。 */
+    width: Type.Integer({ minimum: 1 }),
+    height: Type.Integer({ minimum: 1 }),
+    /** 背景图。 */
+    background: Type.Object({ url: Type.String(), w: Type.Integer({ minimum: 1 }), h: Type.Integer({ minimum: 1 }) }, { additionalProperties: false }),
+    /** 题面上的所有字（目标字和干扰字混在一起，顺序是打乱的）。 */
+    glyphs: Type.Array(ClickGlyphSchema, { minItems: 3, maxItems: 12 }),
   },
   { additionalProperties: false },
 );
@@ -133,6 +142,8 @@ export const CaptchaVerifyResultSchema = Type.Object(
     retry: Type.Optional(CaptchaChallengeSchema),
     /** 还剩几次机会。 */
     attemptsLeft: Type.Optional(Type.Integer()),
+    /** 被拒绝或限速时：多少秒之后可以再来。界面据此显示倒计时。 */
+    retryAfterSec: Type.Optional(Type.Integer({ minimum: 0 })),
   },
   { additionalProperties: false },
 );

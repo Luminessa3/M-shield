@@ -47,10 +47,41 @@ export async function readRates(db: Queryable, siteId: string, keys: string[], n
   return out;
 }
 
-/** 清掉旧分钟桶。定时调用。 */
+/** 清掉旧分钟桶。定时调用。
+ *  失败计数按「连错后的限流时长」那样长的窗口累计（最长一天），所以桶要多留一会儿，别把它提前删了。 */
 export async function cleanupRates(db: Db, now = new Date()): Promise<number> {
-  const { rowCount } = await db.query('DELETE FROM rate_counters WHERE bucket < $1', [new Date(bucketStart(now).getTime() - 15 * MINUTE_MS)]);
+  const { rowCount } = await db.query('DELETE FROM rate_counters WHERE bucket < $1', [new Date(bucketStart(now).getTime() - 26 * 60 * MINUTE_MS)]);
   return rowCount ?? 0;
+}
+
+/** 把一组键在某个时间窗里的计数清零。验证通过之后调用：之前的失败不再累计。 */
+export async function clearRates(db: Queryable, siteId: string, keys: string[], at: Date): Promise<void> {
+  if (keys.length === 0) return;
+  await db.query('DELETE FROM rate_counters WHERE site_id = $1 AND key = ANY($2::text[]) AND bucket = $3', [siteId, keys, bucketStart(at)]);
+}
+
+/**
+ * 记下「这个访客到某个时间点之前不能再验证」。已经有了一条就更长的那条说了算。
+ * 放在 used_challenges 表里：它本来就是「带过期时间的标记」，过期的会被定时清理掉。
+ */
+export async function blockUntil(db: Queryable, id: string, siteId: string, until: Date): Promise<void> {
+  await db.query(
+    `INSERT INTO used_challenges (id, site_id, expires_at) VALUES ($1, $2, $3)
+     ON CONFLICT (id) DO UPDATE SET expires_at = GREATEST(used_challenges.expires_at, EXCLUDED.expires_at)`,
+    [id.slice(0, 200), siteId, until],
+  );
+}
+
+/** 这个访客还要被拦多少秒。没被拦，或者已经到期，返回 0。 */
+export async function blockedFor(db: Queryable, id: string, now = new Date()): Promise<number> {
+  const { rows } = await db.query<{ left: number }>('SELECT EXTRACT(EPOCH FROM (expires_at - $2))::float AS left FROM used_challenges WHERE id = $1', [id.slice(0, 200), now]);
+  const left = Number(rows[0]?.left ?? 0);
+  return Number.isFinite(left) && left > 0 ? Math.ceil(left) : 0;
+}
+
+/** 解除拦截。 */
+export async function unblock(db: Queryable, id: string): Promise<void> {
+  await db.query('DELETE FROM used_challenges WHERE id = $1', [id.slice(0, 200)]);
 }
 
 /** 清掉过期的挑战编号。定时调用。 */

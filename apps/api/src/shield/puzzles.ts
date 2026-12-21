@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { CaptchaChallenge, ClickCell } from '@mshield/protocol';
-import { layoutClickCells, randomId, seal, unseal } from '@mshield/shield-core';
+import type { CaptchaChallenge } from '@mshield/protocol';
+import { layoutClickGlyphs, randomId, seal, unseal, type ClickGlyphBox } from '@mshield/shield-core';
 
 /**
  * 交互题的素材包。图片是离线做好、跟着部署包一起发布的，服务端在出题时不做任何图像处理：
@@ -115,7 +115,8 @@ export class AssetPack {
   }
 
   get clickTextReady(): boolean {
-    return this.glyphsByChar.size >= 6;
+    // 点字题要有字，也要有当背景的壁纸。
+    return this.glyphsByChar.size >= 6 && this.backgrounds.some((b) => b.pieces.length > 0);
   }
 
   get ready(): boolean {
@@ -166,8 +167,13 @@ export interface SealedSlider extends SealedCommon {
 
 export interface SealedClickText extends SealedCommon {
   k: 'click';
-  /** 必须按这个顺序点击的图片编号。 */
+  /** 必须按这个顺序点击的图片编号（旧式答案用它比）。 */
   order: string[];
+  /** 目标字所占的范围，按要点击的顺序，坐标是题面的逻辑像素。新式答案（点击坐标）逐个和它比。 */
+  targets: ClickGlyphBox[];
+  /** 题面的逻辑尺寸。 */
+  width: number;
+  height: number;
 }
 
 export type SealedPuzzle = SealedSlider | SealedClickText;
@@ -221,50 +227,77 @@ export function openSlider(token: string, puzzleKey: Buffer): SealedSlider | nul
   return opened && opened.k === 'slider' ? opened : null;
 }
 
+// ---------- 点字题 ----------
+
 const CLICK_WIDTH = 320;
 const CLICK_HEIGHT = 200;
-const CLICK_CELL = 72;
+/** 题面上每个字大约占这么大的一个框（题面的逻辑像素）。 */
+const CLICK_GLYPH = 54;
 const CLICK_TARGETS = 3;
 const CLICK_DECOYS = 3;
+/** 字的颜色。字形图是纯白的遮罩，出题时随机指定一个，客户端染色。都是亮色，压在照片上配描边才看得清。 */
+const CLICK_COLORS = ['#ffd23f', '#ff6b6b', '#4fd1ff', '#7dfc9b', '#ffa94d', '#c79bff', '#ff8fce', '#b3f461', '#ffffff'] as const;
 
-/** 出一道点字题：几个目标字加几个干扰字，打乱摆放。 */
+/** 出一道点字题：几个目标字加几个干扰字，摆放在一张壁纸背景上。客户端只拿到每个字的位置和颜色，答案封在 sealed 里。 */
 export function issueClickText(pack: AssetPack, puzzleKey: Buffer, binding: string, now: Date): { challenge: CaptchaChallenge; sealed: SealedClickText } | null {
   const targets = pack.randomChars(CLICK_TARGETS);
   if (targets.length < Math.min(2, CLICK_TARGETS)) return null;
-  // 干扰字不能和目标字相同，否则题面里会出现两个一模一样的格子。
+  // 干扰字不能和目标字相同，否则题面里会出现两个一样的字。
   const decoys = pack.randomChars(CLICK_DECOYS, targets);
-  const picked: GlyphItem[] = [];
-  const order: string[] = [];
+  const background = pack.randomBackground();
+  if (!background) return null;
+  const targetsPicked: GlyphItem[] = [];
   for (const char of targets) {
     const glyph = pack.randomGlyph(char);
     if (!glyph) return null;
-    picked.push(glyph);
-    order.push(glyph.id);
+    targetsPicked.push(glyph);
   }
-  for (const char of decoys) {
-    const glyph = pack.randomGlyph(char);
-    if (glyph) picked.push(glyph);
+  const decoysPicked: GlyphItem[] = decoys.map((char) => pack.randomGlyph(char)).filter((g): g is GlyphItem => g !== null);
+  if (decoysPicked.length < Math.min(2, CLICK_DECOYS)) return null;
+  const picked = [...targetsPicked, ...decoysPicked];
+  const boxes = layoutClickGlyphs(picked.length, { width: CLICK_WIDTH, height: CLICK_HEIGHT, size: CLICK_GLYPH, random: Math.random });
+  // 输出给客户端的顺序打乱，免得前几个就是目标字。
+  const order = picked.map((_, i) => i);
+  for (let i = order.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [order[i], order[j]] = [order[j]!, order[i]!];
   }
-  if (picked.length < order.length + 2) return null;
-  // 每个字形在图片（或图集）里的位置和尺寸也告诉客户端，客户端按它裁出来显示。
-  const meta = new Map(picked.map((g) => [g.id, g]));
-  const cells: ClickCell[] = layoutClickCells(
-    picked.map((g) => ({ id: g.id, img: `${PUZZLE_ASSET_PATH}/glyphs/${g.file}` })),
-    { width: CLICK_WIDTH, height: CLICK_HEIGHT, cell: CLICK_CELL, cols: 3, random: Math.random },
-  ).map((cell) => {
-    const g = meta.get(cell.id)!;
-    const glyphW = g.w ?? 0;
-    const glyphH = g.h ?? 0;
+  const glyphs = order.map((i, n) => {
+    const g = picked[i]!;
+    const box = boxes[i]!;
+    const glyphW = g.w ?? box.w;
+    const glyphH = g.h ?? box.h;
     const sheet = pack.sheetOf(g.file, glyphW, glyphH);
-    return { ...cell, ox: g.sx ?? 0, oy: g.sy ?? 0, ow: glyphW, oh: glyphH, sw: sheet.w, sh: sheet.h };
+    return {
+      id: g.id,
+      img: `${PUZZLE_ASSET_PATH}/glyphs/${g.file}`,
+      x: box.x,
+      y: box.y,
+      w: box.w,
+      h: box.h,
+      r: box.r,
+      color: CLICK_COLORS[Math.floor(Math.random() * CLICK_COLORS.length)]!,
+      // 字形在图片（或图集）里的位置和尺寸也告诉客户端，客户端按它裁出来、染色后画到背景上。
+      ...(g.w && g.h ? { ox: g.sx ?? 0, oy: g.sy ?? 0, ow: glyphW, oh: glyphH, sw: sheet.w, sh: sheet.h } : {}),
+    };
   });
-  const sealed: SealedClickText = { k: 'click', n: randomId(12), exp: Math.floor(now.getTime() / 1000) + CHALLENGE_TTL_SEC, bind: binding, order };
+  const sealed: SealedClickText = {
+    k: 'click',
+    n: randomId(12),
+    exp: Math.floor(now.getTime() / 1000) + CHALLENGE_TTL_SEC,
+    bind: binding,
+    order: targetsPicked.map((g) => g.id),
+    // 目标字的范围，按要点击的顺序。客户端上报的点击坐标逐个和它比。
+    targets: targetsPicked.map((_, i) => boxes[i]!),
+    width: CLICK_WIDTH,
+    height: CLICK_HEIGHT,
+  };
   return {
     sealed,
     challenge: {
       challengeId: seal(sealed, puzzleKey),
       kind: 'click-text',
-      clickText: { prompt: targets, cells, width: CLICK_WIDTH, height: CLICK_HEIGHT, cell: CLICK_CELL },
+      clickText: { prompt: targets, width: CLICK_WIDTH, height: CLICK_HEIGHT, background: { url: `${PUZZLE_ASSET_PATH}/puzzles/${background.file}`, w: background.w, h: background.h }, glyphs },
     },
   };
 }

@@ -1,5 +1,6 @@
 import { loadConfig } from './config';
 import { buildServer } from './server';
+import { cleanupEvents, cleanupRollups } from './modules/events';
 import { cleanupChallenges, cleanupRates } from './shield/rate';
 
 async function main(): Promise<void> {
@@ -49,6 +50,10 @@ async function main(): Promise<void> {
         try {
           await cleanupRates(app.db);
           await cleanupChallenges(app.db);
+          // 原始事件按保留期和每个站点的上限清理，分钟聚合按保留期清理。删了东西就记一笔，方便对照存储用量。
+          const events = await cleanupEvents(app.db, { retentionDays: config.events.retentionDays, maxPerSite: config.events.maxPerSite });
+          const rollups = await cleanupRollups(app.db, config.events.rollupRetentionDays);
+          if (events > 0 || rollups > 0) app.log.info({ events, rollups }, '已清理过期的事件和聚合');
           await shield.store.refreshAll();
         } catch (err) {
           app.log.warn({ err }, 'maintenance failed');

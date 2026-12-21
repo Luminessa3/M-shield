@@ -47,6 +47,18 @@ export interface Config {
     /** 定时清理过期的计数、挑战编号，并刷新站点缓存的间隔。0 表示不做。 */
     maintenanceIntervalMs: number;
   };
+  /**
+   * 原始事件和分钟聚合的保留。报表读的是分钟聚合；原始事件只用于事件列表、排行榜和 IP 查询。
+   * 存储额度小的托管数据库（比如免费档）靠这几项把体积守住。
+   */
+  events: {
+    /** 原始事件保留多少天。策略的影响预览会回看 7 天，所以别低于 8。0 表示不按时间删。 */
+    retentionDays: number;
+    /** 每个站点最多留多少条原始事件，超了从最旧的删起。0 表示不限制。 */
+    maxPerSite: number;
+    /** 分钟聚合保留多少天。 */
+    rollupRetentionDays: number;
+  };
   /** 控制台构建产物的目录。部署时和接口同站点；本地开发走 Vite，目录不存在就不发。 */
   consoleDir: string;
 }
@@ -172,6 +184,11 @@ export function loadConfig(env: Env = process.env, cwd: string = process.cwd()):
       originBodyIdleMs: parseIntOpt(env.MESHIELD_ORIGIN_BODY_IDLE_MS, 60_000, 'MESHIELD_ORIGIN_BODY_IDLE_MS'),
       originCaFile: env.MESHIELD_ORIGIN_CA_FILE?.trim() || null,
       maintenanceIntervalMs: parseIntOpt(env.MESHIELD_MAINTENANCE_INTERVAL_MS, 300_000, 'MESHIELD_MAINTENANCE_INTERVAL_MS'),
+    },
+    events: {
+      retentionDays: parseIntOpt(env.MESHIELD_EVENT_RETENTION_DAYS, 30, 'MESHIELD_EVENT_RETENTION_DAYS'),
+      maxPerSite: parseIntOpt(env.MESHIELD_EVENT_MAX_PER_SITE, 200_000, 'MESHIELD_EVENT_MAX_PER_SITE'),
+      rollupRetentionDays: parseIntOpt(env.MESHIELD_ROLLUP_RETENTION_DAYS, 400, 'MESHIELD_ROLLUP_RETENTION_DAYS'),
     },
     consoleDir: env.MESHIELD_CONSOLE_DIR?.trim() || firstExisting(cwd, ['console', 'apps/console/dist', '../../apps/console/dist'], 'console'),
   };

@@ -3,6 +3,11 @@ import { describe, it } from 'node:test';
 import {
   analyzeSliderTrail,
   checkClickOrder,
+  checkClickPoints,
+  firstClickMiss,
+  pointInGlyph,
+  layoutClickGlyphs,
+  type ClickGlyphBox,
   checkSlider,
   clientIpFromHeaders,
   createPowChallenge,
@@ -26,7 +31,6 @@ import {
   unseal,
   verifyPowSolution,
   verifyToken,
-  layoutClickCells,
   type EnvReport,
   type Signal,
 } from '../src';
@@ -417,19 +421,90 @@ describe('交互题目判分', () => {
     assert.equal(checkClickOrder(['a', 'b'], ['a', 'b', 'c']), false);
   });
 
-  it('点字摆法：位置在范围内、顺序被打乱', () => {
-    let seed = 7;
-    const random = () => ((seed = (seed * 9301 + 49297) % 233280) / 233280);
-    const items = Array.from({ length: 6 }, (_, i) => ({ id: `g${i}`, img: `/g/${i}.png` }));
-    const cells = layoutClickCells(items, { width: 300, height:200, cell: 80, cols: 3, random });
-    assert.equal(cells.length, 6);
-    assert.deepEqual(cells.map((c) => c.id).sort(), ['g0', 'g1', 'g2', 'g3', 'g4', 'g5']);
-    assert.notDeepEqual(cells.map((c) => c.id), items.map((c) => c.id));
-    for (const c of cells) {
-      assert.ok(c.x >= 0 && c.x + 80 <= 300, `x=${c.x}`);
-      assert.ok(c.y >= 0 && c.y + 80 <= 200, `y=${c.y}`);
-      assert.ok(Math.abs(c.r) <= 25);
+  /** 两个方框在两条轴上各自的边缘间距。两条都小于 0 就是重叠。 */
+  const edgeGaps = (a: ClickGlyphBox, b: ClickGlyphBox): { x: number; y: number } => ({
+    x: Math.abs(a.x + a.w / 2 - (b.x + b.w / 2)) - (a.w + b.w) / 2,
+    y: Math.abs(a.y + a.h / 2 - (b.y + b.h / 2)) - (a.h + b.h) / 2,
+  });
+  /** 字迹占方框的八成；旋转之后外接框变大，伸到方框外面的量。 */
+  const inkReach = (g: ClickGlyphBox): number => {
+    const a = (g.r * Math.PI) / 180;
+    return Math.max(0, (0.4 * (Math.abs(Math.cos(a)) + Math.abs(Math.sin(a))) - 0.5) * g.w);
+  };
+  /** 一道题里任意两个字：方框之间留有空隙，旋转后的字迹也不会贴在一起。 */
+  const assertSpaced = (boxes: ClickGlyphBox[], label: string): void => {
+    for (let i = 0; i < boxes.length; i += 1)
+      for (let j = i + 1; j < boxes.length; j += 1) {
+        const a = boxes[i]!;
+        const b = boxes[j]!;
+        const g = edgeGaps(a, b);
+        assert.ok(g.x >= 9 || g.y >= 9, `${label} 方框之间的空隙不够：${JSON.stringify([a, b, g])}`);
+        assert.ok(Math.max(g.x, g.y) - inkReach(a) - inkReach(b) >= 6, `${label} 字迹太近：${JSON.stringify([a, b, g])}`);
+      }
+  };
+
+  it('点字摆法：都在题面内、互不重叠、字迹之间留有空隙、带一点旋转', () => {
+    // 用很多个种子跑，保证不管随机数怎么来都不会重叠或出界。
+    let fellBack = 0;
+    for (let seed = 1; seed <= 300; seed += 1) {
+      let s = seed;
+      const random = () => ((s = (s * 9301 + 49297) % 233280) / 233280);
+      const boxes = layoutClickGlyphs(6, { width: 320, height: 200, size: 54, random });
+      assert.equal(boxes.length, 6);
+      for (const b of boxes) {
+        assert.ok(b.x >= 0 && b.y >= 0 && b.x + b.w <= 320 && b.y + b.h <= 200, `出界：${JSON.stringify(b)}`);
+        assert.ok(b.w >= 48 && b.w <= 64, `大小：${JSON.stringify(b)}`);
+        assert.ok(Math.abs(b.r) <= 25, `旋转：${JSON.stringify(b)}`);
+      }
+      assertSpaced(boxes, `种子 ${seed}`);
+      // 大小都一样、排得整齐，说明退回了网格摆法。偶尔退回没关系，但不能经常。
+      if (new Set(boxes.map((b) => b.w)).size === 1) fellBack += 1;
     }
+    assert.ok(fellBack <= 60, `退回网格摆法的次数过多：${fellBack}/300`);
+  });
+
+  it('点字摆法：题面很挤时也能放下，照样不重叠、不出界', () => {
+    let seed = 3;
+    const random = () => ((seed = (seed * 9301 + 49297) % 233280) / 233280);
+    for (let n = 7; n <= 12; n += 1) {
+      const boxes = layoutClickGlyphs(n, { width: 320, height: 200, size: 54, random });
+      assert.equal(boxes.length, n);
+      for (const b of boxes) assert.ok(b.x >= 0 && b.y >= 0 && b.x + b.w <= 320 && b.y + b.h <= 200, `n=${n} 出界：${JSON.stringify(b)}`);
+      for (let i = 0; i < boxes.length; i += 1) for (let j = i + 1; j < boxes.length; j += 1) {
+        const g = edgeGaps(boxes[i]!, boxes[j]!);
+        assert.ok(g.x >= 0 || g.y >= 0, `n=${n} 重叠：${JSON.stringify(g)}`);
+      }
+    }
+  });
+
+  it('点字判分：第 i 次点击要落在第 i 个字的范围里', () => {
+    const targets: ClickGlyphBox[] = [
+      { x: 20, y: 20, w: 50, h: 50, r: 0 },
+      { x: 150, y: 100, w: 50, h: 50, r: 0 },
+    ];
+    assert.equal(checkClickPoints([[45, 45], [175, 125]], targets), true, '点在字的正中');
+    assert.equal(checkClickPoints([[22, 22], [178, 128]], targets), true, '点在字的边缘，有容差');
+    assert.equal(checkClickPoints([[175, 125], [45, 45]], targets), false, '顺序反了');
+    assert.equal(checkClickPoints([[45, 45], [45, 45]], targets), false, '第二个点到了第一个字上');
+    assert.equal(checkClickPoints([[45, 45]], targets), false, '少点了一次');
+    assert.equal(checkClickPoints([[45, 45], [175, 125], [10, 10]], targets), false, '多点了一次');
+    assert.equal(checkClickPoints([[NaN, 45], [175, 125]], targets), false, '坐标不是数');
+    assert.equal(checkClickPoints([], []), false, '没有目标字不算通过');
+    assert.deepEqual(firstClickMiss([[45, 45], [10, 180]], targets), { index: 1, why: 'outside' }, '记下是第几个点错了');
+    assert.deepEqual(firstClickMiss([[45, 45]], targets), { index: -1, why: 'count' });
+    assert.equal(firstClickMiss([[45, 45], [175, 125]], targets), null);
+  });
+
+  it('点字判分：字旋转过时，按字自己的坐标来比', () => {
+    const rotated: ClickGlyphBox = { x: 100, y: 50, w: 60, h: 60, r: 90 };
+    // 旋转 90 度的正方形，中心和四条边都不变：四个角上的点仍然落在范围里（容差之外）。
+    assert.equal(pointInGlyph(130, 80, rotated), true);
+    assert.equal(pointInGlyph(102, 52, rotated), true, '左上角附近');
+    assert.equal(pointInGlyph(160, 110, rotated), true, '右下角附近');
+    // 细长的字转了 90 度：横着的范围变成了竖着的。
+    const bar: ClickGlyphBox = { x: 100, y: 60, w: 120, h: 30, r: 90 };
+    assert.equal(pointInGlyph(160, 120, bar), true, '转了之后上下方向更长');
+    assert.equal(pointInGlyph(215, 75, bar), false, '转了之后左右方向变短了');
   });
 });
 

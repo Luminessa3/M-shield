@@ -9,6 +9,7 @@ import {
   evaluateBehaviorSignals,
   evaluateEnvSignals,
   evaluateServerSignals,
+  firstClickMiss,
   ipInCidr,
   ipPrefix,
   issueToken,
@@ -23,11 +24,12 @@ import {
   verifyToken,
   type Action,
   type ClearanceLevel,
+  type ClickPoint,
   type Signal,
   type TokenVerifyResult,
 } from '@mshield/shield-core';
 import type { Db } from '../db/db';
-import { bumpRates, consumeChallenge, readRates } from './rate';
+import { blockUntil, blockedFor, bumpRates, clearRates, consumeChallenge, readRates } from './rate';
 import { issueClickText, issueSlider, openPuzzle, type AssetPack, type SealedPuzzle } from './puzzles';
 import type { SiteRuntime } from './store';
 import type { Visitor } from './visitor';
@@ -98,7 +100,7 @@ export const SIGNAL_LABELS: Record<string, string> = {
   'pow.replay': '工作量证明重放',
   'slider.miss': '滑块落点不对',
   'trail.bot': '轨迹不像人',
-  'click.wrong': '点击顺序不对',
+  'click.wrong': '点击位置或顺序不对',
   'list.block': '命中封禁名单',
   path: '路径规则',
   'min.level': '需要更高级别验证',
@@ -277,7 +279,45 @@ export function rateKeys(visitor: Visitor, jti?: string | null): RateKeys {
   return { ip: `ip:${ip}`, prefix: `prefix:${visitor.prefix ?? 'unknown'}`, token: jti ? `token:${jti}` : null, api: `api:${ip}`, fail: `fail:${ip}`, challenge: `challenge:${ip}` };
 }
 
-/** 还剩几次验证机会。用尽后暂时拒绝，避免死循环。 */
+/** 连错到上限之后，这个访客多少分钟内不能再验证。0 表示不另外计时，只看计数窗。 */
+function failBlockMinutes(rt: SiteRuntime): number {
+  return Math.max(0, rt.policy.challenge.failBlockMinutes ?? 0);
+}
+
+/**
+ * 失败计数的时间窗：和限流时长一样长（至少一分钟），窗的起点是这个长度的整数倍。
+ * 这样「连错三次」能跨分钟累计，不会因为过了一分钟就清零。
+ */
+function failWindowStart(now: Date, minutes: number): Date {
+  const ms = Math.max(1, minutes) * 60_000;
+  return new Date(Math.floor(now.getTime() / ms) * ms);
+}
+
+/** 拦截标记的编号：按访客的 IP（认不出时按网段）和浏览器。 */
+function failBlockKey(visitor: Visitor): string {
+  return `failblock:${visitor.ip ?? visitor.prefix ?? 'unknown'}:${visitor.uaHash}`;
+}
+
+/** 连错到上限时给访客看的话。wait 是还要等的秒数。 */
+function exhaustedMessage(wait: number): string {
+  return wait > 90 ? `验证多次没有通过，请 ${Math.ceil(wait / 60)} 分钟后再试。` : MESSAGES.exhausted;
+}
+
+/** 点字题的答案：新式是点击的坐标，旧式（旧版脚本）是格子的编号。 */
+function normalizeClickAnswer(raw: unknown, sealed: Extract<SealedPuzzle, { k: 'click' }>): { kind: 'points'; points: ClickPoint[] } | { kind: 'ids'; ids: string[] } {
+  if (typeof raw === 'object' && raw !== null && !Array.isArray(raw) && Array.isArray((raw as { points?: unknown }).points)) {
+    const points = (raw as { points: unknown[] }).points.slice(0, 12).map((p): ClickPoint => {
+      const pair = Array.isArray(p) ? p : [];
+      const x = Number(pair[0]);
+      const y = Number(pair[1]);
+      return [Number.isFinite(x) ? x : Number.NaN, Number.isFinite(y) ? y : Number.NaN];
+    });
+    return { kind: 'points', points };
+  }
+  return { kind: 'ids', ids: Array.isArray(raw) ? raw.slice(0, 12).map((v) => String(v)) : [] };
+}
+
+/** 还剩几次验证机会。用尽后拒绝，避免死循环。 */
 function attemptsLeft(fails: number, rt: SiteRuntime): number {
   return Math.max(0, rt.policy.challenge.maxAttempts - fails);
 }
@@ -515,15 +555,25 @@ async function precheck(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor, now
   stages.push({ stage: 'lists', verdict: list ? 'pass' : 'skip', summary: list ? '命中白名单' : undefined });
 
   const keys = rateKeys(visitor);
-  const [counts, priorFails] = await Promise.all([bumpRates(deps.db, rt.site.id, [keys.api, keys.prefix, ...(opts.issue ? [keys.challenge] : [])], now), readRates(deps.db, rt.site.id, [keys.fail], now)]);
+  const blockMinutes = failBlockMinutes(rt);
+  const failAt = failWindowStart(now, blockMinutes);
+  const [counts, priorFails] = await Promise.all([bumpRates(deps.db, rt.site.id, [keys.api, keys.prefix, ...(opts.issue ? [keys.challenge] : [])], now), readRates(deps.db, rt.site.id, [keys.fail], failAt)]);
   const limits = rt.policy.rateLimits;
   const apiCount = counts[keys.api] ?? 0;
   const prefixCount = counts[keys.prefix] ?? 0;
   const challengeCount = counts[keys.challenge] ?? 0;
-  // 这一分钟里已经连错到上限的，不再给题。
-  if (attemptsLeft(priorFails[keys.fail] ?? 0, rt) === 0) {
-    stages.push({ stage: 'rate', verdict: 'block', summary: `这一分钟已连续验证失败 ${priorFails[keys.fail]} 次` });
-    return { step: blockedStep(MESSAGES.exhausted, now), reasons: ['R_CHALLENGE_EXHAUSTED'], signals: [], stages };
+  // 连错到上限的访客，在限流时长之内不再给题。拦截标记带着到期时间；没设限流时长的话，只看计数窗。
+  const fails = priorFails[keys.fail] ?? 0;
+  const blockedSec = await blockedFor(deps.db, failBlockKey(visitor), now);
+  if (blockedSec > 0 || attemptsLeft(fails, rt) === 0) {
+    let wait = blockedSec;
+    if (wait === 0 && blockMinutes > 0) {
+      await blockUntil(deps.db, failBlockKey(visitor), rt.site.id, new Date(now.getTime() + blockMinutes * 60_000));
+      wait = blockMinutes * 60;
+    }
+    if (wait === 0) wait = secondsLeftInMinute(now);
+    stages.push({ stage: 'rate', verdict: 'block', summary: `连错到上限（${fails} 次），${wait > 90 ? `${Math.ceil(wait / 60)} 分钟` : `${wait} 秒`}内不能再验证` });
+    return { step: blockedStep(exhaustedMessage(wait), now, wait), reasons: ['R_CHALLENGE_EXHAUSTED'], signals: [], stages };
   }
   const signals = [
     signal('rate.ip', 45, apiCount > limits.perIpPerMinute, `验证接口本分钟 ${apiCount} 次，上限 ${limits.perIpPerMinute}`),
@@ -649,8 +699,14 @@ async function verifyPuzzle(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor,
     trace: makeTrace(stages, signals),
   });
   const keys = rateKeys(visitor);
-  const noteFail = async (): Promise<number> => (await bumpRates(deps.db, rt.site.id, [keys.fail], now))[keys.fail] ?? 0;
-  const currentFails = async (): Promise<number> => (await readRates(deps.db, rt.site.id, [keys.fail], now))[keys.fail] ?? 0;
+  // 失败计数按「限流时长」那样长的窗口累计；窗口的起点和计数清理的粒度（分钟）对得上。
+  const failAt = failWindowStart(now, failBlockMinutes(rt));
+  const noteFail = async (): Promise<number> => (await bumpRates(deps.db, rt.site.id, [keys.fail], failAt))[keys.fail] ?? 0;
+  const currentFails = async (): Promise<number> => (await readRates(deps.db, rt.site.id, [keys.fail], failAt))[keys.fail] ?? 0;
+  /** 验证通过了：之前的失败不再累计，拦截标记也清掉。 */
+  const forgive = async (): Promise<void> => {
+    await clearRates(deps.db, rt.site.id, [keys.fail], failAt);
+  };
   const consumedKey = (n: string): string => (captcha ? 'cap:' : 'pz:') + n;
 
   const sealed = openPuzzle(body.challengeId, rt.puzzleKey);
@@ -660,7 +716,7 @@ async function verifyPuzzle(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor,
   }
   if (sealed.exp <= nowSec) {
     // 题目过期不算访客的失败，换一道就行。
-    return puzzleFailure(deps, rt, visitor, now, { fails: await currentFails(), reasons: ['R_POW_INVALID'], score: 20, stages: [{ stage: 'challenge', verdict: 'fail', summary: '题目过期了' }], signals: [], eventOf, why: 'expired', captcha });
+    return puzzleFailure(deps, rt, visitor, now, { fails: await currentFails(), reasons: ['R_POW_INVALID'], score: 20, stages: [{ stage: 'challenge', verdict: 'fail', summary: '题目过期了' }], signals: [], eventOf, why: 'expired', captcha, kind: sealed.k === 'click' ? 'click-text' : 'slider' });
   }
   if (sealed.bind !== powBinding(rt.powKey, visitor.prefix, visitor.uaHash)) {
     return { step: blockedStep(MESSAGES.binding, now), why: 'blocked', event: eventOf('failed', ['R_POW_INVALID'], 60, 0, [{ stage: 'challenge', verdict: 'fail', summary: '题目的绑定值和当前访客对不上' }], []) };
@@ -690,9 +746,21 @@ async function verifyPuzzle(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor,
       summary += `；${trail.reasons.join('；')}`;
     }
   } else {
-    const ids = Array.isArray(body.answer) ? body.answer.map((v) => String(v)) : [];
-    ok = checkClickOrder(ids, sealed.order);
-    summary = ok ? '点击顺序正确' : '点击顺序不对';
+    const answer = normalizeClickAnswer(body.answer, sealed);
+    if (answer.kind === 'points') {
+      // 新式答案：点击的坐标（题面的逻辑坐标）。逐个判断第 i 次点击有没有落在第 i 个要点的字上。
+      const miss = Array.isArray(sealed.targets) ? firstClickMiss(answer.points, sealed.targets) : { index: -1, why: 'count' as const };
+      ok = miss === null;
+      summary = ok
+        ? `每次点击都落在了要点的字上`
+        : miss?.why === 'count'
+          ? `点了 ${answer.points.length} 次，应该点 ${sealed.targets?.length ?? '?'} 次`
+          : `第 ${(miss?.index ?? 0) + 1} 次点击没有落在要点的字上`;
+    } else {
+      // 旧版脚本上报的是格子的编号。
+      ok = checkClickOrder(answer.ids, sealed.order);
+      summary = ok ? '点击顺序正确' : '点击顺序不对';
+    }
     if (!ok) extra.push(signal('click.wrong', 60, true, summary));
   }
   const signals = [...client, ...extra];
@@ -700,6 +768,7 @@ async function verifyPuzzle(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor,
   const stages: Stage[] = [{ stage: 'challenge', verdict: ok && human && score < policy.thresholds.block ? 'pass' : 'fail', summary: `${summary}；客户端信号风险分 ${score}` }];
 
   if (ok && human && score < policy.thresholds.block) {
+    await forgive();
     const attempts = priorFails;
     if (captcha) {
       const issued = issueToken({ secret: rt.secret, type: 'captcha', siteKey: rt.site.site_key, level: 'interactive', ipPrefix: visitor.prefix, uaHash: visitor.uaHash, ttlSec: CAPTCHA_TTL_SEC, now: nowSec, kind: sealed.k });
@@ -712,24 +781,31 @@ async function verifyPuzzle(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor,
   const reasons = reasonsFor(signals, why === 'blocked' ? ['R_SCORE_BLOCK'] : ['R_INTERACTIVE_FAIL']);
   const fails = await noteFail();
   if (why === 'blocked') return { step: blockedStep(MESSAGES.automation, now), why, event: eventOf('failed', reasons, score, fails, stages, signals) };
-  return puzzleFailure(deps, rt, visitor, now, { fails, reasons, score: 40, stages, signals, eventOf, why, captcha });
+  return puzzleFailure(deps, rt, visitor, now, { fails, reasons, score: 40, stages, signals, eventOf, why, captcha, kind: sealed.k === 'click' ? 'click-text' : 'slider' });
 }
 
-/** 没通过：次数用尽就拒绝，否则换一道题再来。 */
+/** 没通过：次数用尽就拒绝，否则换一道题再来。换的题和没过的那道是同一种（组件配置了点字就一直是点字）。 */
 async function puzzleFailure(
   deps: EngineDeps,
   rt: SiteRuntime,
   visitor: Visitor,
   now: Date,
-  input: { fails: number; reasons: string[]; score: number; stages: Stage[]; signals: Signal[]; eventOf: (outcome: 'passed' | 'failed', reasons: string[], score: number, attempts: number, stages: Stage[], signals: Signal[]) => EventInput; why: PuzzleFailure; captcha: boolean },
+  input: { fails: number; reasons: string[]; score: number; stages: Stage[]; signals: Signal[]; eventOf: (outcome: 'passed' | 'failed', reasons: string[], score: number, attempts: number, stages: Stage[], signals: Signal[]) => EventInput; why: PuzzleFailure; captcha: boolean; kind?: ChallengeKindParam },
 ): Promise<Outcome> {
   const fails = Math.max(0, input.fails);
   const event = input.eventOf('failed', input.reasons, input.score, fails, input.stages, input.signals);
   if (attemptsLeft(fails, rt) === 0) {
     const reasons = ['R_CHALLENGE_EXHAUSTED'];
-    return { step: blockedStep(MESSAGES.exhausted, now), why: 'blocked', event: { ...event, reasons } };
+    // 连错到上限：记下这个访客到什么时候之前不能再验证。没设限流时长的话，只拒到当前这一分钟结束。
+    const minutes = failBlockMinutes(rt);
+    let wait = secondsLeftInMinute(now);
+    if (minutes > 0) {
+      await blockUntil(deps.db, failBlockKey(visitor), rt.site.id, new Date(now.getTime() + minutes * 60_000));
+      wait = minutes * 60;
+    }
+    return { step: blockedStep(exhaustedMessage(wait), now, wait), why: 'blocked', event: { ...event, reasons } };
   }
-  const issued = issueInteractive(rt, deps, visitor, now);
+  const issued = issueInteractive(rt, deps, visitor, now, input.kind);
   if (!issued) return { step: blockedStep(MESSAGES.unavailable, now), why: 'blocked', event };
   return { step: interactiveStep(issued, now), why: input.why, event };
 }
@@ -745,8 +821,10 @@ export function captchaResult(out: Outcome, maxAttempts: number): CaptchaVerifyR
     const error: CaptchaVerifyResult['error'] = why === 'expired' || why === 'invalid' ? 'expired' : why === 'unhuman' ? 'unhuman' : 'wrong-answer';
     return { success: false, error, retry: step.challenge, ...(left !== undefined ? { attemptsLeft: left } : {}) };
   }
+  // 连错到上限的提示语里带着分钟数，不能只靠比对提示语来认；同时看事件里的原因码。
+  const reasons = event?.reasons ?? [];
   const error: CaptchaVerifyResult['error'] =
-    step.message === MESSAGES.exhausted || step.message === MESSAGES.blocklisted || step.message === MESSAGES.automation
+    step.message === MESSAGES.blocklisted || step.message === MESSAGES.automation || step.message === MESSAGES.exhausted || reasons.includes('R_CHALLENGE_EXHAUSTED')
       ? 'blocked'
       : step.message === MESSAGES.rateLimited
         ? 'rate-limited'
@@ -755,18 +833,25 @@ export function captchaResult(out: Outcome, maxAttempts: number): CaptchaVerifyR
           : step.message === MESSAGES.replay || step.message === MESSAGES.binding
             ? 'expired'
             : 'invalid';
-  return { success: false, error, attemptsLeft: 0 };
+  return { success: false, error, attemptsLeft: 0, ...(step.retryAfterSec !== undefined ? { retryAfterSec: step.retryAfterSec } : {}) };
 }
 
 // ---------- 人机验证组件 ----------
 
-export async function beginCaptcha(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor, body: { kind?: ChallengeKindParam; env?: unknown }, now = new Date()): Promise<{ issued: IssuedPuzzle | null; error?: CaptchaVerifyResult['error']; event?: EventInput }> {
+export async function beginCaptcha(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor, body: { kind?: ChallengeKindParam; env?: unknown }, now = new Date()): Promise<{ issued: IssuedPuzzle | null; error?: CaptchaVerifyResult['error']; retryAfterSec?: number; message?: string; event?: EventInput }> {
   const page = '/captcha';
   if (rt.policy.mode === 'off') return { issued: null, error: 'site-disabled', event: { mode: 'off', kind: 'request', action: 'block', reasons: ['R_OBSERVE'], score: 0, path: page, hasToken: false } };
   const pre = await precheck(deps, rt, visitor, now, { issue: true });
   if (pre) {
     const blocked = pre.reasons.some((r) => r === 'R_IP_BLOCKLIST' || r === 'R_ASN_BLOCKLIST' || r === 'R_JA3_TOOL' || r === 'R_CHALLENGE_EXHAUSTED' || r === 'R_SCORE_BLOCK');
-    return { issued: null, error: blocked ? 'blocked' : 'rate-limited', event: { mode: rt.policy.mode, kind: 'request', action: 'block', reasons: pre.reasons, score: 100, path: page, hasToken: false, trace: makeTrace(pre.stages, pre.signals) } };
+    return {
+      issued: null,
+      error: blocked ? 'blocked' : 'rate-limited',
+      ...(pre.step.status === 'blocked' && pre.step.retryAfterSec !== undefined ? { retryAfterSec: pre.step.retryAfterSec } : {}),
+      // 连错到上限：把要等多久说清楚，访客自己能处理。别的拒绝原因用接口层的笼统说法，不透露判定依据。
+      ...(pre.step.status === 'blocked' && pre.reasons.includes('R_CHALLENGE_EXHAUSTED') ? { message: pre.step.message } : {}),
+      event: { mode: rt.policy.mode, kind: 'request', action: 'block', reasons: pre.reasons, score: 100, path: page, hasToken: false, trace: makeTrace(pre.stages, pre.signals) },
+    };
   }
   // 环境里已经有自动化工具的明显痕迹时，不给题，直接按拒绝处理。省下出题和下载图片的流量。
   const env = evaluateEnvSignals(body.env === undefined ? null : normalizeEnvReport(body.env), visitor.ua).signals;
@@ -783,7 +868,7 @@ export async function verifyCaptcha(deps: EngineDeps, rt: SiteRuntime, visitor: 
   if (pre) {
     const blocked = pre.reasons.some((r) => r === 'R_IP_BLOCKLIST' || r === 'R_ASN_BLOCKLIST' || r === 'R_JA3_TOOL' || r === 'R_CHALLENGE_EXHAUSTED' || r === 'R_SCORE_BLOCK');
     return {
-      result: { success: false, error: blocked ? 'blocked' : 'rate-limited', attemptsLeft: 0 },
+      result: { success: false, error: blocked ? 'blocked' : 'rate-limited', attemptsLeft: 0, ...(pre.step.status === 'blocked' && pre.step.retryAfterSec !== undefined ? { retryAfterSec: pre.step.retryAfterSec } : {}) },
       event: { mode: rt.policy.mode, kind: 'request', action: 'block', reasons: pre.reasons, score: 100, path: '/captcha', hasToken: false, trace: makeTrace(pre.stages, pre.signals) },
     };
   }

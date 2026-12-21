@@ -149,7 +149,7 @@ function makeHandlers(opts: Options, tracker: BehaviorTracker, title: string): F
         el.append(box);
       }
       box.replaceChildren();
-      if (retry) box.append(h('div', { class: 'ms-hint', style: 'color:#b45309;margin:0 0 8px;text-align:left' }, challenge.kind === 'slider' ? '没有对准，再试一次。' : '顺序不对，再试一次。'));
+      if (retry) box.append(h('div', { class: 'ms-hint', style: 'color:#b45309;margin:0 0 8px;text-align:left' }, challenge.kind === 'slider' ? '没有对准，再试一次。' : '没有点对，再试一次。'));
       const inner = h('div');
       box.append(inner);
       const origin = new URL(opts.api, location.href).origin;

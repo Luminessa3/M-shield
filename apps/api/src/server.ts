@@ -33,7 +33,13 @@ export interface BuiltServer {
 
 export async function buildServer(config: Config, opts: BuildServerOptions = {}): Promise<BuiltServer> {
   const ownsDb = opts.db === undefined;
-  const db = opts.db ?? (await openDatabase(config.database));
+  const db =
+    opts.db ??
+    (await openDatabase({
+      ...config.database,
+      // 空闲连接出错不处理的话进程会直接退出。远端数据库断线、重启是迟早会遇到的事，记一笔继续跑。
+      onError: (err) => console.error(JSON.stringify({ level: 'error', msg: 'idle database connection error', err: err.message })),
+    }));
   const migrations = (await runMigrations(db)).applied;
 
   let bootstrap: BuiltServer['bootstrap'] = 'none';

@@ -57,6 +57,16 @@ export function errorMessage(err: unknown): string {
   return '出了点问题，请稍后再试';
 }
 
+/**
+ * 这个错误是不是「过一会儿再试就好」的：网络没连上、服务端临时出错（5xx，托管平台冷启动时会偶发 502/503）、被限速。
+ * 4xx 是请求本身的问题（没登录、参数不对、资源不存在），重试没用。
+ */
+export function isTransientError(err: unknown): boolean {
+  if (err instanceof ApiError) return err.status === 0 || err.status === 429 || err.status >= 500;
+  // fetch 在断网、被拦截、跨域失败时抛的是 TypeError。
+  return err instanceof TypeError;
+}
+
 /** 接口校验失败时的字段明细，拼成一句话。没有明细时返回空串。 */
 export function errorDetailText(err: ApiError): string {
   const details = err.details;

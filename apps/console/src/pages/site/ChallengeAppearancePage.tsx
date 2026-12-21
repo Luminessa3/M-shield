@@ -22,13 +22,16 @@ export function ChallengeAppearancePage() {
   const { message } = AntdApp.useApp();
   const [form] = Form.useForm<{ appearance: ChallengeAppearance }>();
   const [error, setError] = useState<string | null>(null);
+  // 钩子必须写在提前返回之前。数据加载中时先返回「加载中」，这时下面的钩子一个都不能少调用：
+  // 否则加载完的前后两次渲染钩子数量不一样，React 内部的状态会错位，表现为无限渲染（React error #310）。
+  const watched = Form.useWatch('appearance', form);
 
   if (policy.isPending || integration.isPending) return <CenteredLoading />;
   if (policy.error || !policy.data) return <ErrorState detail={errorMessage(policy.error)} onRetry={() => void policy.refetch()} />;
 
   const effective = policy.data.effective;
   const current = effective.challenge.appearance;
-  const values = Form.useWatch('appearance', form) ?? current;
+  const values = watched ?? current;
   const dirty = JSON.stringify(values) !== JSON.stringify(current);
 
   const submit = (appearance: ChallengeAppearance) => {

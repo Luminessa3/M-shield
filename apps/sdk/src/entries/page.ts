@@ -80,7 +80,7 @@ function makeHandlers(cfg: PageConfig, tracker: BehaviorTracker): FlowHandlers {
       const host = puzzleHost();
       host.replaceChildren();
       if (retry) {
-        const tip = h('div', { class: 'ms-hint', style: 'color:#b45309;margin:0 0 8px' }, challenge.kind === 'slider' ? '没有对准，再试一次。' : '顺序不对，再试一次。');
+        const tip = h('div', { class: 'ms-hint', style: 'color:#b45309;margin:0 0 8px' }, challenge.kind === 'slider' ? '没有对准，再试一次。' : '没有点对，再试一次。');
         host.append(tip);
       }
       const box = h('div');

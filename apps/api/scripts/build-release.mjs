@@ -12,6 +12,7 @@
  *   assets/         题目素材
  *   console/        控制台的页面
  *   mshield.env     生产配置（含密钥，不进版本库），run.sh 启动时加载
+ *   certs/          校验外部数据库服务器用的根证书（公开的 CA 证书，见 apps/api/certs/README.md）
  *   run.sh          启动脚本；build.sh 是平台部署时跑的：装 PGlite，再把文件挪到 dist/
  *   mshield-release.zip  上传给平台用的压缩包
  *   本地验证用的 node_modules/（平台禁止源码包带它，上传前的目录里不放）
@@ -79,6 +80,12 @@ const sizeOf = (dir) =>
 console.log(`client/           ${(sizeOf(join(release, 'client')) / 1024).toFixed(0)} KB`);
 console.log(`assets/           ${(sizeOf(join(release, 'assets')) / 1024 / 1024).toFixed(1)} MB`);
 console.log(`console/          ${(sizeOf(join(release, 'console')) / 1024 / 1024).toFixed(1)} MB`);
+// 校验外部数据库用的根证书。不是密钥，但 MESHIELD_DATABASE_URL 会按相对路径引用它，所以必须和 server.mjs 放在一起。
+const certsDir = join(apiRoot, 'certs');
+if (existsSync(certsDir)) {
+  cpSync(certsDir, join(release, 'certs'), { recursive: true });
+  console.log(`certs/            ${(sizeOf(join(release, 'certs')) / 1024).toFixed(1)} KB`);
+}
 
 // ---------- 3. 依赖声明、配置、脚本 ----------
 const apiPkg = JSON.parse(readFileSync(join(apiRoot, 'package.json'), 'utf8'));
@@ -97,6 +104,12 @@ const envLines = env
   .map((line) => (/^[A-Za-z_][A-Za-z0-9_]*=/.test(line) ? line : `# ${line}`));
 if (!envLines.some((line) => line.startsWith('NODE_ENV='))) envLines.push('NODE_ENV=production');
 else envLines[envLines.findIndex((line) => line.startsWith('NODE_ENV='))] = 'NODE_ENV=production';
+// 配置里的连接串如果用 sslrootcert 指定了根证书（相对路径，相对运行目录），发布包里必须有这个文件，否则线上启动时连不上数据库。
+const sslRoot = env.match(/sslrootcert=([^&\s"']+)/);
+if (sslRoot && !/^[a-zA-Z]:[\\/]|^\//.test(sslRoot[1]) && !existsSync(join(release, ...sslRoot[1].split('/')))) {
+  console.error(`MESHIELD_DATABASE_URL 引用了根证书 ${sslRoot[1]}，但发布包里没有它。把证书放进 apps/api/certs/ 再打包。`);
+  process.exit(1);
+}
 writeFileSync(join(release, 'mshield.env'), [`# M-Shield 生产配置。由 scripts/build-release.mjs 从 ${envFile} 生成。`, ...envLines, ''].join('\n'));
 
 // 平台在构建阶段执行 build.sh，把它输出的 dist/ 当作运行目录；运行时在 dist/ 里执行 ./run.sh。

@@ -86,10 +86,12 @@ describe('策略', () => {
   it('临时策略到期后自动回到上一个版本', async () => {
     const { site } = await createSite(ctx, ctx.a, { name: '临时策略' });
     await api(ctx, ctx.a, 'PUT', url(site.id), { document: defaultPolicyDocument('protect'), note: '常规' });
+    // 到期时间要留足余量：对着远端数据库跑时（scripts/test-on-postgres.mjs），这一个请求内部就有五六次数据库往返，要几百毫秒。
+    // 写得太短，响应生成时临时策略就已经过期、自动回退了。
     const res = await api(ctx, ctx.a, 'PUT', url(site.id), {
       document: defaultPolicyDocument('emergency'),
       note: '临时进入紧急模式',
-      expiresAt: new Date(Date.now() + 600).toISOString(),
+      expiresAt: new Date(Date.now() + 3_000).toISOString(),
     });
     const temp = body<PolicyStateDto>(res);
     assert.equal(temp.activeVersion, 3);

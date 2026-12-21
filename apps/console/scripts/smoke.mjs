@@ -197,6 +197,28 @@ async function main() {
     check('设置：能改路径短名', await page.getByLabel('路径短名').isVisible());
     check('设置：有导出按钮', await page.getByRole('button', { name: '导出最近 24 小时的事件' }).isVisible());
 
+    // 每个站点页面都「直接打开」一次（深链接）。首次挂载时数据的加载顺序和页内切换不一样，
+    // 「钩子写在了提前返回之后」一类的问题（React #310：Rendered more/fewer hooks）在这条路径上最容易露出来。
+    // 任何页面脚本错误都会记进总数，整个冒烟因此失败。
+    const directPages = [
+      ['', '总览', () => page.locator('.mshield-page').first()],
+      ['setup', '接入指引', () => page.getByText('访问地址', { exact: true })],
+      ['events', '安全事件', () => page.locator('.ant-table-row').first()],
+      ['policy', '策略', () => page.getByText('分级阈值', { exact: true })],
+      ['challenge', '挑战外观', () => page.getByLabel('标题')],
+      ['origin', '源站', () => page.getByText('源站地址', { exact: true })],
+      ['realtime', '实时', () => page.getByText('最近 15 分钟的请求', { exact: true })],
+      ['settings', '设置', () => page.getByText('路径短名', { exact: true })],
+    ];
+    for (const [path, label, locator] of directPages) {
+      const errorsBefore = pageErrors.length + consoleErrors.length;
+      const url = `${BASE}/sites/${siteId}${path ? `/${path}` : ''}`;
+      await page.goto(url, { waitUntil: 'networkidle' });
+      const rendered = await locator().waitFor({ timeout: 15_000 }).then(() => true).catch(() => false);
+      check(`直接打开「${label}」：页面渲染出来`, rendered, url);
+      check(`直接打开「${label}」：没有脚本错误`, pageErrors.length + consoleErrors.length === errorsBefore);
+    }
+
     // IP 查询：拿事件里出现过的 IP 来查。表格里等宽字体的单元格有好几个（时间、路径、IP），按 IPv4 的样子挑。
     await page.goto(`${BASE}/sites/${siteId}/events`, { waitUntil: 'networkidle' });
     await page.locator('.ant-table-row').first().waitFor({ timeout: 15_000 });

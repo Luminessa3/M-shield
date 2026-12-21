@@ -104,7 +104,8 @@ export function testConfig(overrides: Partial<Config> = {}): Config {
     host: '127.0.0.1',
     port: 0,
     logLevel: 'silent',
-    database: { mode: 'pglite', pgliteDir: ':memory:' },
+    // 设了 MESHIELD_TEST_DATABASE_URL 就对着一个外部 Postgres 跑（见 scripts/test-on-postgres.mjs），否则用进程内的库。
+    database: process.env.MESHIELD_TEST_DATABASE_URL ? { mode: 'postgres', url: process.env.MESHIELD_TEST_DATABASE_URL, pgliteDir: ':memory:' } : { mode: 'pglite', pgliteDir: ':memory:' },
     masterKey: randomBytes(32),
     masterKeyIsDevFallback: false,
     ingestToken: 'test-ingest-token',
@@ -131,6 +132,7 @@ export function testConfig(overrides: Partial<Config> = {}): Config {
       originCaFile: null,
       maintenanceIntervalMs: 0,
     },
+    events: { retentionDays: 30, maxPerSite: 200_000, rollupRetentionDays: 400 },
     consoleDir: join(dirs.clientDir, 'no-console'),
     ...overrides,
   };

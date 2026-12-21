@@ -314,19 +314,68 @@ const REPUTATION_UPSERT_SQL = `
     score = GREATEST(0, LEAST(100, 50 + 2 * (ip_reputation.passed + EXCLUDED.passed) - 3 * (ip_reputation.failed + EXCLUDED.failed) - 10 * (ip_reputation.blocked + EXCLUDED.blocked))),
     updated_at = now()`;
 
-/** 网关批量上报。事件、分钟聚合、信誉三处写入在同一个事务里。返回入库条数。 */
-export async function ingestEvents(db: Db, siteId: string, events: IngestEvent[]): Promise<number> {
+export interface IngestOptions {
+  /**
+   * 和 events 一一对应：这一条原始事件要不要存下来。false 表示只计入聚合和信誉，不存原始记录；不传就全部存。
+   * 高峰期靠它抽样，让原始事件表不至于撑爆存储额度。报表读的是聚合，数字始终是准的。
+   */
+  store?: boolean[];
+}
+
+/** 网关批量上报。事件、分钟聚合、信誉三处写入在同一个事务里。返回存下来的原始事件条数。 */
+export async function ingestEvents(db: Db, siteId: string, events: IngestEvent[], opts: IngestOptions = {}): Promise<number> {
   const rows = events.map(normalizeIngestEvent);
+  const stored = opts.store ? rows.filter((_, i) => opts.store?.[i] === true) : rows;
   return db.transaction(async (tx) => {
-    for (let i = 0; i < rows.length; i += 200) {
-      await insertEventChunk(tx, siteId, rows.slice(i, i + 200));
+    for (let i = 0; i < stored.length; i += 200) {
+      await insertEventChunk(tx, siteId, stored.slice(i, i + 200));
     }
+    // 聚合和信誉按全部事件算，不管原始记录存没存。
     for (const agg of aggregateRollups(rows)) await upsertRollup(tx, siteId, agg);
     for (const delta of aggregateReputation(rows)) {
       await tx.query(REPUTATION_UPSERT_SQL, [delta.key, delta.failed, delta.passed, delta.blocked]);
     }
-    return rows.length;
+    return stored.length;
   });
+}
+
+// ---------- 清理 ----------
+
+export interface EventRetention {
+  /** 原始事件保留多少天。0 表示不按时间删。 */
+  retentionDays: number;
+  /** 每个站点最多留多少条原始事件，超了从最旧的删起。0 表示不限制。 */
+  maxPerSite: number;
+}
+
+/**
+ * 清理原始事件：过了保留期的删掉；哪个站点超过上限，就从最旧的删到上限为止。返回删除的条数。
+ * 只动原始事件：报表读的是分钟聚合，不受影响；排行榜、事件列表和 IP 查询只在保留期内是完整的。
+ */
+export async function cleanupEvents(db: Db, opts: EventRetention, now = new Date()): Promise<number> {
+  let removed = 0;
+  if (opts.retentionDays > 0) {
+    const r = await db.query('DELETE FROM events WHERE ts < $1', [new Date(now.getTime() - opts.retentionDays * 86_400_000)]);
+    removed += r.rowCount;
+  }
+  if (opts.maxPerSite > 0) {
+    const { rows } = await db.query<{ site_id: string }>('SELECT site_id FROM events GROUP BY site_id HAVING COUNT(*) > $1', [opts.maxPerSite]);
+    for (const { site_id: siteId } of rows) {
+      const r = await db.query('DELETE FROM events WHERE id IN (SELECT id FROM events WHERE site_id = $1 ORDER BY ts DESC, id DESC OFFSET $2)', [siteId, opts.maxPerSite]);
+      removed += r.rowCount;
+    }
+  }
+  return removed;
+}
+
+/**
+ * 分钟聚合的清理。报表最长回看 24 小时，策略的影响预览回看 7 天；再早的聚合只剩归档价值。
+ * 每个站点有流量的每一分钟占一行（约 700 字节），不设保留期的话它比原始事件更早把存储额度用完。
+ */
+export async function cleanupRollups(db: Db, retentionDays: number, now = new Date()): Promise<number> {
+  if (retentionDays <= 0) return 0;
+  const r = await db.query('DELETE FROM rollups_1m WHERE bucket < $1', [new Date(now.getTime() - retentionDays * 86_400_000)]);
+  return r.rowCount;
 }
 
 // ---------- 查询 ----------

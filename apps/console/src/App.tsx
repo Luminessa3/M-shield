@@ -6,14 +6,21 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import dayjs from 'dayjs';
 import 'dayjs/locale/zh-cn';
 import { router } from './router';
-import { UNAUTHORIZED_EVENT } from './api/client';
+import { UNAUTHORIZED_EVENT, isTransientError } from './api/client';
 import { ThemeContext } from './theme';
 
 dayjs.locale('zh-cn');
 
 const queryClient = new QueryClient({
   defaultOptions: {
-    queries: { retry: 1, refetchOnWindowFocus: false, staleTime: 10_000 },
+    queries: {
+      // 只对「网络抖动、服务端临时错误、被限速」重试（最多两次）：托管平台冷启动时会偶发 502/503，重试一下就好了。
+      // 4xx 是请求本身的问题，重试没用，直接报出来。
+      retry: (failureCount, err) => failureCount < 2 && isTransientError(err),
+      retryDelay: (attempt) => (attempt === 0 ? 800 : 2500),
+      refetchOnWindowFocus: false,
+      staleTime: 10_000,
+    },
   },
 });
 
