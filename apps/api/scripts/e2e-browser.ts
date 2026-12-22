@@ -22,9 +22,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Browser, type Page } from 'playwright-core';
-import type { ClickTextPuzzle } from '@mshield/protocol';
+import type { ClickTextPuzzle, HoldPuzzle } from '@mshield/protocol';
 import { PNG } from 'pngjs';
-import { issueToken, pointInGlyph, verifyToken, type ClickGlyphBox } from '@mshield/shield-core';
+import { holdPointerAt, issueToken, pointInGlyph, verifyToken, type ClickGlyphBox } from '@mshield/shield-core';
 import { openPuzzle } from '../src/shield/puzzles';
 import { buildServer } from '../src/server';
 import { BROWSER_HEADERS, testConfig } from '../src/testkit';
@@ -161,6 +161,7 @@ async function main(): Promise<void> {
       '/admin/': `<!doctype html><html><head><meta charset="utf-8"></head><body><h1 id="origin-admin">管理页</h1></body></html>`,
       '/captcha-demo': `<!doctype html><html><head><meta charset="utf-8"><title>登录</title></head><body style="padding:40px;font-family:sans-serif"><h1>登录</h1><form id="f" method="post" action="/login"><input name="email" placeholder="邮箱"><div class="mshield-captcha" data-sitekey="${sitekey}" data-kind="slider" data-response-name="mshield-captcha-response"></div><button type="submit">登录</button></form>${script}</body></html>`,
       '/captcha-click': `<!doctype html><html><head><meta charset="utf-8"></head><body style="padding:40px;font-family:sans-serif"><div class="mshield-captcha" data-sitekey="${sitekey}" data-kind="click-text"></div>${script}</body></html>`,
+      '/captcha-hold': `<!doctype html><html><head><meta charset="utf-8"></head><body style="padding:40px;font-family:sans-serif"><div class="mshield-captcha" data-sitekey="${sitekey}" data-kind="hold"></div>${script}</body></html>`,
       '/embed-demo': `<!doctype html><html><head><meta charset="utf-8"></head><body style="padding:40px;font-family:sans-serif"><h1 id="embed-home">网站自己的页面</h1><script src="${shieldApi}/shield/cdn/v/${build}/shield.js" data-sitekey="${sitekey}" data-cookie="__mshield_clearance"></script></body></html>`,
     };
     const assets: Record<string, [string, string]> = {
@@ -214,6 +215,8 @@ async function main(): Promise<void> {
   const emergencySlider = async (): Promise<void> => setPolicy({ mode: 'emergency', challenge: { ...(await currentChallenge()), interactiveType: 'slider' } });
   /** 紧急模式 + 只出点字：保证一定会看到点字题，方便用点击来测。 */
   const emergencyClickText = async (): Promise<void> => setPolicy({ mode: 'emergency', challenge: { ...(await currentChallenge()), interactiveType: 'click-text' } });
+  /** 紧急模式 + 只出蓄力题：保证一定会看到蓄力题，方便按住松手来测。 */
+  const emergencyHold = async (): Promise<void> => setPolicy({ mode: 'emergency', challenge: { ...(await currentChallenge()), interactiveType: 'hold' } });
   const normalPolicy = async (): Promise<void> => setPolicy({ mode: 'protect', challenge: { ...(await currentChallenge()), interactiveType: 'auto' } });
 
   // 两个浏览器：「真人」用新无头模式（UA、window.chrome 都和有界面的一样），「默认无头」用旧无头模式（很多自动化工具的默认值）。
@@ -316,15 +319,20 @@ async function main(): Promise<void> {
     shotIndex += 1;
     await page.screenshot({ path: join(SHOTS, `${String(shotIndex).padStart(2, '0')}-${name}.png`) }).catch(() => undefined);
   };
-  /** 像真人那样把鼠标移到一个点再按下去：先快后慢，带一点上下抖动，按下和抬起之间停一小会儿。 */
+  /** 像真人那样把鼠标移到一个点再按下去：先快后慢，带一点垂直于移动方向的抖动（纵向抖动碰巧顺着移动方向时就不是抖动了），
+   *  按下和抬起之间停一小会儿。 */
   let pointer = { x: 600, y: 420 };
   const humanClick = async (page: Page, target: { x: number; y: number }): Promise<void> => {
     const from = { ...pointer };
     const steps = 16 + Math.floor(Math.random() * 8);
+    const len = Math.hypot(target.x - from.x, target.y - from.y) || 1;
+    const nx = -(target.y - from.y) / len;
+    const ny = (target.x - from.x) / len;
     for (let i = 1; i <= steps; i += 1) {
       const t = i / steps;
       const eased = 1 - (1 - t) ** 2;
-      await page.mouse.move(from.x + (target.x - from.x) * eased, from.y + (target.y - from.y) * eased + Math.sin(t * 7) * 1.5);
+      const wobble = Math.sin(t * 7) * 1.5 + (Math.random() - 0.5) * 0.9;
+      await page.mouse.move(from.x + (target.x - from.x) * eased + nx * wobble, from.y + (target.y - from.y) * eased + ny * wobble);
       await sleep(10 + Math.random() * 18);
     }
     pointer = { x: target.x, y: target.y };
@@ -430,6 +438,127 @@ async function main(): Promise<void> {
   /** 等交卷接口的返回：通过（带凭证）/ 没过（带着下一道题）/ 被拦（带还要等多久）。 */
   const nextVerify = (page: Page): Promise<{ success: boolean; error?: string; retryAfterSec?: number; retry?: { challengeId: string; clickText?: ClickTextPuzzle } }> =>
     page.waitForResponse((r) => r.url().includes('/captcha/verify') && r.request().method() === 'POST', { timeout: 10_000 }).then(async (r) => (await r.json()) as { success: boolean; error?: string; retryAfterSec?: number; retry?: { challengeId: string; clickText?: ClickTextPuzzle } });
+
+  // ---------- 蓄力题（S3） ----------
+
+  /** 一次交卷的回应，两种入口归一化：都带着「接下来出示哪道题」，以及过没过、被没被拦。 */
+  interface HoldReply {
+    success: boolean;
+    error?: string;
+    retryAfterSec?: number;
+    /** 这道题还没做完（下一阶段或下一轮）：接着出示它，不算失败。 */
+    nextHold?: HoldPuzzle;
+    /** 人机验证组件这条入口：没过、换了新题（shield 入口两种都表现成 interactive，分不出来）。 */
+    retryHold?: HoldPuzzle;
+  }
+  type VerifyVia = 'captcha' | 'shield';
+  const nextHoldReply = (page: Page, via: VerifyVia): Promise<HoldReply> =>
+    page
+      .waitForResponse((r) => r.url().includes(`/${via}/verify`) && r.request().method() === 'POST', { timeout: 15_000 })
+      .then(async (r) => {
+        const raw = (await r.json()) as Record<string, unknown>;
+        if (via === 'captcha') {
+          const c = raw as { success?: boolean; error?: string; retryAfterSec?: number; retry?: { hold?: HoldPuzzle }; next?: { hold?: HoldPuzzle } };
+          return { success: c.success === true, error: c.error, retryAfterSec: c.retryAfterSec, nextHold: c.next?.hold, retryHold: c.retry?.hold };
+        }
+        const s = raw as { status?: string; retryAfterSec?: number; challenge?: { hold?: HoldPuzzle } };
+        if (s.status === 'pass') return { success: true };
+        if (s.status === 'interactive') return { success: false, nextHold: s.challenge?.hold };
+        return { success: false, error: s.status === 'blocked' ? 'blocked' : 'invalid', retryAfterSec: s.retryAfterSec };
+      });
+  /** 打开蓄力题的人机验证组件页面，点开组件，等到题出来。 */
+  const openHoldCaptcha = async (page: Page, url: string): Promise<HoldPuzzle> => {
+    await page.goto(url, { waitUntil: 'domcontentloaded' });
+    await page.locator('.ms-captcha').waitFor({ timeout: 10_000 });
+    const coming = page.waitForResponse((r) => r.url().includes('/captcha/challenge') && r.request().method() === 'POST', { timeout: 10_000 });
+    await page.locator('.ms-captcha-row').click();
+    const raw = (await (await coming).json()) as { challengeId: string; hold?: HoldPuzzle };
+    assert.ok(raw.hold, '应出蓄力题');
+    await page.locator('.ms-hold-btn').waitFor({ timeout: 10_000 });
+    return raw.hold!;
+  };
+  /**
+   * 打一轮蓄力题：按住按钮，按 mode 决定什么时候松手，返回服务端对「松开」的回应。
+   *   human：按住、等指针进入高亮区之后 80–200 毫秒松手（真人样）；
+   *   delayMs：只按「delayMs 之前的画面」判断——看到旧画面里指针在区里就松手，模拟延迟这么久的代理。
+   * 同时核对页面画出来的指针位置和服务端公式算的是不是同一个（两边各写了一份公式，飘了这里会露出来）。
+   */
+  const playHoldRound = async (page: Page, hold: HoldPuzzle, mode: { human?: boolean; delayMs?: number }, via: VerifyVia): Promise<HoldReply> => {
+    const zone = { from: hold.track.zoneFrom, w: hold.track.zoneWidth };
+    const btn = (await page.locator('.ms-hold-btn').boundingBox())!;
+    await page.mouse.move(btn.x + btn.width / 2, btn.y + btn.height / 2);
+    // 先看一眼题再按：出题后 150 毫秒内按下去会被判「题刚出就按」（真人也来不及）。
+    await sleep(280 + Math.random() * 160);
+    if (mode.delayMs !== undefined) {
+      // 在页面里逐帧记录「画面上指针在哪」，给「看到的是旧画面」用。
+      // 必须用字符串：这个脚本经 tsx 运行，传函数的话会被注入 __name 之类的辅助代码，浏览器里没有定义。
+      await page.evaluate(`(() => {
+        const w = window;
+        w.__holdFrames = [];
+        const tick = () => {
+          const el = document.querySelector('.ms-hold');
+          const pos = Number(el && el.getAttribute('data-pos'));
+          if (Number.isFinite(pos)) w.__holdFrames.push([performance.now(), pos]);
+          if (w.__holdFrames.length > 600) w.__holdFrames.shift();
+          requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      })()`);
+    }
+    const downReply = nextHoldReply(page, via);
+    await page.mouse.down();
+    const down = await downReply;
+    assert.ok(down.nextHold, `按下之后应回 armed 题：${JSON.stringify(down)}`);
+    assert.equal(down.nextHold!.phase, 'armed', `按下之后应是 armed 阶段：${JSON.stringify(down)}`);
+    const drawn = (await page.evaluate((atSel: string) => {
+      const el = document.querySelector(atSel);
+      return el ? { pos: Number(el.getAttribute('data-pos')), at: Number(el.getAttribute('data-at')) } : { pos: Number.NaN, at: Number.NaN };
+    }, '.ms-hold')) as { pos: number; at: number };
+    const expected = holdPointerAt(hold.track, drawn.at);
+    assert.ok(Math.abs(expected - drawn.pos) < 2, `页面上的指针（${drawn.pos}）和服务端公式（${expected.toFixed(1)}）对不上：${JSON.stringify(down)}`);
+    const from = zone.from + 2;
+    const to = zone.from + zone.w - 2;
+    if (mode.delayMs !== undefined) {
+      // 等「delayMs 之前的某一帧」里指针在高亮区：这时候松手，等于用旧画面做决定。
+      await page.waitForFunction(
+        (arg: { from: number; to: number; delayMs: number }) => {
+          const frames = (window as unknown as { __holdFrames?: Array<[number, number]> }).__holdFrames ?? [];
+          const now = performance.now();
+          return frames.some((f) => now - f[0] >= arg.delayMs && f[1] >= arg.from && f[1] <= arg.to);
+        },
+        { from, to, delayMs: mode.delayMs },
+        { timeout: 15_000, polling: 50 },
+      );
+    } else {
+      // 先按住一会儿再去等进区：保证是真的「按住」，不是一按一松。
+      await sleep(350 + Math.random() * 150);
+      await page.waitForFunction(
+        (arg: { from: number; to: number }) => {
+          const el = document.querySelector('.ms-hold');
+          const pos = Number(el?.getAttribute('data-pos'));
+          return Number.isFinite(pos) && pos >= arg.from && pos <= arg.to;
+        },
+        { from, to },
+        { timeout: 15_000, polling: 'raf' },
+      );
+      await sleep(80 + Math.random() * 120);
+    }
+    const upReply = nextHoldReply(page, via);
+    await page.mouse.up();
+    return upReply;
+  };
+  /** 打完一整道蓄力题（最多三轮）。中途没过就带着新题回来；failed 表示这一次尝试没通过。 */
+  const playHoldChain = async (page: Page, first: HoldPuzzle, mode: { human?: boolean; delayMs?: number }, via: VerifyVia): Promise<{ rounds: number; reply: HoldReply; failed: boolean }> => {
+    let hold = first;
+    for (let round = 1; round <= 3; round += 1) {
+      const reply = await playHoldRound(page, hold, mode, via);
+      if (reply.success) return { rounds: round, reply, failed: false };
+      if (reply.retryHold) return { rounds: round, reply, failed: true };
+      if (!reply.nextHold) return { rounds: round, reply, failed: true };
+      hold = reply.nextHold;
+    }
+    throw new Error('一轮蓄力题转的圈数太多');
+  };
 
   try {
     mkdirSync(SHOTS, { recursive: true });
@@ -549,15 +678,31 @@ async function main(): Promise<void> {
       assert.equal(await page.locator('.ms-pop-head b').textContent(), '点字验证');
       assert.equal(await page.locator('.ms-click-foot button').isDisabled(), true, '还没点的时候「撤销」不可用');
       await shot(page, 'click-text');
+      // 故意点不该点的字（干扰字）：点不准必须不过，而且换一道新题。2026-12-22 用户反馈「没点到也过」，这条就是防它回潮的。
+      const isTarget = (g: (typeof issued.glyphs)[number]): boolean => targets.some((t) => t.x === g.x && t.y === g.y && t.w === g.w && t.h === g.h && t.r === g.r);
+      const decoys = issued.glyphs.filter((g) => !isTarget(g));
+      assert.ok(decoys.length >= 3, `题面上应有不少于 3 个干扰字：${decoys.length}`);
+      const wrongRun = nextVerify(page);
+      await sleep(200);
+      for (const g of decoys.slice(0, 3)) {
+        await humanClick(page, await canvasPoint(page, g.x + g.w / 2, g.y + g.h / 2, issued.width));
+        await sleep(140 + Math.random() * 200);
+      }
+      const wrong = await wrongRun;
+      assert.equal(wrong.success, false, '点干扰字必须不通过');
+      assert.equal(await page.locator('.ms-captcha.is-done').count(), 0, '点错了不能打勾');
+      assert.ok(wrong.retry?.clickText, '没过时换一道新题');
+      const retry = asClick({ challengeId: wrong.retry.challengeId, clickText: wrong.retry.clickText }, '没过时换一道新题');
+      await waitCanvasReady(page);
       await sleep(400 + Math.random() * 300);
-      await clickGlyphs(page, issued, targets);
+      await clickGlyphs(page, retry.issued, retry.targets);
       await page.locator('.ms-captcha.is-done').waitFor({ timeout: 10_000 });
       await shot(page, 'click-text-done');
       const token = await page.evaluate(() => (window as unknown as { mshieldCaptcha: { getResponse: () => string } }).mshieldCaptcha.getResponse());
       assert.ok(token && token.length > 40);
       assertClean(logs);
       await page.context().close();
-      return `按顺序点击「${issued.prompt.join('')}」通过，题面 ${issued.width}×${issued.height}，${issued.glyphs.length} 个字 ${new Set(issued.glyphs.map((g) => g.color)).size} 种颜色`;
+      return `点干扰字没过、换题后按顺序点击「${retry.issued.prompt.join('')}」通过，题面 ${issued.width}×${issued.height}，${issued.glyphs.length} 个字 ${new Set(issued.glyphs.map((g) => g.color)).size} 种颜色`;
     });
 
     await run('C3 人机验证组件：点字「换一题」有反应，且不计入失败', async () => {
@@ -744,6 +889,200 @@ async function main(): Promise<void> {
       assert.match(blocked, /^验证失败 · /);
       assert.match(blocked, /凭证 无/, '没有拿到凭证');
       return `三次交卷 ${errors.join('/')}；每次命中的 click.* 信号：${signals.map((hits) => hits.map((h) => h.replace(/^click\.trail：/, '')).join(' | ')).join(' ‖ ')}；另外观察到「点击间隔几乎一样」${rhythmSeen} 次；界面：${blocked}`;
+    });
+
+    await run('G1 蓄力题（真人样）：按住、指针进入高亮区后 80–200 毫秒松手，连过三轮拿到凭证', async () => {
+      const IP = '203.0.113.242';
+      await clearFailBlocks();
+      const { page, logs } = await newPage();
+      await visitorIp(page, IP);
+      try {
+        const hold = await openHoldCaptcha(page, `${originUrl}/captcha-hold`);
+        await shot(page, 'hold-first-round');
+        const { rounds, reply, failed } = await playHoldChain(page, hold, { human: true }, 'captcha');
+        assert.equal(failed, false, `真人样不该失败：${JSON.stringify(reply)}`);
+        assert.equal(rounds, 3, `应打满三轮：${JSON.stringify(reply)}`);
+        assert.equal(reply.success, true, JSON.stringify(reply));
+        await page.locator('.ms-captcha.is-done').waitFor({ timeout: 10_000 });
+        const token = await page.evaluate(() => (window as unknown as { mshieldCaptcha: { getResponse: () => string } }).mshieldCaptcha.getResponse());
+        assert.ok(token.length > 40, '应拿到凭证');
+        // 这个用例把访客 IP 伪装成 203.0.113.242，凭证绑在 203.0.113.0/24 上。
+        assert.equal(verifyToken({ token, secret, type: 'captcha', siteKey, ipPrefix: '203.0.113.0/24', uaHash: undefined }).ok, true, '凭证能离线校验');
+        assert.equal(await failCount(IP), 0, '真人样的一次都没失败');
+        assertClean(logs);
+        await shot(page, 'hold-done');
+        return `三轮都过（按住、进区后松手），凭证可用`;
+      } finally {
+        await page.context().close();
+        await clearFailBlocks();
+      }
+    });
+
+    await run('G2 蓄力题：延迟 1 秒的代理（只按 1 秒前的画面判断）三次都不过，被限流', async () => {
+      const IP = '203.0.113.243';
+      await clearFailBlocks();
+      const { page, logs } = await newPage();
+      await visitorIp(page, IP);
+      try {
+        let hold = await openHoldCaptcha(page, `${originUrl}/captcha-hold`);
+        const attempts: Array<{ rounds: number; error?: string; success: boolean }> = [];
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+          const played = await playHoldChain(page, hold, { delayMs: 1000 }, 'captcha');
+          attempts.push({ rounds: played.rounds, error: played.reply.error, success: played.reply.success });
+          if (played.reply.success) break;
+          const next = played.reply.retryHold ?? played.reply.nextHold;
+          if (!next) break;
+          hold = next;
+        }
+        assert.equal(attempts.length, 3, `应打满三次尝试：${JSON.stringify(attempts)}`);
+        assert.equal(attempts.filter((a) => a.success).length, 0, `1 秒延迟的代理不该过：${JSON.stringify(attempts)}`);
+        assert.equal(attempts[2]!.error, 'blocked', `第三次应被限流：${JSON.stringify(attempts[2])}`);        assert.equal(await failCount(IP), 3);
+        await page.locator('.ms-captcha.is-blocked').waitFor({ timeout: 10_000 });
+        const sub = (await page.locator('.ms-captcha-sub').textContent()) ?? '';
+        assert.match(sub, /^10 分钟后可以重试$|^9 分 \d+ 秒后可以重试$/, `应显示约 10 分钟的倒计时：${sub}`);
+        const token = await page.evaluate(() => (window as unknown as { mshieldCaptcha: { getResponse: () => string } }).mshieldCaptcha.getResponse());
+        assert.equal(token, undefined, '没有拿到凭证');
+        assertClean(logs);
+        await shot(page, 'hold-agent-blocked');
+        return `三次尝试分别在 ${attempts.map((a) => `第 ${a.rounds} 轮`).join('、')} 失败，界面：验证失败 · ${sub}`;
+      } finally {
+        await page.context().clearCookies().catch(() => undefined);
+        await page.context().close();
+        await clearFailBlocks();
+      }
+    });
+
+    await run('G3 蓄力题：延迟 300 毫秒的代理（不计入验收，只记录通过率）', async () => {
+      const IP = '203.0.113.244';
+      await clearFailBlocks();
+      const { page, logs } = await newPage();
+      await visitorIp(page, IP);
+      try {
+        let hold = await openHoldCaptcha(page, `${originUrl}/captcha-hold`);
+        const log: string[] = [];
+        let passed = 0;
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+          const played = await playHoldChain(page, hold, { delayMs: 300 }, 'captcha');
+          log.push(`第 ${attempt} 次：${played.rounds} 轮${played.reply.success ? '通过' : `没过（${played.reply.error ?? '?'}）`}`);
+          if (played.reply.success) {
+            passed += 1;
+            break;
+          }
+          const next = played.reply.retryHold ?? played.reply.nextHold;
+          if (!next) break;
+          hold = next;
+        }
+        assert.ok(log.length >= 1, '至少要打完一次尝试');
+        assertClean(logs);
+        // 这一档不设「挡住」的目标（设计文档 6.5）：窗口要吸收真人的反应时间，就一定放得过它。
+        return `300 毫秒档：${log.join('，')}`;
+      } finally {
+        await page.context().close();
+        await clearFailBlocks();
+      }
+    });
+
+    await run('G4 整站代理的验证页：蓄力题也能做完（flow.ts 按题型分发）', async () => {
+      await emergencyHold();
+      const { page, logs } = await newPage();
+      try {
+        await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+        await page.locator('.ms-hold-btn').waitFor({ timeout: 10_000 });
+        const config = JSON.parse((await page.locator('#mshield-config').textContent()) ?? '{}') as { step?: { challenge?: { hold?: HoldPuzzle } } };
+        const hold = config.step?.challenge?.hold;
+        assert.ok(hold, '页面配置里应有蓄力题');
+        const { rounds, reply } = await playHoldChain(page, hold!, { human: true }, 'shield');
+        assert.equal(reply.success, true, JSON.stringify(reply));
+        assert.equal(rounds, 3);        await page.locator('#origin-home').waitFor({ timeout: 20_000 });
+        assertClean(logs);
+        return '三轮都过，进入源站';
+      } finally {
+        await page.context().close();
+        await normalPolicy();
+      }
+    });
+
+    await run('G5 蓄力题：访客开了「减少动态效果」→ 自动改出点字题', async () => {
+      const { page, logs } = await newPage();
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      try {
+        await page.goto(`${originUrl}/captcha-hold`, { waitUntil: 'domcontentloaded' });
+        await page.locator('.ms-captcha').waitFor({ timeout: 10_000 });
+        const asked: string[] = [];
+        page.on('request', (r) => {
+          if (r.method() === 'POST' && r.url().includes('/captcha/challenge')) asked.push(String((r.postDataJSON() as { kind?: string } | null)?.kind ?? ''));
+        });
+        await page.locator('.ms-captcha-row').click();
+        // 第一道是蓄力题，网页这边看到访客开了减少动态效果，再要一道点字题。
+        await page.locator('.ms-canvas').waitFor({ timeout: 10_000 });
+        assert.equal(await page.locator('.ms-hold-btn').count(), 0, '不该出示蓄力题');
+        assert.deepEqual(asked, ['hold', 'click-text'], `两次取题的题型：${JSON.stringify(asked)}`);
+        assertClean(logs);
+        return '蓄力题换成了点字题';
+      } finally {
+        await page.emulateMedia({ reducedMotion: 'no-preference' });
+        await page.context().close();
+      }
+    });
+
+    await run('G6 蓄力题：只用键盘（Tab 到按钮、按住空格、进区后松开）也能过', async () => {
+      const IP = '203.0.113.245';
+      await clearFailBlocks();
+      const { page, logs } = await newPage();
+      await visitorIp(page, IP);
+      try {
+        await page.goto(`${originUrl}/captcha-hold`, { waitUntil: 'domcontentloaded' });
+        await page.locator('.ms-captcha').waitFor({ timeout: 10_000 });
+        const coming = page.waitForResponse((r) => r.url().includes('/captcha/challenge') && r.request().method() === 'POST', { timeout: 10_000 });
+        // 只用键盘：Tab 过去按空格，点开组件（组件本身是 role=button、可聚焦的）。
+        await page.locator('.ms-captcha-row').focus();
+        await page.keyboard.press(' ');
+        const first = (await (await coming).json()) as { hold?: HoldPuzzle };
+        assert.ok(first.hold, '应出蓄力题');
+        let hold = first.hold!;
+        const rounds: number[] = [];
+        for (let round = 1; round <= 3; round += 1) {
+          await page.locator('.ms-hold-btn').focus();
+          // 出题后 150 毫秒内按下去会被判「题刚出就按」，真人也来不及。
+          await sleep(300);
+          const downReply = nextHoldReply(page, 'captcha');
+          await page.keyboard.down(' ');
+          const down = await downReply;
+          assert.ok(down.nextHold?.phase === 'armed', `键盘按下之后应是 armed：${JSON.stringify(down)}`);
+          const from = hold.track.zoneFrom + 2;
+          const to = hold.track.zoneFrom + hold.track.zoneWidth - 2;
+          await sleep(350);
+          await page.waitForFunction(
+            (arg: { from: number; to: number }) => {
+              const el = document.querySelector('.ms-hold');
+              const pos = Number(el?.getAttribute('data-pos'));
+              return Number.isFinite(pos) && pos >= arg.from && pos <= arg.to;
+            },
+            { from, to },
+            { timeout: 15_000, polling: 'raf' },
+          );
+          await sleep(100);
+          const upReply = nextHoldReply(page, 'captcha');
+          await page.keyboard.up(' ');
+          const up = await upReply;
+          rounds.push(round);
+          if (up.success) break;
+          if (up.retryHold) {
+            hold = up.retryHold;
+            continue;
+          }
+          assert.ok(up.nextHold, `键盘松开之后应回下一轮：${JSON.stringify(up)}`);
+          hold = up.nextHold!;
+        }
+        await page.locator('.ms-captcha.is-done').waitFor({ timeout: 10_000 });
+        const token = await page.evaluate(() => (window as unknown as { mshieldCaptcha: { getResponse: () => string } }).mshieldCaptcha.getResponse());
+        assert.ok(token.length > 40, '应拿到凭证');
+        assertClean(logs);
+        return `只用空格键打完 ${rounds.length} 轮，拿到凭证`;
+      } finally {
+        await page.context().close();
+        await clearFailBlocks();
+      }
     });
 
     await run('D 嵌入式防护盾：网站自己的页面里无感通过', async () => {

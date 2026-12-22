@@ -31,7 +31,6 @@ export const SITE_TABS: readonly SiteTabDef[] = [
   { key: 'events', path: 'events', label: '安全事件', icon: <AuditOutlined />, available: true },
   { key: 'policy', path: 'policy', label: '策略', icon: <SafetyCertificateOutlined />, available: true },
   { key: 'challenge', path: 'challenge', label: '挑战外观', icon: <EyeOutlined />, available: true },
-  { key: 'origin', path: 'origin', label: '源站', icon: <CloudServerOutlined />, available: true },
   { key: 'realtime', path: 'realtime', label: '实时', icon: <ThunderboltOutlined />, available: true },
   { key: 'alerts', path: 'alerts', label: '告警', icon: <BellOutlined />, available: false, stage: 'P4' },
   { key: 'settings', path: 'settings', label: '设置', icon: <SettingOutlined />, available: true },

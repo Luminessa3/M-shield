@@ -103,6 +103,8 @@ async function buildPuzzles(): Promise<void> {
   type Piece = { id: string; x: number; y: number; w: number; h: number; buf: Buffer };
   const pieces: Piece[] = [];
   const backgrounds: Array<{ id: string; file: string; w: number; h: number; pieces: Array<{ id: string }> }> = [];
+  /** 挖坑之前的干净背景，给点字题当底色。 */
+  const cleanBackgrounds: Array<{ id: string; file: string; w: number; h: number }> = [];
   const seen = new Set<string>();
   let ok = 0;
   let attempts = 0;
@@ -121,10 +123,38 @@ async function buildPuzzles(): Promise<void> {
       // 太单调的图（纯色、渐变）做拼图没有意义，跳过。
       if (stats.channels.slice(0, 3).every((c) => c.stdev < 18)) continue;
       const bgHash = sha(plain);
+      // 干净背景：挖坑之前的原图，点字题用它当底色（否则点字题图片里会带着滑块的拼图坑）。
+      const cleanBuf = await base.clone().jpeg({ quality: 82 }).toBuffer();
+      const cleanFile = hashName(`${bgHash}-clean`, cleanBuf, 'jpg');
+      writeFileSync(join(dir, cleanFile), cleanBuf);
+      cleanBackgrounds.push({ id: `${bgHash}-clean`, file: cleanFile, w: BG_W, h: BG_H });
       const rng = seeded(parseInt(bgHash.slice(0, 8), 16));
+      // 拼块要放在「有纹理」的地方：随机落在天空、雾、纯色墙面上时，拼块和缺口的图案几乎一样平，
+      // 访客会觉得「图案和原图对不上」，也没法判断该拖到哪里（2026-12-22 用户反馈）。
+      // 做法：先把整张图转成灰度原始像素，随机取若干候选位置，算窗口里的边缘强度，挑最清晰的那个。
+      const gray = await base.clone().greyscale().raw().toBuffer({ resolveWithObject: true });
+      const gw = gray.info.width;
+      const gh = gray.info.height;
+      const edgeScore = (cx: number, cy: number): number => {
+        let score = 0;
+        for (let py = cy; py < Math.min(cy + PIECE, gh - 1); py += 2) {
+          for (let px = cx; px < Math.min(cx + PIECE, gw - 1); px += 2) {
+            const i = py * gw + px;
+            score += Math.abs(gray.data[i + 1]! - gray.data[i]!) + Math.abs(gray.data[i + gw]! - gray.data[i]!);
+          }
+        }
+        return score;
+      };
       for (let v = 0; v < VARIANTS_PER_BG; v += 1) {
-        const x = Math.round(70 + rng() * (BG_W - PIECE - 140));
-        const y = Math.round(24 + rng() * (BG_H - PIECE - 48));
+        let best = { x: 0, y: 0, score: -1 };
+        for (let attempt = 0; attempt < 40; attempt += 1) {
+          const cx = Math.round(70 + rng() * (BG_W - PIECE - 140));
+          const cy = Math.round(24 + rng() * (BG_H - PIECE - 48));
+          const score = edgeScore(cx, cy);
+          if (score > best.score) best = { x: cx, y: cy, score };
+        }
+        const x = best.x;
+        const y = best.y;
         const path = piecePath(PIECE, rng);
         const mask = await sharp(svg(PIECE, pieceH, `<path d="${path}" transform="translate(0,${PIECE_PAD})" fill="#fff"/>`), { density: 144 }).resize(PIECE, pieceH).png().toBuffer();
         const region = await base.clone().extract({ left: x, top: y - PIECE_PAD, width: PIECE, height: pieceH }).ensureAlpha().png().toBuffer();
@@ -132,8 +162,29 @@ async function buildPuzzles(): Promise<void> {
         const id = `${bgHash}-p${v}`;
         pieces.push({ id, x, y: y - PIECE_PAD, w: PIECE, h: pieceH, buf: pieceBuf });
 
-        const hole = await sharp(svg(BG_W, BG_H, `<path d="${path}" transform="translate(${x},${y})" fill="rgba(0,0,0,0.62)" stroke="rgba(255,255,255,0.92)" stroke-width="2"/>`), { density: 144 }).resize(BG_W, BG_H).png().toBuffer();
-        const bgBuf = await base.clone().composite([{ input: hole, blend: 'over' }]).jpeg({ quality: 82 }).toBuffer();
+        // 缺口：把这一块内容「模糊 + 压暗」，再按拼块的形状贴回去，最后补一圈白边。
+        // 原来是叠一层半透明黑：缺口里还看得清原图，拼块放回去时一明一暗，看起来像两张图（2026-12-22 用户反馈）。
+        // 模糊压暗之后，缺口就是「这里少了一块」的样子，拼块放回去时边缘和纹理自然衔接。
+        const margin = 14;
+        const patchW = PIECE + margin * 2;
+        const patchH = pieceH + margin * 2;
+        const blurred = await sharp(await base.clone().extract({ left: x - margin, top: y - PIECE_PAD - margin, width: patchW, height: patchH }).png().toBuffer())
+          .blur(6)
+          .modulate({ brightness: 0.62, saturation: 0.9 })
+          .ensureAlpha()
+          .png()
+          .toBuffer();
+        const patchMask = await sharp(svg(patchW, patchH, `<path d="${path}" transform="translate(${margin},${PIECE_PAD + margin})" fill="#fff"/>`), { density: 144 }).resize(patchW, patchH).png().toBuffer();
+        const holeShape = await sharp(blurred).composite([{ input: patchMask, blend: 'dest-in' }]).png().toBuffer();
+        const outline = await sharp(svg(BG_W, BG_H, `<path d="${path}" transform="translate(${x},${y})" fill="none" stroke="rgba(255,255,255,0.92)" stroke-width="2"/>`), { density: 144 }).resize(BG_W, BG_H).png().toBuffer();
+        const bgBuf = await base
+          .clone()
+          .composite([
+            { input: holeShape, left: x - margin, top: y - PIECE_PAD - margin },
+            { input: outline, blend: 'over' },
+          ])
+          .jpeg({ quality: 82 })
+          .toBuffer();
         const bgFile = hashName(`${bgHash}-v${v}`, bgBuf, 'jpg');
         writeFileSync(join(dir, bgFile), bgBuf);
         backgrounds.push({ id: `${bgHash}-v${v}`, file: bgFile, w: BG_W, h: BG_H, pieces: [{ id }] });
@@ -164,7 +215,7 @@ async function buildPuzzles(): Promise<void> {
   }
   const imageCount = backgrounds.length + 1;
   const sheets = { [sheetFile]: { w: cols * PIECE, h: rows * pieceH } };
-  writeFileSync(join(dir, 'index.json'), JSON.stringify({ version: sha(`${backgrounds.map((b) => b.file).join(',')},${sheetFile}`, 10), sheets, backgrounds }, null, 0));
+  writeFileSync(join(dir, 'index.json'), JSON.stringify({ version: sha(`${backgrounds.map((b) => b.file).join(',')},${sheetFile},${cleanBackgrounds.map((b) => b.file).join(',')}`, 10), sheets, backgrounds, clean: cleanBackgrounds }, null, 0));
   console.log(`\n滑块素材：${backgrounds.length} 组，${pieces.length} 块拼块合成 1 张图集（${(sheetBuf.length / 1024).toFixed(0)} KB）；图片文件共 ${imageCount} 个`);
 }
 

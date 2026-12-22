@@ -8,16 +8,15 @@
  * 生成函数拿不到密钥，也就不可能把它写进去。
  */
 import { expressSnippet, SIGNATURE_RULES } from '../origin/snippets';
-import { captchaHtml, captchaJsRender, clearanceMiddlewareExpress, offlineVerifyNode, proxyUrl, shieldHtml, siteverifyNode, spaTokenJs } from './snippets';
+import { captchaHtml, captchaJsRender, clearanceMiddlewareExpress, offlineVerifyNode, shieldHtml, siteverifyNode, spaTokenJs } from './snippets';
 
 /** 场景。顺序就是下拉里的顺序。 */
-export type PromptScenario = 'shield-page' | 'shield-backend' | 'captcha-form' | 'proxy' | 'generic';
+export type PromptScenario = 'shield-page' | 'shield-backend' | 'captcha-form' | 'generic';
 
 export const PROMPT_SCENARIOS: { value: PromptScenario; label: string; hint: string }[] = [
-  { value: 'shield-page', label: '嵌入式防护盾 · 普通网页', hint: '只在网页里放一段脚本，不改后端' },
-  { value: 'shield-backend', label: '嵌入式防护盾 · 后端校验凭证（正式接法）', hint: '脚本加上后端认 Cookie 里的通行令牌' },
+  { value: 'shield-page', label: '嵌入式防护盾 · 只在网页里放脚本', hint: '只加一段脚本，不改后端；验证通过后页面照常' },
+  { value: 'shield-backend', label: '嵌入式防护盾 · 再加一层后端校验（推荐）', hint: '脚本 + 后端认 Cookie 里的通行令牌，没通过的请求进不来' },
   { value: 'captcha-form', label: '登录 / 注册 / 下单表单加人机验证组件', hint: '表单里放组件，后端校验令牌' },
-  { value: 'proxy', label: '整站代理（我有源站服务器）', hint: '流量先经过防护盾，再到我的服务器' },
   { value: 'generic', label: '通用（让 AI 先判断该用哪种）', hint: '不确定该用哪种就选这个' },
 ];
 
@@ -80,7 +79,7 @@ function shieldPage(f: PromptFacts): string {
     `我的项目如果有统一的布局（模板、根组件、_app / _document、base.html 这类），放在那里让每个页面都带上，不要在每个页面里重复贴。通行令牌的 Cookie 名是 ${f.cookieName}，脚本会自己写，不需要你写任何和 Cookie 有关的代码。`,
     '',
     '## 这种接法做到哪一步（请如实告诉我）',
-    '它只让脚本在页面上运行并完成验证，网站后端不会因此拒绝任何请求。要让后端把没有凭证的请求挡回去，还得做「后端校验凭证」——那是控制台同一张卡片里另一个场景的提示词。',
+    '它只让脚本在页面上运行并完成验证，网站后端不会因此拒绝任何请求。要让后端把没有凭证的请求挡回去，还得做「后端校验」——同一张卡片里「再加一层后端校验（推荐）」那个场景的提示词会带你做。',
     '',
     '## 做完之后请真的验证',
     '1. 把我的项目在本地跑起来，打开一个放了脚本的页面，打开浏览器开发者工具的 Network：对脚本地址的请求返回 200，Console 里没有和这个脚本有关的报错。',
@@ -89,13 +88,13 @@ function shieldPage(f: PromptFacts): string {
   ].join('\n');
 }
 
-/** 嵌入式防护盾：脚本加上后端中间件，正式接法。 */
+/** 嵌入式防护盾：脚本加上后端中间件（推荐的做法，后端认了令牌才真正挡住请求）。 */
 function shieldBackend(f: PromptFacts): string {
   return [
     '我在用 M-Shield 给自己的网站加「防 CC + 人机验证」。请帮我完成下面的接入。',
     '我的情况（可以改成实际情况再发）：网站在自己服务器上，能改后端代码；要保护的是整站。',
     '',
-    '【场景：嵌入式防护盾 · 后端校验凭证（正式接法）】',
+    '【场景：嵌入式防护盾 · 再加一层后端校验（推荐）】',
     '',
     '## 它是怎么工作的',
     `访客第一次访问时，脚本在后台完成验证（通常不到一秒），通行令牌写进 Cookie ${f.cookieName}。网站后端只认这个 Cookie：有有效的令牌就正常处理；没有就返回一页「验证页」，验证通过后脚本会自动刷新页面。调接口（fetch / XHR）的请求没法显示验证页，后端返回 403 和固定的错误码，前端脚本会先完成验证再重试。`,
@@ -160,51 +159,8 @@ function captchaForm(f: PromptFacts): string {
   ].join('\n');
 }
 
-/** 整站代理：流量先经过防护盾，再到源站。 */
-function proxy(f: PromptFacts): string {
-  const hasOrigin = f.originKeyId !== null;
-  return [
-    '我在用 M-Shield 给自己的网站加「防 CC + 人机验证」。请帮我完成下面的接入。',
-    '我的情况（可以改成实际情况再发）：我有源站服务器，能改它的代码。',
-    '',
-    '【场景：整站代理（我有源站服务器）】',
-    '',
-    '## 它是怎么工作的',
-    '访客通过防护盾的访问地址进入，防护盾先验证访客，通过的请求才转到我的源站（我的服务器）。请求在到达我的服务器之前就被验证和过滤，防 CC 的效果最好。',
-    hasOrigin ? `我的访问地址：${proxyUrl(f.baseUrl, f.slug)}` : '我在控制台里还没有填源站地址，所以现在还没有可用的访问地址。我会到控制台「源站」页去填（只填协议、域名和端口）。',
-    '',
-    rules(f, 'MSHIELD_ORIGIN_SECRET'),
-    '',
-    '## 第一件事：源站校验防护盾的签名（防止有人绕过防护盾直连源站）',
-    hasOrigin
-      ? `防护盾回源时会带一个签名头 x-mshield-signature。请在我的源站加上校验，拒绝不带有效签名的请求。密钥编号是 ${f.originKeyId}；密钥放在环境变量 MSHIELD_ORIGIN_SECRET（我自己在服务器上配，不要写进代码，也不要向我要）。`
-      : '防护盾回源时会带一个签名头 x-mshield-signature。请在我的源站加上校验，拒绝不带有效签名的请求。密钥编号在控制台「源站」页；密钥放在环境变量 MSHIELD_ORIGIN_SECRET（我自己在服务器上配，不要写进代码，也不要向我要）。',
-    '下面是 Express（Node.js）的参考写法（Fastify 的写法在控制台「源站」页）：',
-    fence('js', expressSnippet(f.originKeyId ?? '')),
-    '我的源站是别的框架或语言的话，按这几条规则实现：',
-    ...SIGNATURE_RULES.map((r) => `- ${r.title}：${r.body}`),
-    '注意：直接访问源站（不经防护盾）的请求也会被拒绝，这是预期行为。开发环境可以用环境变量关掉这段校验，但生产环境必须开着。',
-    '',
-    '## 第二件事：页面里的资源地址用相对路径',
-    'style.css、./app.js 这样写。以 / 开头的根相对路径会指到防护盾自己的根路径上去（除非我用自己的域名转发）。请检查我的模板和构建配置（publicPath、base 这一类）。',
-    '',
-    '## 第三件事：单页应用的接口请求',
-    '站点里的接口（fetch、XHR）在没有通行令牌时会收到 403 和 {"error":{"code":"challenge_required"}}。在页面里放上嵌入式防护盾的脚本，发请求前用 window.mshield.ensure() 先拿令牌再重试：',
-    fence('html', shieldHtml(f.siteKey, f.shieldScript)),
-    fence('js', spaTokenJs()),
-    '另外：这个入口不支持 WebSocket。我的项目用到的话，告诉我怎么处理。',
-    '',
-    '## 做完之后请真的验证',
-    hasOrigin ? '1. 通过访问地址打开网站：第一次访问出现验证页，通过后进入；刷新后直接进入。' : '1. 等我在控制台填好源站地址之后，通过访问地址打开网站：第一次访问出现验证页，通过后进入；刷新后直接进入。',
-    '2. 直接访问源站地址（不经防护盾、不带签名）：应该被拒绝（403）。',
-    '3. 页面里的样式、脚本、图片都正常加载，没有因为路径不对而 404。',
-    '4. 告诉我：改了哪些文件、每一步验证实际看到的结果、还有什么需要我自己在控制台或服务器上配置。',
-  ].join('\n');
-}
-
 /** 通用：先让 AI 判断该用哪种，再接入。 */
 function generic(f: PromptFacts): string {
-  const hasOrigin = f.originKeyId !== null;
   return [
     '我在用 M-Shield 给自己的网站加「防 CC + 人机验证」，但我不确定该用哪种接法。请你先帮我判断，然后帮我接入。',
     '',
@@ -212,7 +168,6 @@ function generic(f: PromptFacts): string {
     '',
     '## 三种接法',
     '1. 嵌入式防护盾：在自己服务器的网页里放一段脚本，访客在后台完成验证，通行令牌写进 Cookie，网站后端认这个 Cookie。适合必须用自己的域名、又不方便让流量先经过防护盾的网站。',
-    '2. 整站代理：访客通过防护盾的访问地址进入，请求在到达我的服务器之前就被验证和过滤。防 CC 的效果最好，前提是我有源站服务器、能让流量先经过防护盾。',
     '3. 人机验证组件：登录、注册、下单这类表单里放一个小组件，后端校验令牌。它只管「这一步操作是不是真人」，可以和上面两种同时用。',
     '',
     '## 请先问我这几句，再决定',
@@ -228,7 +183,6 @@ function generic(f: PromptFacts): string {
     `- 嵌入式防护盾脚本：${f.shieldScript}`,
     `- 人机验证组件脚本：${f.captchaScript}`,
     `- 通行令牌的 Cookie 名：${f.cookieName}`,
-    hasOrigin ? `- 源站已配置。整站代理的访问地址：${proxyUrl(f.baseUrl, f.slug)}` : '- 源站还没有配置。要用整站代理的话，我先到控制台「源站」页配置。',
     '',
     '## 两种脚本的放法',
     '嵌入式防护盾（每个页面的 </body> 前）：',
@@ -242,12 +196,11 @@ function generic(f: PromptFacts): string {
     fence('js', siteverifyNode(f.baseUrl)),
     '离线校验（Node.js）。片段里的 sk_你的站点标识 换成上面的 siteKey：',
     fence('js', offlineVerifyNode()),
-    '决定接法之后：嵌入式防护盾的完整后端中间件、整站代理的源站签名校验，代码在控制台同一张卡片里对应的场景下。请提醒我把那一段提示词也发给你。',
+    '决定接法之后：嵌入式防护盾的后端中间件、人机验证组件的后端校验，代码在控制台同一张卡片里对应的场景下。请提醒我把那一段提示词也发给你。',
     '',
     '## 做完之后请真的验证',
     '- 放了脚本的页面：Network 里对脚本地址的请求返回 200，脚本确实执行了。',
     '- 涉及后端校验的：用 curl 不带凭证直接请求，后端会拒绝；正常带凭证的请求能通过。',
-    '- 用整站代理的：绕过防护盾直接访问源站会被拒绝。',
     '把你选了哪种、为什么、改了哪些文件、每一步实际看到的结果告诉我。',
   ].join('\n');
 }
@@ -261,8 +214,6 @@ export function buildPrompt(scenario: PromptScenario, facts: PromptFacts): strin
       return shieldBackend(facts);
     case 'captcha-form':
       return captchaForm(facts);
-    case 'proxy':
-      return proxy(facts);
     case 'generic':
       return generic(facts);
   }

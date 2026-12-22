@@ -65,6 +65,7 @@ export const CSS = `
 .ms-thumb{position:absolute;top:0;left:0;width:36px;height:36px;border-radius:50%;background:#fff;border:1px solid #d9d9d9;box-shadow:0 1px 3px rgba(0,0,0,.2);display:flex;align-items:center;justify-content:center;cursor:grab;color:#888;font-size:12px;user-select:none;touch-action:none}
 .ms-thumb:active{cursor:grabbing}
 .ms-track.is-done .ms-thumb{background:#16a34a;border-color:#16a34a;color:#fff}
+.ms-track.is-busy .ms-thumb{cursor:default}
 .ms-hint{margin-top:6px;font-size:12px;color:#767676;text-align:center}
 .ms-canvas{display:block;max-width:100%;border-radius:6px;cursor:crosshair;outline:none;background:#e9edf3;touch-action:manipulation;-webkit-user-select:none;user-select:none}
 .ms-canvas:focus-visible{box-shadow:0 0 0 3px ${BRAND}}
@@ -89,4 +90,13 @@ export const CSS = `
 .ms-msg.is-ok{background:#ecfdf5;color:#047857}
 .ms-btn{display:inline-block;margin-top:10px;padding:7px 14px;border-radius:8px;border:0;background:${BRAND};color:#fff;font-size:14px;cursor:pointer}
 .ms-btn:disabled{opacity:.6;cursor:default}
+/* 蓄力题：轨道 + 高亮区 + 指针 + 一个大的按住按钮。按钮在轨道下方，手指按住时不会遮住指针。 */
+.ms-hold{display:flex;flex-direction:column;gap:10px;align-items:center;user-select:none}
+.ms-hold-track{position:relative;height:34px;border-radius:8px;background:#eef2f7;overflow:hidden;touch-action:none;box-sizing:border-box}
+.ms-hold-zone{position:absolute;top:0;bottom:0;background:#bfe3c3;border-left:2px solid #16a34a;border-right:2px solid #16a34a;box-sizing:border-box}
+.ms-hold-pointer{position:absolute;top:3px;bottom:3px;width:6px;margin-left:-3px;left:0;border-radius:3px;background:${BRAND};box-shadow:0 0 6px rgba(59,108,246,.55)}
+.ms-pop .ms-hold-btn,.ms-overlay .ms-hold-btn,.ms-puzzle .ms-hold-btn{all:unset;display:block;width:100%;padding:14px 0;border-radius:10px;background:${BRAND};color:#fff;font:600 16px/1.4 inherit;text-align:center;cursor:pointer;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;box-sizing:border-box}
+.ms-pop .ms-hold-btn.is-down,.ms-overlay .ms-hold-btn.is-down,.ms-puzzle .ms-hold-btn.is-down{background:#1d4ed8;transform:scale(.99)}
+.ms-pop .ms-hold-btn.is-armed,.ms-overlay .ms-hold-btn.is-armed,.ms-puzzle .ms-hold-btn.is-armed{background:#16a34a}
+.ms-pop .ms-hold-btn:focus-visible,.ms-overlay .ms-hold-btn:focus-visible,.ms-puzzle .ms-hold-btn:focus-visible{outline:3px solid #93c5fd;outline-offset:2px}
 `;

@@ -38,8 +38,33 @@ describe('账号设置', () => {
     }
   });
 
-  it('改账号名：返回新的账号信息，/auth/me 跟着变，别的账号不受影响', async () => {
-    const res = await api(ctx, ctx.a, 'PUT', '/api/v1/account', { name: '  甲的工作区  ' });
+  it('头像：预设 emoji、上传的小图片都行；太大或格式不对拒绝；清除后恢复默认；/auth/me 跟着变', async () => {
+    // 预设头像。
+    const preset = await api(ctx, ctx.a, 'PUT', '/api/v1/account/avatar', { avatar: 'preset:🐱' });
+    assert.equal(preset.statusCode, 200, preset.body);
+    assert.equal(body<SessionDto>(preset).user.avatar, 'preset:🐱');
+    assert.equal(body<SessionDto>(await api(ctx, ctx.a, 'GET', '/api/v1/auth/me')).user.avatar, 'preset:🐱');
+    // 一张 1×1 的 PNG（真实的 data URL），够小。
+    const tiny = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+    assert.equal((await api(ctx, ctx.a, 'PUT', '/api/v1/account/avatar', { avatar: tiny })).statusCode, 200);
+    assert.equal(body<SessionDto>(await api(ctx, ctx.a, 'GET', '/api/v1/auth/me')).user.avatar, tiny);
+    // 格式不对、太大：422（和其它参数校验一致），头像不变。
+    assert.equal((await api(ctx, ctx.a, 'PUT', '/api/v1/account/avatar', { avatar: 'https://example.com/a.png' })).statusCode, 422);
+    const huge = `data:image/png;base64,${'A'.repeat(220 * 1024)}`;
+    const tooBig = await api(ctx, ctx.a, 'PUT', '/api/v1/account/avatar', { avatar: huge });
+    assert.equal(tooBig.statusCode, 422);
+    assert.match(body<{ error: { message: string } }>(tooBig).error.message, /太大/);
+    assert.equal(body<SessionDto>(await api(ctx, ctx.a, 'GET', '/api/v1/auth/me')).user.avatar, tiny, '失败时头像没被改掉');
+    // 清除。
+    assert.equal(body<SessionDto>(await api(ctx, ctx.a, 'PUT', '/api/v1/account/avatar', { avatar: null })).user.avatar, null);
+    assert.equal(body<SessionDto>(await api(ctx, ctx.b, 'GET', '/api/v1/auth/me')).user.avatar, null, '别的账号不受影响');
+    // 审计里只记类型，不记内容。
+    const rows = await auditRows(ctx, 'account.avatar');
+    assert.ok(rows.length >= 3);
+    for (const row of rows) assert.equal(JSON.stringify(row.meta).includes('data:image'), false);
+  });
+
+  it('改账号名：返回新的账号信息，/auth/me 跟着变，别的账号不受影响', async () => {    const res = await api(ctx, ctx.a, 'PUT', '/api/v1/account', { name: '  甲的工作区  ' });
     assert.equal(res.statusCode, 200, res.body);
     const account = body<AccountDto>(res);
     assert.deepEqual(account, { id: ctx.a.accountId, name: '甲的工作区', createdAt: account.createdAt });

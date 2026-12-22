@@ -5,6 +5,8 @@ export const LoginBody = Type.Object({
   /** 这里不校验邮箱格式，只限长度：粘贴时常见的首尾空格和大写由服务端规整。填错的邮箱只会登录失败。 */
   email: Type.String({ minLength: 3, maxLength: 254 }),
   password: Type.String({ minLength: 1, maxLength: 200 }),
+  /** 登录失败几次之后要过人机验证（M-Shield 自己保护自己的控制台）。没开启时不用传。 */
+  captcha: Type.Optional(Type.String({ maxLength: 4000 })),
 });
 export type LoginBody = Static<typeof LoginBody>;
 
@@ -24,9 +26,17 @@ export const UserDto = Type.Object({
   email: Type.String(),
   role: UserRole,
   systemRole: SystemRole,
+  /** 头像：预设的 emoji（`preset:🐱`）或小的图片 data URL（≤150KB）。没设为 null。 */
+  avatar: Type.Union([Type.String(), Type.Null()]),
   createdAt: IsoDateTime,
 });
 export type UserDto = Static<typeof UserDto>;
+
+/** 改头像：传 null 清除；传 `preset:<emoji>` 用预设；传 `data:image/(png|jpeg|webp);base64,…` 用小图片（解码后 ≤150KB，由接口校验）。 */
+export const UpdateAvatarBody = Type.Object({
+  avatar: Type.Union([Type.String({ maxLength: 400_000 }), Type.Null()]),
+});
+export type UpdateAvatarBody = Static<typeof UpdateAvatarBody>;
 
 export const AccountDto = Type.Object({
   id: Type.String(),
@@ -91,6 +101,13 @@ export const AuthSettingsDto = Type.Object({
   inviteRequired: Type.Boolean(),
   /** 邮件服务是否已配置。配置了才能用邮箱验证码和找回密码。 */
   emailConfigured: Type.Boolean(),
+  /** 控制台自己启用了「登录失败要过人机验证」时给出组件怎么渲染（siteKey 是公开的）。没启用就没有这个字段。 */
+  selfCaptcha: Type.Optional(
+    Type.Object({
+      sitekey: Type.String(),
+      script: Type.String(),
+    }, { additionalProperties: false }),
+  ),
 });
 export type AuthSettingsDto = Static<typeof AuthSettingsDto>;
 

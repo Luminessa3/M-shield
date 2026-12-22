@@ -1,14 +1,29 @@
 import { Alert, App as AntdApp, Button, Card, Descriptions, Empty, Form, Input, Modal, Popconfirm, Space, Table, Tag, Tooltip, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useNavigate } from 'react-router';
 import type { SessionItemDto, UserRole } from '@mshield/protocol';
 import { useSessionValue } from '../auth/SessionContext';
 import { ApiError } from '../api/client';
-import { useAccountSessions, useChangePassword, useDeleteAccount, useLogoutOthers, useRevokeSession, useUpdateAccount } from '../api/queries';
+import { useAccountSessions, useChangePassword, useDeleteAccount, useLogoutOthers, useRevokeSession, useUpdateAccount, useUpdateAvatar } from '../api/queries';
 import { PageHeader } from '../components/Page';
+import { PRESET_AVATARS, UserAvatar } from '../components/UserAvatar';
 import { fmtFullDateTime, fmtRelative } from '../components/fmt';
 import { authErrorText } from './auth/authErrors';
+
+/** 把选中的图片居中裁成方形、缩到 size×size，再转成 data URL：原图几 MB，直接传上去会把会话响应撑大。 */
+async function shrinkImage(file: File, size: number): Promise<string> {
+  const bitmap = await createImageBitmap(file);
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('这个浏览器不支持画布');
+  const side = Math.min(bitmap.width, bitmap.height);
+  ctx.drawImage(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side, 0, 0, size, size);
+  bitmap.close();
+  return canvas.toDataURL('image/webp', 0.85);
+}
 
 const ROLE_LABEL: Record<UserRole, string> = { owner: '所有者', admin: '管理员', member: '成员' };
 
@@ -47,6 +62,66 @@ export function describeDevice(ua: string | null): string {
   const browser = name.startsWith('MicroMessenger') ? '微信' : name.startsWith('Edg') ? 'Edge' : name.startsWith('Firefox') ? 'Firefox' : name.startsWith('Chrome') ? 'Chrome' : name ? 'Safari' : '';
   const major = engine?.[1]?.split('.')[0];
   return [browser ? `${browser}${major ? ` ${major}` : ''}` : '', os].filter(Boolean).join(' · ') || '未知设备';
+}
+
+/** 头像：选预设 emoji，或上传一张图（会先在浏览器里缩成 128×128 再传）。 */
+function AvatarCard() {
+  const session = useSessionValue();
+  const update = useUpdateAvatar();
+  const { message } = AntdApp.useApp();
+  const fileInput = useRef<HTMLInputElement | null>(null);
+
+  const save = (avatar: string | null) =>
+    update.mutate(avatar, {
+      onSuccess: () => message.success(avatar === null ? '头像已清除' : '头像已更新'),
+      onError: (err) => message.error(authErrorText(err)),
+    });
+
+  const onFile = async (file: File | undefined): Promise<void> => {
+    if (!file) return;
+    if (!/^image\/(png|jpeg|webp)$/.test(file.type)) {
+      message.error('请选择 PNG、JPEG 或 WebP 图片');
+      return;
+    }
+    try {
+      save(await shrinkImage(file, 128));
+    } catch {
+      message.error('这张图片读不出来，换一张试试');
+    } finally {
+      if (fileInput.current) fileInput.current.value = '';
+    }
+  };
+
+  return (
+    <Card size="small" title="头像" loading={update.isPending}>
+      <Space direction="vertical" size={12} style={{ width: '100%' }}>
+        <Space align="center" size={16}>
+          <UserAvatar avatar={session.user.avatar} size={64} />
+          <Space direction="vertical" size={6}>
+            <Space wrap size={6}>
+              {PRESET_AVATARS.map((emoji) => (
+                <Button key={emoji} size="small" onClick={() => save(`preset:${emoji}`)} aria-label={`用 ${emoji} 做头像`}>
+                  {emoji}
+                </Button>
+              ))}
+            </Space>
+            <Space size={8}>
+              <Button size="small" onClick={() => fileInput.current?.click()}>
+                上传图片
+              </Button>
+              <Button size="small" onClick={() => save(null)} disabled={!session.user.avatar}>
+                清除头像
+              </Button>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                上传的图片会缩成 128×128 再保存，最大 150KB。
+              </Typography.Text>
+            </Space>
+          </Space>
+        </Space>
+        <input ref={fileInput} type="file" accept="image/png,image/jpeg,image/webp" style={{ display: 'none' }} onChange={(e) => void onFile(e.target.files?.[0])} />
+      </Space>
+    </Card>
+  );
 }
 
 function ProfileCard() {
@@ -354,8 +429,9 @@ function DeleteAccountCard() {
 export function AccountPage() {
   return (
     <div className="mshield-page" style={{ maxWidth: 960 }}>
-      <PageHeader title="账号设置" desc="账号名称、密码、登录过的设备。" />
+      <PageHeader title="账号设置" desc="头像、账号名称、密码、登录过的设备。" />
       <Space direction="vertical" size={16} style={{ width: '100%' }}>
+        <AvatarCard />
         <ProfileCard />
         <PasswordCard />
         <SessionsCard />

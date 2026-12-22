@@ -6,8 +6,9 @@ import { fileURLToPath } from 'node:url';
 import type { CaptchaChallenge, ClickTextPuzzle, CreateSiteResult, PolicyDocument, ShieldStep, SiteverifyResult } from '@mshield/protocol';
 import type { InjectOptions, LightMyRequestResponse } from 'fastify';
 import { PNG } from 'pngjs';
-import { solvePow, verifyToken, type ClickGlyphBox, type ClickPoint, type ClickSample, type EnvReport } from '@mshield/shield-core';
-import { openPuzzle, AssetPack, issueClickText } from '../src/shield/puzzles';
+import { holdInZone, holdNextEntry, holdPointerAt, solvePow, verifyToken, type ClickGlyphBox, type ClickPoint, type ClickSample, type EnvReport } from '@mshield/shield-core';import { openPuzzle, AssetPack, issueClickText, type SealedPuzzle } from '../src/shield/puzzles';
+import { beginCaptcha, issueInteractive, MIN_ANSWER_GAP_MS, verifyCaptcha } from '../src/shield/engine';
+import { visitorFromRequest, type HeaderMap } from '../src/shield/visitor';
 import { BROWSER_HEADERS, visitorHeaders } from '../src/testkit';
 import { verifyOriginSignature } from '../src/lib/crypto';
 import { api, body, createSite, createTestContext, startFakeOrigin, type FakeOrigin, type TestContext } from './helpers';
@@ -126,6 +127,17 @@ describe('防护盾', () => {
   const post = (url: string, payload: unknown, headers: Record<string, string> = visitorHeaders(IP)) => inject({ method: 'POST', url, payload: payload as InjectOptions['payload'], headers });
   const get = (url: string, headers: Record<string, string> = visitorHeaders(IP)) => inject({ method: 'GET', url, headers });
   const step = async (res: { body: string }): Promise<ShieldStep> => JSON.parse(res.body) as ShieldStep;
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+  /**
+   * 真人拿到题会先看一眼再动手。服务端把「出题后不到 150 毫秒就交卷」直接判不过（S7 的到达过早规则），
+   * 所以下面每次交卷之前都像真人一样等一下；要测这条规则本身的用例直接用 post，不等。
+   */
+  const LOOK_MS = 200;
+  const look = (): Promise<void> => sleep(LOOK_MS);
+  const postVerify = async (payload: unknown, headers: Record<string, string> = visitorHeaders(IP)): Promise<LightMyRequestResponse> => {
+    await look();
+    return post('/shield/api/v1/captcha/verify', payload, headers);
+  };
 
   async function savePolicy(patch: Partial<PolicyDocument>, mode?: PolicyDocument['mode']): Promise<void> {
     const current = body<{ current: { document: PolicyDocument } }>(await api(ctx, ctx.a, 'GET', `/api/v1/sites/${site.site.id}/policy`));
@@ -768,27 +780,27 @@ describe('防护盾', () => {
     const c1 = await take('slider');
     assert.equal(c1.kind, 'slider');
     assert.ok(c1.slider?.bgUrl.startsWith('/shield/assets/puzzles/'));
-    const ok = body<{ success: boolean; token?: string; error?: string }>(await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId: c1.challengeId, answer: sliderX(c1.challengeId), trail: trailTo(sliderX(c1.challengeId)), env: CLEAN_ENV, behavior: { ...BEHAVIOR, mouse: 60 }, touch: false }));
+    const ok = body<{ success: boolean; token?: string; error?: string }>(await postVerify({ sitekey: siteKey(), challengeId: c1.challengeId, answer: sliderX(c1.challengeId), trail: trailTo(sliderX(c1.challengeId)), env: CLEAN_ENV, behavior: { ...BEHAVIOR, mouse: 60 }, touch: false }));
     assert.equal(ok.success, true, JSON.stringify(ok));
     assert.ok(ok.token);
 
     const c2 = await take('slider');
-    const miss = body<{ success: boolean; error?: string; retry?: { challengeId: string }; attemptsLeft?: number }>(await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId: c2.challengeId, answer: sliderX(c2.challengeId) + 40, trail: trailTo(sliderX(c2.challengeId) + 40), env: CLEAN_ENV, behavior: BEHAVIOR, touch: false }));
+    const miss = body<{ success: boolean; error?: string; retry?: { challengeId: string }; attemptsLeft?: number }>(await postVerify({ sitekey: siteKey(), challengeId: c2.challengeId, answer: sliderX(c2.challengeId) + 40, trail: trailTo(sliderX(c2.challengeId) + 40), env: CLEAN_ENV, behavior: BEHAVIOR, touch: false }));
     assert.equal(miss.success, false);
     assert.equal(miss.error, 'wrong-answer');
     assert.ok(miss.retry?.challengeId, '给下一道题');
     assert.equal(miss.attemptsLeft, 2);
 
     const c3 = await take('slider');
-    const bot = body<{ success: boolean; error?: string }>(await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId: c3.challengeId, answer: sliderX(c3.challengeId), trail: linearTrailTo(sliderX(c3.challengeId)), env: CLEAN_ENV, behavior: BEHAVIOR, touch: false }));
+    const bot = body<{ success: boolean; error?: string }>(await postVerify({ sitekey: siteKey(), challengeId: c3.challengeId, answer: sliderX(c3.challengeId), trail: linearTrailTo(sliderX(c3.challengeId)), env: CLEAN_ENV, behavior: BEHAVIOR, touch: false }));
     assert.equal(bot.success, false);
     assert.equal(bot.error, 'unhuman', '落点准但轨迹像程序');
     const c4 = await take('slider');
-    const replay = body<{ success: boolean; error?: string }>(await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId: c1.challengeId, answer: sliderX(c1.challengeId), trail: trailTo(sliderX(c1.challengeId)), env: CLEAN_ENV, behavior: BEHAVIOR, touch: false }));
+    const replay = body<{ success: boolean; error?: string }>(await postVerify({ sitekey: siteKey(), challengeId: c1.challengeId, answer: sliderX(c1.challengeId), trail: trailTo(sliderX(c1.challengeId)), env: CLEAN_ENV, behavior: BEHAVIOR, touch: false }));
     assert.equal(replay.success, false);
     assert.equal(replay.error, 'expired', '一道题只能交一次');
     await clearRates('fail:%');
-    const tampered = body<{ success: boolean; error?: string; retry?: { challengeId: string } }>(await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId: `${c4.challengeId.slice(0, -3)}abc`, answer: 1, env: CLEAN_ENV, behavior: BEHAVIOR }));
+    const tampered = body<{ success: boolean; error?: string; retry?: { challengeId: string } }>(await postVerify({ sitekey: siteKey(), challengeId: `${c4.challengeId.slice(0, -3)}abc`, answer: 1, env: CLEAN_ENV, behavior: BEHAVIOR }));
     assert.equal(tampered.success, false);
     assert.equal(tampered.error, 'expired', '改过的题不要');
     assert.ok(tampered.retry, '还剩机会时换一道题');
@@ -812,7 +824,7 @@ describe('防护盾', () => {
     const human = (challengeId: string) => humanClickTrail(targets(challengeId));
     const verify = async (challengeId: string, answer: unknown, extra: Record<string, unknown> = {}, headers: Record<string, string> = visitorHeaders(IP)) =>
       body<{ success: boolean; error?: string; retry?: unknown; retryAfterSec?: number }>(
-        await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId, answer, env: CLEAN_ENV, behavior: BEHAVIOR, ...extra }, headers),
+        await postVerify({ sitekey: siteKey(), challengeId, answer, env: CLEAN_ENV, behavior: BEHAVIOR, ...extra }, headers),
       );
     // 连出 25 道题（单 IP 每分钟最多取 30 道），检查题面本身。
     const colors = new Set<string>();
@@ -871,7 +883,7 @@ describe('防护盾', () => {
     };
     const centers = (challengeId: string): ClickPoint[] => targets(challengeId).map((t) => [t.x + t.w / 2, t.y + t.h / 2]);
     const verify = async (challengeId: string, extra: Record<string, unknown> = {}, behavior = BEHAVIOR) =>
-      body<{ success: boolean; error?: string; retry?: unknown; attemptsLeft?: number }>(await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId, answer: { points: centers(challengeId) }, env: CLEAN_ENV, behavior, ...extra }, headers));
+      body<{ success: boolean; error?: string; retry?: unknown; attemptsLeft?: number }>(await postVerify({ sitekey: siteKey(), challengeId, answer: { points: centers(challengeId) }, env: CLEAN_ENV, behavior, ...extra }, headers));
     /** 最近一次验证结果事件里命中的信号。事件列表是新的在前。 */
     const hits = async (): Promise<Array<{ key: string; detail: string | null }>> => {
       await ctx.app.shield.recorder.flush();
@@ -934,7 +946,7 @@ describe('防护盾', () => {
     const phoneEnv: EnvReport = { ...CLEAN_ENV, ua: IPHONE_UA, platform: 'iPhone', touch: 5, uaData: null };
     const phone = body<{ challengeId: string }>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'click-text', env: phoneEnv }, phoneHeaders));
     const phoneTaps = teleportClickTrail(targets(phone.challengeId), { reaction: 700, gap: 600 });
-    const phoneOk = body<{ success: boolean; error: string }>(await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId: phone.challengeId, answer: { points: centers(phone.challengeId) }, env: phoneEnv, behavior: BEHAVIOR, ...phoneTaps, touch: true }, phoneHeaders));
+    const phoneOk = body<{ success: boolean; error: string }>(await postVerify({ sitekey: siteKey(), challengeId: phone.challengeId, answer: { points: centers(phone.challengeId) }, env: phoneEnv, behavior: BEHAVIOR, ...phoneTaps, touch: true }, phoneHeaders));
     assert.equal(phoneOk.success, true, JSON.stringify(phoneOk));
     // 但触屏照样查反应时间。
     const quick = await take();
@@ -952,10 +964,272 @@ describe('防护盾', () => {
     assert.equal((await verify(realKeyboard.challengeId, { keyboard: true }, { ...BEHAVIOR, key: 6 })).success, true, '真用键盘点的：没有轨迹可查，照旧通过');
   });
 
-  it('自动出题两种都有', async () => {
-    const kinds = new Set<string>();
-    for (let i = 0; i < 10; i += 1) kinds.add(body<{ kind: string }>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'auto' })).kind);
-    assert.deepEqual([...kinds].sort(), ['click-text', 'slider']);
+  // ---------- S7：时间权威与防重放 ----------
+
+  it('S7：题刚出就交卷（不到 150 毫秒）直接判不过，并记一条「题刚出就答」', async () => {
+    const headers = visitorHeaders('203.0.113.221');
+    const rt = await ctx.app.shield.store.bySiteKey(siteKey());
+    if (!rt) throw new Error('站点没了');
+    const c = body<{ challengeId: string }>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'slider', env: CLEAN_ENV }, headers));
+    const sealed = openPuzzle(c.challengeId, rt.puzzleKey);
+    if (!sealed || sealed.k !== 'slider') throw new Error('应为滑块题');
+    // 滑块、点字这类一眼能看完的题有效期 60 秒（原来是 180 秒）。
+    const ttl = sealed.exp - Math.floor(Date.now() / 1000);
+    assert.ok(ttl > 55 && ttl <= 60, `滑块题有效期应在 60 秒上下：${ttl}`);
+    // 不等待、直接交：这是一张刚生成的题，人不可能看过。
+    const gap = Date.now() - sealed.iat;
+    assert.ok(gap < MIN_ANSWER_GAP_MS, `前提：这次交卷离出题只有 ${gap} 毫秒`);
+    const early = body<{ success: boolean; error?: string; attemptsLeft?: number }>(await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId: c.challengeId, answer: sealed.x, trail: trailTo(sealed.x), env: CLEAN_ENV, behavior: BEHAVIOR }, headers));
+    assert.equal(early.success, false);
+    assert.equal(early.error, 'unhuman', '落点对、轨迹对，但题还没被人看过');
+    assert.equal(early.attemptsLeft, 2, '算一次失败');
+    await ctx.app.shield.recorder.flush();
+    const listed = body<{ items: Events }>(await api(ctx, ctx.a, 'GET', `/api/v1/sites/${site.site.id}/events?ip=203.0.113.221&limit=5`)).items;
+    const hit = listed.find((e) => e.kind === 'challenge')?.trace.signals.find((s) => s.key === 'puzzle.early' && s.hit);
+    assert.ok(hit, `事件里应有「题刚出就答」：${JSON.stringify(listed[0]?.trace.signals)}`);
+    assert.match(hit!.detail ?? '', /出题后 \d+ 毫秒就交卷/);
+    // 换一道题、正常看一眼再交：照样通过。这条规则只挡「不渲染直接答」。
+    const c2 = body<{ challengeId: string }>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'slider', env: CLEAN_ENV }, headers));
+    const sealed2 = openPuzzle(c2.challengeId, rt.puzzleKey);
+    if (!sealed2 || sealed2.k !== 'slider') throw new Error('应为滑块题');
+    await look();
+    const fresh = body<{ success: boolean }>(await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId: c2.challengeId, answer: sealed2.x, trail: trailTo(sealed2.x), env: CLEAN_ENV, behavior: { ...BEHAVIOR, mouse: 60 } }, headers));
+    assert.equal(fresh.success, true);
+  });
+
+  // ---------- S3：蓄力题 ----------
+
+  it('S3 蓄力题：按住、指针进入高亮区时松手，连过三轮拿到凭证（走接口、真人节奏）', async () => {
+    const rt = await ctx.app.shield.store.bySiteKey(siteKey());
+    if (!rt) throw new Error('站点没了');
+    const headers = visitorHeaders('203.0.113.222');
+    const sealedOf = (id: string): Extract<SealedPuzzle, { k: 'hold' }> => {
+      const s = openPuzzle(id, rt.puzzleKey);
+      if (!s || s.k !== 'hold') throw new Error('应为蓄力题');
+      return s;
+    };
+    let challenge = body<CaptchaChallenge>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'hold', env: CLEAN_ENV }, headers));
+    assert.equal(challenge.kind, 'hold');
+    assert.equal(challenge.hold?.rounds, 3);
+    // 蓄力题整条链只有 20 秒（限时题），按下、松开都得在链内发生。
+    const chainTtl = sealedOf(challenge.challengeId).exp - Math.floor(Date.now() / 1000);
+    assert.ok(chainTtl > 15 && chainTtl <= 20, `蓄力题整链有效期应在 20 秒上下：${chainTtl}`);
+    // 题面要素：轨道长度、高亮区（48 像素宽）、指针的起点和速度范围都在里面（客户端照它画）。
+    assert.ok(challenge.hold!.track.track >= 300);
+    assert.ok(challenge.hold!.track.speed.base - challenge.hold!.track.speed.amp >= 119);
+    assert.ok(challenge.hold!.track.speed.base + challenge.hold!.track.speed.amp <= 221);
+    let downAt = 0;
+    for (let round = 1; round <= 3; round += 1) {
+      const ready = sealedOf(challenge.challengeId);
+      assert.deepEqual([ready.step, ready.phase, ready.seq], [round, 'ready', 1], `第 ${round} 轮应从「等按下」开始`);
+      await look();
+      downAt = Date.now();
+      const down = body<{ success: boolean; error?: string; next?: CaptchaChallenge }>(
+        await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId: challenge.challengeId, answer: { hold: { step: round, phase: 'down' } }, hold: { step: round, seq: 1, at: downAt }, env: CLEAN_ENV, behavior: BEHAVIOR }, headers),
+      );
+      assert.equal(down.success, false, '按下不是通过');
+      assert.equal(down.error, undefined, '按下也不算没通过');
+      assert.equal(down.next?.hold?.phase, 'armed', '按下之后服务端记下了时刻，等松开');
+      assert.equal(down.next?.hold?.roundId, challenge.hold!.roundId, '还是同一轮，界面不该从头开始');
+      const armed = sealedOf(down.next!.challengeId);
+      assert.ok(armed.iat >= downAt, '服务端记下的按下时刻不早于客户端按下');
+      assert.equal(armed.seq, 2);
+      // 等指针下一次进入高亮区（至少在按下 350 毫秒之后，保证真的「按住」了），进区 120 毫秒后松手。
+      const entry = holdNextEntry(armed.track, armed.iat + 350);
+      assert.ok(entry, '十几秒内总该再进一次高亮区');
+      const releaseAt = entry!.enter + 120;
+      await sleep(Math.max(0, releaseAt - Date.now()));
+      const sentAt = Date.now();
+      const up = body<{ success: boolean; token?: string; next?: CaptchaChallenge; error?: string }>(
+        await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId: down.next!.challengeId, answer: { hold: { step: round, phase: 'up' } }, hold: { step: round, seq: 2, at: sentAt, down: downAt }, env: CLEAN_ENV, behavior: BEHAVIOR }, headers),
+      );
+      if (round < 3) {
+        assert.equal(up.error, undefined, `第 ${round} 轮过了，不该报错：${JSON.stringify(up)}`);
+        assert.equal(up.next?.hold?.phase, 'ready');
+        assert.equal(up.next?.hold?.step, round + 1, '接着出下一轮');
+        challenge = up.next!;
+      } else {
+        assert.equal(up.success, true, JSON.stringify(up));
+        assert.ok(up.token, '三轮都过才有凭证');
+      }
+    }
+    // 三轮都过：失败计数清零，事件里是一条通过的验证。
+    await ctx.app.shield.recorder.flush();
+    const listed = body<{ items: Events }>(await api(ctx, ctx.a, 'GET', `/api/v1/sites/${site.site.id}/events?ip=203.0.113.222&limit=5`)).items;
+    assert.equal(listed.filter((e) => e.kind === 'challenge' && e.challenge?.outcome === 'passed').length, 1, '只记一次通过（中间两轮不记）');
+  });
+
+  /**
+   * 蓄力题的判定只用服务端的到达时刻。这里直接把引擎当成「服务端时间可控」来调，
+   * 每一种伪造各造一次，检查它们各自被哪一条规则拦下（不真的等 20 秒）。
+   */
+  it('S3 蓄力题：伪造时间、乱序、重放、过期、题刚出就按、按住太短、晚 1 秒松手，都过不了', async () => {
+    const rt = await ctx.app.shield.store.bySiteKey(siteKey());
+    if (!rt) throw new Error('站点没了');
+    const T = Date.now();
+    const at = (ms: number): Date => new Date(T + ms);
+    let seq = 0;
+    /** 每个用例一个访客 IP：失败计数互不影响，也不必中途清理。 */
+    const engine = (label: string) => {
+      seq += 1;
+      const ip = `203.0.113.${230 + seq}`;
+      const visitor = visitorFromRequest({ headers: visitorHeaders(ip) as HeaderMap, method: 'POST', url: '/shield/api/v1/captcha/verify', socketAddress: '127.0.0.1', trustedHops: 0 });
+      const issue = async (now: Date) => {
+        const out = await beginCaptcha(ctx.app.shield.deps, rt, visitor, { kind: 'hold', env: CLEAN_ENV }, now);
+        assert.ok(out.issued, `${label}：应出得来蓄力题`);
+        const sealed = out.issued!.sealed;
+        if (sealed.k !== 'hold') throw new Error('应为蓄力题');
+        return { id: out.issued!.challenge.challengeId, sealed };
+      };
+      const verify = async (challengeId: string, step: number, phase: 'down' | 'up', extra: { at: number; down?: number; seq?: number; answer?: unknown }, now: Date) =>
+        verifyCaptcha(ctx.app.shield.deps, rt, visitor, { challengeId, answer: extra.answer ?? { hold: { step, phase } }, hold: { step, seq: extra.seq ?? (phase === 'down' ? 1 : 2), at: extra.at, ...(extra.down !== undefined ? { down: extra.down } : {}) }, env: CLEAN_ENV, behavior: BEHAVIOR }, now);
+      return { visitor, issue, verify };
+    };
+    const signalOf = (out: { event?: { trace?: { signals: Array<{ key: string; hit: boolean }> } } }): string[] => (out.event?.trace?.signals ?? []).filter((s) => s.hit).map((s) => s.key);
+    /** 按下之后服务端回的 armed 题的编号。 */
+    const armedIdOf = (out: { result: { next?: CaptchaChallenge } }): string => {
+      const id = out.result.next?.challengeId;
+      assert.ok(id, `按下之后应回 armed 题：${JSON.stringify(out.result)}`);
+      return id;
+    };
+
+    // ① 题刚出 50 毫秒就按下：题目还没被看过。
+    {
+      const e = engine('太早');
+      const { id, sealed } = await e.issue(at(0));
+      const out = await e.verify(id, sealed.step, 'down', { at: T + 50 }, at(50));
+      assert.equal(out.result.success, false);
+      assert.equal(out.result.error, 'unhuman');
+      assert.ok(signalOf(out).includes('hold.early'), `应记「题刚出就按」：${signalOf(out)}`);
+    }
+    // ② 还没轮到松开就先报松开（拿 ready 的题报第 2 个事件）、序号跳着报：直接拒。
+    {
+      const e = engine('乱序');
+      const { id, sealed } = await e.issue(at(0));
+      const out = await e.verify(id, sealed.step, 'up', { at: T + 400 }, at(400));
+      assert.equal(out.result.error, 'wrong-answer');
+      assert.ok(signalOf(out).includes('hold.seq'), `应记序号不对：${signalOf(out)}`);
+      // 同一道题报一个跳号的序号（第 3 个事件）也不行。
+      const skipped = await e.verify((await e.issue(at(0))).id, sealed.step, 'down', { at: T + 400, seq: 3 }, at(400));
+      assert.ok(signalOf(skipped).includes('hold.seq'), `跳号应记序号不对：${signalOf(skipped)}`);
+    }
+    // ③ 同一个「按下」报两次：nonce 只能用一次。
+    {
+      const e = engine('重放');
+      const { id, sealed } = await e.issue(at(0));
+      const first = await e.verify(id, sealed.step, 'down', { at: T + 400 }, at(400));
+      assert.ok(first.result.next, '第一次按下应回 armed 题');
+      const replay = await e.verify(id, sealed.step, 'down', { at: T + 500 }, at(500));
+      assert.equal(replay.result.success, false);
+      assert.ok((replay.event?.reasons ?? []).includes('R_POW_REPLAY'), '重放按「这道题已经交过」处理');
+    }
+    // ④ 客户端时间伪造：早于出题、晚于到达、按下的时刻晚于松开，都不认。
+    {
+      const e = engine('伪造时间');
+      const a = await e.issue(at(0));
+      const early = await e.verify(a.id, a.sealed.step, 'down', { at: T - 5000 }, at(400));
+      assert.equal(early.result.error, 'wrong-answer');
+      assert.ok(signalOf(early).includes('hold.clock'), `早于出题应记对时不对：${signalOf(early)}`);
+      const b = await e.issue(at(0));
+      const future = await e.verify(b.id, b.sealed.step, 'down', { at: T + 60_000 }, at(400));
+      assert.ok(signalOf(future).includes('hold.clock'), `晚于到达应记对时不对：${signalOf(future)}`);
+      // 按下时刻晚于松开时刻：松开时带 down 字段，比 at 还晚。
+      const c = await e.issue(at(0));
+      const armed = await e.verify(c.id, c.sealed.step, 'down', { at: T + 400 }, at(400));
+      const bad = await e.verify(armedIdOf(armed), c.sealed.step, 'up', { at: T + 1200, down: T + 1500 }, at(1200));
+      assert.ok(signalOf(bad).includes('hold.clock'), `按下的时刻晚于松开应记对时不对：${signalOf(bad)}`);
+    }
+    // ⑤ 按住太短、而且松手时指针不在高亮区里（靠 600 毫秒窗口蹭）：一按一松不算「按住等时机」。
+    {
+      const e = engine('太短');
+      const { id, sealed } = await e.issue(at(0));
+      const track = sealed.track;
+      // 挑一个「这两百毫秒里指针都不在区里」的时刻：已经过了 150 毫秒的「刚出题」线，但不到 300 毫秒。
+      let start = 400;
+      for (let t = 400; t < 4000; t += 50) {
+        if ([0, 50, 100, 150, 200].every((d) => !holdInZone(track, holdPointerAt(track, T + t + d)))) {
+          start = t;
+          break;
+        }
+      }
+      const armed = await e.verify(id, sealed.step, 'down', { at: T + start }, at(start));
+      const out = await e.verify(armedIdOf(armed), sealed.step, 'up', { at: T + start + 200, down: T + start }, at(start + 200));
+      assert.equal(out.result.error, 'wrong-answer');
+      assert.ok(signalOf(out).includes('hold.short'), `应记按住太短：${signalOf(out)}`);
+    }
+    // ⑥ 整条链过期（20 秒）：不算失败，换一道题。
+    {
+      const e = engine('过期');
+      const { id, sealed } = await e.issue(at(0));
+      const armed = await e.verify(id, sealed.step, 'down', { at: T + 400 }, at(400));
+      const out = await e.verify(armedIdOf(armed), sealed.step, 'up', { at: T + 20_500, down: T + 400 }, at(20_500));
+      assert.equal(out.result.error, 'expired');
+      const counters = await ctx.db.query<{ n: number }>('SELECT COALESCE(SUM(count), 0)::int AS n FROM rate_counters WHERE site_id = $1 AND key = $2', [site.site.id, `fail:${(e.visitor.ip ?? '')}`]);
+      assert.equal(Number(counters.rows[0]?.n ?? 0), 0, '过期不算失败');
+    }
+    // ⑦ 看到的是 1 秒前的画面：按服务端的到达时刻算，松手时指针已经离开高亮区 1 秒。
+    {
+      const e = engine('晚一秒');
+      const { id, sealed } = await e.issue(at(0));
+      const armed = await e.verify(id, sealed.step, 'down', { at: T + 400 }, at(400));
+      const armedId = armedIdOf(armed);
+      const armedSealed = openPuzzle(armedId, rt.puzzleKey);
+      if (!armedSealed || armedSealed.k !== 'hold') throw new Error('应为蓄力题');
+      const entry = holdNextEntry(armedSealed.track, armedSealed.iat + 20);
+      assert.ok(entry, '十几秒内总该再进一次高亮区');
+      // 它「看到进区」后 1 秒才把松手送到：到达时刻 = 进区 + 1000。
+      const out = await e.verify(armedId, sealed.step, 'up', { at: entry!.enter + 1000, down: T + 400 }, new Date(entry!.enter + 1000));
+      assert.equal(out.result.success, false);
+      assert.ok(signalOf(out).includes('hold.miss'), `应记「窗口里没进过高亮区」：${signalOf(out)}`);
+      // 反过来，进区 120 毫秒后松手就过——同一套参数，差别只在到达时刻。
+      const ok = engine('晚一秒-对照');
+      const issue2 = await ok.issue(at(0));
+      const armed2 = await ok.verify(issue2.id, issue2.sealed.step, 'down', { at: T + 400 }, at(400));
+      const armedId2 = armedIdOf(armed2);
+      const sealed2 = openPuzzle(armedId2, rt.puzzleKey);
+      if (!sealed2 || sealed2.k !== 'hold') throw new Error('应为蓄力题');
+      const entry2 = holdNextEntry(sealed2.track, sealed2.iat + 20);
+      const good = await ok.verify(armedId2, issue2.sealed.step, 'up', { at: entry2!.enter + 120, down: T + 400 }, new Date(entry2!.enter + 120));
+      assert.equal(good.result.success, false, '第一轮过了但不是整题通过');
+      assert.equal(good.result.next?.hold?.step, 2, '第一轮通过是「接着做」，不是失败');
+      assert.equal(good.result.next?.hold?.phase, 'ready');
+      assert.equal(good.result.error, undefined);
+    }
+  });
+
+  it('自动出题三种都有，比例接近 4:4:2；站点关掉蓄力题就只剩滑块和点字', async () => {    const rt = await ctx.app.shield.store.bySiteKey(siteKey());
+    if (!rt) throw new Error('站点没了');
+    const visitor = visitorFromRequest({ headers: visitorHeaders(IP) as HeaderMap, method: 'POST', url: '/shield/api/v1/captcha/challenge', socketAddress: '127.0.0.1', trustedHops: 0 });
+    // 直接取出题函数，绕开「每分钟取题数」的限速；HTTP 那头另有用例覆盖。
+    const draw = (times: number): Record<string, number> => {
+      const counts: Record<string, number> = { slider: 0, 'click-text': 0, hold: 0 };
+      for (let i = 0; i < times; i += 1) {
+        const made = issueInteractive(rt, ctx.app.shield.deps, visitor, new Date());
+        assert.ok(made, '应该总出得来一道题');
+        counts[made!.challenge.kind] = (counts[made!.challenge.kind] ?? 0) + 1;
+      }
+      return counts;
+    };
+    const N = 400;
+    const counts = draw(N);
+    const share = (kind: string): number => (counts[kind] ?? 0) / N;
+    console.log(`      auto 出 ${N} 道：滑块 ${counts.slider}、点字 ${counts['click-text']}、蓄力 ${counts.hold}`);
+    assert.ok(share('hold') > 0.12 && share('hold') < 0.28, `蓄力题应占两成左右，实际 ${(share('hold') * 100).toFixed(0)}%`);
+    assert.ok(share('slider') > 0.3 && share('slider') < 0.5, `滑块应占四成左右，实际 ${(share('slider') * 100).toFixed(0)}%`);
+    assert.ok(share('click-text') > 0.3 && share('click-text') < 0.5, `点字应占四成左右，实际 ${(share('click-text') * 100).toFixed(0)}%`);
+    // 显式要蓄力题：给的就是蓄力题，题面带着这一轮的参数。
+    const hold = body<{ kind: string; hold?: { step: number; rounds: number; phase: string; track: { track: number; zoneWidth: number } } }>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'hold' }));
+    assert.equal(hold.kind, 'hold');
+    assert.deepEqual([hold.hold?.step, hold.hold?.rounds, hold.hold?.phase], [1, 3, 'ready']);
+    assert.equal(hold.hold?.track.zoneWidth, 48, '高亮区 48 像素宽');
+    // 站长把蓄力题关掉之后：auto 和显式要它都回落到别的题型。
+    rt.policy.challenge.allowHold = false;
+    try {
+      assert.equal(draw(40).hold, 0, '关掉之后 auto 不再出蓄力题');
+      assert.notEqual(body<{ kind: string }>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'hold' })).kind, 'hold', '显式要它也不给（回落到滑块或点字）');
+    } finally {
+      rt.policy.challenge.allowHold = true;
+    }
   });
 
   it('连错三次后不再给题，这个访客被拦 10 分钟，别的访客不受影响', async () => {
@@ -968,7 +1242,7 @@ describe('防护盾', () => {
       if (!sealed || sealed.k !== 'click') throw new Error('应为点字题');
       // 真人手滑点错了：顺序反了，但点法是像人的。三次都错才拦。
       const r = body<{ success: boolean; error?: string; retryAfterSec?: number }>(
-        await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId: c.challengeId, answer: { points: sealed.targets.map((t) => [t.x + t.w / 2, t.y + t.h / 2]).reverse() }, env: CLEAN_ENV, behavior: BEHAVIOR, ...humanClickTrail(sealed.targets) }, headers),
+        await postVerify({ sitekey: siteKey(), challengeId: c.challengeId, answer: { points: sealed.targets.map((t) => [t.x + t.w / 2, t.y + t.h / 2]).reverse() }, env: CLEAN_ENV, behavior: BEHAVIOR, ...humanClickTrail(sealed.targets) }, headers),
       );
       assert.equal(r.success, false);
       if (i < 2) {
@@ -999,7 +1273,7 @@ describe('防护盾', () => {
     if (!rt) throw new Error('站点没了');
     const take = async (): Promise<string> => body<{ challengeId: string }>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'click-text' }, headers)).challengeId;
     const verify = async (challengeId: string, answer: unknown, extra: Record<string, unknown> = {}): Promise<boolean> =>
-      body<{ success: boolean }>(await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId, answer, env: CLEAN_ENV, behavior: BEHAVIOR, ...extra }, headers)).success;
+      body<{ success: boolean }>(await postVerify({ sitekey: siteKey(), challengeId, answer, env: CLEAN_ENV, behavior: BEHAVIOR, ...extra }, headers)).success;
     const targets = (challengeId: string): ClickGlyphBox[] => {
       const sealed = openPuzzle(challengeId, rt.puzzleKey);
       if (!sealed || sealed.k !== 'click' || !Array.isArray(sealed.targets)) throw new Error('应为点字题');
@@ -1030,7 +1304,7 @@ describe('防护盾', () => {
     const c = body<{ challengeId: string }>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'slider' }));
     const sealed = openPuzzle(c.challengeId, rt.puzzleKey);
     if (!sealed || sealed.k !== 'slider') throw new Error();
-    const verified = body<{ token: string }>(await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId: c.challengeId, answer: sealed.x, trail: trailTo(sealed.x), env: CLEAN_ENV, behavior: BEHAVIOR, touch: false }));
+    const verified = body<{ token: string }>(await postVerify({ sitekey: siteKey(), challengeId: c.challengeId, answer: sealed.x, trail: trailTo(sealed.x), env: CLEAN_ENV, behavior: BEHAVIOR, touch: false }));
     const tokenValue = verified.token;
     assert.equal(verifyToken({ token: tokenValue, secret, type: 'captcha', siteKey: siteKey(), ipPrefix: '203.0.113.0/24', uaHash: undefined }).ok, true, '也能离线校验');
     const check = async (payload: Record<string, unknown>) => body<SiteverifyResult>(await post('/shield/api/v1/captcha/siteverify', payload, BACKEND));

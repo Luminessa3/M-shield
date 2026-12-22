@@ -82,7 +82,85 @@ export const ClickTextPuzzleSchema = Type.Object(
 );
 export type ClickTextPuzzle = Static<typeof ClickTextPuzzleSchema>;
 
-export const CaptchaKindSchema = Type.Union([Type.Literal('slider'), Type.Literal('click-text')]);
+/**
+ * 蓄力题（S3）的指针运动参数。指针在轨道上往返，位置是「服务端时间」的函数：
+ * 两端用同一个公式算（服务端判、客户端画），所以参数放在协议里。
+ * 速度 = base + amp × (0.6·sin(2πt/t1 + phase1) + 0.4·sin(2πt/t2 + phase2))，单位像素每秒；
+ * 两项的权重加起来是 1，所以速度一定落在 base ± amp 之间（生成时取 base 170、amp 50，即 120–220）。
+ */
+export const HoldSpeedSchema = Type.Object(
+  {
+    base: Type.Number(),
+    amp: Type.Number(),
+    /** 两路速度波动的周期（毫秒）与相位。 */
+    t1: Type.Number({ minimum: 1 }),
+    t2: Type.Number({ minimum: 1 }),
+    phase1: Type.Number(),
+    phase2: Type.Number(),
+  },
+  { additionalProperties: false },
+);
+export type HoldSpeed = Static<typeof HoldSpeedSchema>;
+
+/** 一条轨道：长度、高亮区、以及指针的运动参数（可见部分；答案只在服务端）。 */
+export const HoldTrackSchema = Type.Object(
+  {
+    /** 轨道长度，逻辑像素。指针的位置在 [0, track] 之间往返。 */
+    track: Type.Integer({ minimum: 1 }),
+    /** 高亮区的左边缘和宽度。 */
+    zoneFrom: Type.Integer({ minimum: 0 }),
+    zoneWidth: Type.Integer({ minimum: 1 }),
+    /** ref（服务端毫秒）这一刻指针在 origin，朝 dir 走。 */
+    ref: Type.Number(),
+    origin: Type.Number(),
+    dir: Type.Union([Type.Literal(1), Type.Literal(-1)]),
+    speed: HoldSpeedSchema,
+  },
+  { additionalProperties: false },
+);
+export type HoldTrack = Static<typeof HoldTrackSchema>;
+
+/**
+ * 蓄力题的题面。一轮里有两个阶段：ready（等按下）和 armed（按下已经由服务端记下，等松开）。
+ * 按下、松开各上报一次（见 HoldEventSchema），服务端只用自己的到达时刻判。
+ */
+export const HoldPuzzleSchema = Type.Object(
+  {
+    /** 这一轮的编号。按下和松开两个阶段相同，客户端靠它认出「还是这一轮」，不要把动画和按住状态从头再来。 */
+    roundId: Type.String({ minLength: 4, maxLength: 64 }),
+    /** 第几轮（从 1 开始）和一共几轮。 */
+    step: Type.Integer({ minimum: 1 }),
+    rounds: Type.Integer({ minimum: 1 }),
+    phase: Type.Union([Type.Literal('ready'), Type.Literal('armed')]),
+    /** 出题时刻（服务端毫秒）。客户端据此估计和服务端的时差，只影响画面，不影响判定。 */
+    serverNow: Type.Integer(),
+    track: HoldTrackSchema,
+    /** 服务端接受多宽的松手窗口（毫秒）：松手前这么久之内指针到过高亮区就算对。 */
+    windowMs: Type.Integer({ minimum: 1 }),
+    /** 一轮最少要按住多久（毫秒）。太短的一按一松不算「按住」。 */
+    minHoldMs: Type.Integer({ minimum: 0 }),
+  },
+  { additionalProperties: false },
+);
+export type HoldPuzzle = Static<typeof HoldPuzzleSchema>;
+
+/**
+ * 蓄力题的一次上报：按下、松开各一条。seq 严格递增（按下 1、松开 2），step 是第几轮。
+ * at 是客户端估计的「这件事发生在服务端时间轴上的哪一刻」，down 是松开时对按下时刻的估计。
+ * 这两个时间只做一致性核对（不早于出题、不晚于到达），通过与否只看服务端的到达时刻。
+ */
+export const HoldEventSchema = Type.Object(
+  {
+    step: Type.Integer({ minimum: 1 }),
+    seq: Type.Integer({ minimum: 1 }),
+    at: Type.Integer(),
+    down: Type.Optional(Type.Integer()),
+  },
+  { additionalProperties: false },
+);
+export type HoldEvent = Static<typeof HoldEventSchema>;
+
+export const CaptchaKindSchema = Type.Union([Type.Literal('slider'), Type.Literal('click-text'), Type.Literal('hold')]);
 export type CaptchaKind = Static<typeof CaptchaKindSchema>;
 
 export const ChallengeKindParam = Type.Union([Type.Literal('auto'), CaptchaKindSchema]);
@@ -95,6 +173,7 @@ export const CaptchaChallengeSchema = Type.Object(
     kind: CaptchaKindSchema,
     slider: Type.Optional(SliderPuzzleSchema),
     clickText: Type.Optional(ClickTextPuzzleSchema),
+    hold: Type.Optional(HoldPuzzleSchema),
   },
   { additionalProperties: false },
 );
@@ -104,7 +183,7 @@ export type CaptchaChallenge = Static<typeof CaptchaChallengeSchema>;
 export const CaptchaChallengeBody = Type.Object(
   {
     sitekey: SiteKey,
-    /** auto：按站点策略；也可以指定 slider 或 click-text。 */
+    /** auto：按站点策略；也可以指定 slider、click-text 或 hold。 */
     kind: Type.Optional(ChallengeKindParam),
     env: Type.Optional(Type.Unknown()),
   },
@@ -129,6 +208,8 @@ export const CaptchaVerifyBody = Type.Object(
     touch: Type.Optional(Type.Boolean()),
     /** 是用键盘完成的（滑块用方向键移、点字用方向键选、回车落点）。这时轨迹查不了。 */
     keyboard: Type.Optional(Type.Boolean()),
+    /** 蓄力题：这一次上报的是按下还是松开，以及客户端对时估计（只做一致性核对）。 */
+    hold: Type.Optional(HoldEventSchema),
   },
   { additionalProperties: false },
 );
@@ -152,6 +233,11 @@ export const CaptchaVerifyResultSchema = Type.Object(
     error: Type.Optional(CaptchaErrorCodeSchema),
     /** 没通过时给下一道题，客户端直接换题重做。 */
     retry: Type.Optional(CaptchaChallengeSchema),
+    /**
+     * 这道题还没做完（多步题，比如蓄力题的第 1、2 轮通过了）：带着下一阶段接着做，不算失败。
+     * 和 retry 的区别是它不影响尝试次数，界面也不该提示「没通过」。
+     */
+    next: Type.Optional(CaptchaChallengeSchema),
     /** 还剩几次机会。 */
     attemptsLeft: Type.Optional(Type.Integer()),
     /** 被拒绝或限速时：多少秒之后可以再来。界面据此显示倒计时。 */
@@ -248,6 +334,8 @@ export const ShieldVerifyBody = Type.Object(
     /** 滑块是用鼠标还是手指拖的；点字是用鼠标还是手指点的。 */
     touch: Type.Optional(Type.Boolean()),
     keyboard: Type.Optional(Type.Boolean()),
+    /** 蓄力题：这一次上报的是按下还是松开，以及客户端对时估计（只做一致性核对）。 */
+    hold: Type.Optional(HoldEventSchema),
     env: Type.Optional(Type.Unknown()),
     behavior: Type.Optional(Type.Unknown()),
   },

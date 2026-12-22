@@ -96,8 +96,10 @@ export async function countAccountSites(db: Queryable, accountId: string): Promi
   return Number(rows[0]?.n ?? 0);
 }
 
-/** 账号下还没删除的站点数到了上限就抛 403。删掉的站点不占名额。 */
+/** 账号下还没删除的站点数到了上限就抛 403。删掉的站点不占名额。系统管理员不设上限（他本来就能给自己建任意多）。 */
 export async function assertSiteLimit(db: Queryable, accountId: string, userId: string): Promise<void> {
+  const { rows } = await db.query<{ system_role: string | null }>('SELECT system_role FROM users WHERE id = $1', [userId]);
+  if (rows[0]?.system_role === 'admin') return;
   const limit = await effectiveSiteLimit(db, userId);
   const count = await countAccountSites(db, accountId);
   if (count >= limit) throw new AppError(403, 'SITE_LIMIT_REACHED', `站点数量已达上限（${limit} 个）。如需更多站点，请联系管理员。`, { limit, count });

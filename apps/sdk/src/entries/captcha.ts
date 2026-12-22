@@ -1,9 +1,9 @@
-import type { CaptchaChallenge, CaptchaVerifyResult } from '@mshield/protocol';
+import type { CaptchaChallenge, CaptchaKind, CaptchaVerifyResult } from '@mshield/protocol';
 import { ApiError, apiBaseFromScript, apiPost } from '../common/api';
 import { BehaviorTracker } from '../common/behavior';
 import { h, injectStyles } from '../common/dom';
 import { collectEnv } from '../common/env';
-import { isPuzzleCancelled, renderClickText, renderSlider, type PuzzleAnswer } from '../common/puzzle';
+import { isPuzzleCancelled, renderClickText, renderHold, renderSlider, type PuzzleAnswer } from '../common/puzzle';
 
 /**
  * 人机验证组件。接入方式和同类产品一样：
@@ -149,9 +149,21 @@ function build(el: HTMLElement, options: WidgetOptions & { sitekey: string }): W
   return widget;
 }
 
-async function fetchChallenge(widget: Widget): Promise<CaptchaChallenge> {
+async function fetchChallenge(widget: Widget, kind?: CaptchaKind): Promise<CaptchaChallenge> {
   const env = await collectEnv();
-  return apiPost<CaptchaChallenge>(`${api}/captcha/challenge`, { sitekey: widget.options.sitekey, kind: widget.options.kind, env });
+  return apiPost<CaptchaChallenge>(`${api}/captcha/challenge`, { sitekey: widget.options.sitekey, kind: kind ?? widget.options.kind, env });
+}
+
+/**
+ * 访客开了「减少动态效果」（前庭功能敏感的人会开）：蓄力题的指针一直在动，不适合他们。
+ * 这里直接向服务端要一道点字题，而不是让他们硬着头皮做。只换一次，换不到就照原样做。
+ */
+function prefersReducedMotion(): boolean {
+  try {
+    return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
+  } catch {
+    return false;
+  }
 }
 
 async function submit(widget: Widget, challenge: CaptchaChallenge, answer: PuzzleAnswer): Promise<CaptchaVerifyResult> {
@@ -165,6 +177,8 @@ async function submit(widget: Widget, challenge: CaptchaChallenge, answer: Puzzl
     ...(answer.clicks && answer.clicks.length > 0 ? { clicks: answer.clicks, readyAt: answer.readyAt } : {}),
     touch: answer.keyboard === true || answer.touch === true,
     keyboard: answer.keyboard === true ? true : undefined,
+    // 蓄力题：这一次是按下还是松开，以及客户端对时估计（服务端只用来做一致性核对）。
+    ...(answer.hold ? { hold: answer.hold } : {}),
     env,
     behavior: widget.tracker.report(),
   });
@@ -184,14 +198,28 @@ async function verify(widget: Widget): Promise<void> {
   widget.pop.style.display = 'none';
   try {
     let next: CaptchaChallenge | null = null;
+    /** 取题往返的一半，给蓄力题估计服务端时间用。 */
+    let latency = 0;
+    let downgraded = false;
     for (let wrong = 0; wrong < 5 && !stale(); ) {
       // ---- 取题（或者用服务端上一轮给的那道） ----
       if (!next) {
         widget.pop.replaceChildren();
         widget.pop.style.display = 'none';
         render(widget, 'running');
+        const askedAt = performance.now();
         next = await fetchChallenge(widget);
+        latency = Math.round((performance.now() - askedAt) / 2);
         if (stale()) return;
+        // 访客开了「减少动态效果」：蓄力题的指针一直在动，换一道点字题。只换这一次，换不到就照原样做。
+        if (next.kind === 'hold' && !downgraded && prefersReducedMotion()) {
+          downgraded = true;
+          const askedAgainAt = performance.now();
+          const calm = await fetchChallenge(widget, 'click-text');
+          latency = Math.round((performance.now() - askedAgainAt) / 2);
+          if (stale()) return;
+          next = calm;
+        }
       }
       const challenge: CaptchaChallenge = next;
       next = null;
@@ -206,15 +234,17 @@ async function verify(widget: Widget): Promise<void> {
       // 「换一题」= 中止当前这道题（题目还在加载图片时也可以），然后回到循环开头重新取题。不计入失败次数。
       refresh.onclick = (): void => abort.abort();
       // 点字题的标题和「换一题」在这一行；题目自己不再画标题（headless），「撤销」在题面下方。
-      const head = h('div', { class: 'ms-pop-head' }, h('b', {}, challenge.kind === 'slider' ? '拖动滑块完成拼图' : '点字验证'), refresh);
+      const head = h('div', { class: 'ms-pop-head' }, h('b', {}, challenge.kind === 'slider' ? '拖动滑块完成拼图' : challenge.kind === 'hold' ? '按住按钮，指针进入高亮区时松手' : '点字验证'), refresh);
       const box = h('div');
       inner.append(head, box);
       const renderPuzzle: Promise<PuzzleAnswer> =
         challenge.kind === 'slider' && challenge.slider
-          ? renderSlider(box, challenge.slider, origin, { signal: abort.signal })
+          ? renderSlider(box, challenge.slider, origin, { signal: abort.signal, latencyMs: latency })
           : challenge.kind === 'click-text' && challenge.clickText
             ? renderClickText(box, challenge.clickText, origin, { signal: abort.signal, headless: true })
-            : Promise.reject(new Error('题目类型不支持'));
+            : challenge.kind === 'hold' && challenge.hold
+              ? renderHold(box, challenge.hold, { signal: abort.signal, latencyMs: latency })
+              : Promise.reject(new Error('题目类型不支持'));
       let answer: PuzzleAnswer;
       try {
         answer = await renderPuzzle;
@@ -232,6 +262,11 @@ async function verify(widget: Widget): Promise<void> {
       if (result.success && result.token) {
         accept(widget, result.token, result.expiresAt);
         return;
+      }
+      if (result.next) {
+        // 多步题还没做完（蓄力题的下一阶段或下一轮）：接着出示，不算失败、也不抖。
+        next = result.next;
+        continue;
       }
       if (result.retry) {
         wrong += 1;

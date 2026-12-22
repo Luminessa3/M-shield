@@ -1,6 +1,7 @@
 import { loadConfig } from './config';
 import { buildServer } from './server';
 import { cleanupEvents, cleanupRollups } from './modules/events';
+import { cleanupClickTrailSamples } from './modules/clickTrailStats';
 import { cleanupEmailCodes } from './modules/emailCodes';
 import { cleanupChallenges, cleanupRates } from './shield/rate';
 
@@ -54,6 +55,9 @@ async function main(): Promise<void> {
           await cleanupChallenges(app.db);
           // 过期的邮箱验证码也顺手清掉。
           await cleanupEmailCodes(app.db);
+          // 轨迹采样只留 90 天（它是校准阈值的参考数据，不需要长期保存）。
+          const trailSamples = await cleanupClickTrailSamples(app.db, 90);
+          if (trailSamples > 0) app.log.info({ trailSamples }, '已清理过期的轨迹采样');
           // 原始事件按保留期和每个站点的上限清理，分钟聚合按保留期清理。删了东西就记一笔，方便对照存储用量。
           const events = await cleanupEvents(app.db, { retentionDays: config.events.retentionDays, maxPerSite: config.events.maxPerSite });
           const rollups = await cleanupRollups(app.db, config.events.rollupRetentionDays);

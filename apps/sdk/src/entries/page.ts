@@ -4,7 +4,7 @@ import { apiBaseFromScript } from '../common/api';
 import { BehaviorTracker } from '../common/behavior';
 import { h, injectStyles } from '../common/dom';
 import { runShieldFlow, type FlowHandlers, type FlowResult } from '../common/flow';
-import { renderClickText, renderSlider } from '../common/puzzle';
+import { renderClickText, renderHold, renderSlider } from '../common/puzzle';
 import { noteReload } from '../common/reload';
 
 /**
@@ -75,11 +75,11 @@ function makeHandlers(cfg: PageConfig, tracker: BehaviorTracker): FlowHandlers {
       const host = $('ms-puzzle');
       if (host) host.hidden = true;
     },
-    puzzle: async (challenge: CaptchaChallenge, retry) => {
+    puzzle: async (challenge: CaptchaChallenge, retry, latencyMs) => {
       setStatus(null);
       const host = puzzleHost();
       host.replaceChildren();
-      if (retry) {
+      if (retry && challenge.kind !== 'hold') {
         const tip = h('div', { class: 'ms-hint', style: 'color:#b45309;margin:0 0 8px' }, challenge.kind === 'slider' ? '没有对准，再试一次。' : '没有点对，再试一次。');
         host.append(tip);
       }
@@ -89,6 +89,7 @@ function makeHandlers(cfg: PageConfig, tracker: BehaviorTracker): FlowHandlers {
       try {
         if (challenge.kind === 'slider' && challenge.slider) return await renderSlider(box, challenge.slider, origin);
         if (challenge.kind === 'click-text' && challenge.clickText) return await renderClickText(box, challenge.clickText, origin);
+        if (challenge.kind === 'hold' && challenge.hold) return await renderHold(box, challenge.hold, { latencyMs });
       } catch {
         throw new Error('题目显示失败，请刷新页面重试。');
       }

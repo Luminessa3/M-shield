@@ -4,7 +4,8 @@ import type { LightMyRequestResponse } from 'fastify';
 import type { SessionDto } from '@mshield/protocol';
 import { EMAIL_SEND_TIMEOUT_MS, EmailSendError, MemoryMailer, codeEmail, createEmailThingMailer, type EmailMessage, type FetchLike } from '../src/modules/email';
 import { createUserWithAccount } from '../src/modules/auth';
-import { anon, api, auditRows, body, codeFromMail, createTestContext, errorCode, platformSettings, setPlatformSettings, TEST_EMAIL, type TestContext } from './helpers';
+import { openPuzzle } from '../src/shield/puzzles';
+import { anon, api, auditRows, body, codeFromMail, createSite, createTestContext, errorCode, platformSettings, setPlatformSettings, TEST_EMAIL, type TestContext } from './helpers';
 
 const PASSWORD = 'a-good-passphrase';
 
@@ -658,3 +659,84 @@ describe('EmailThing 发信适配器', () => {
     assert.equal(mailer.failWith, null);
   });
 });
+
+describe('控制台保护自己：登录失败几次之后要过人机验证', () => {
+  let ctx: TestContext;
+  before(async () => {
+    ctx = await createTestContext({ email: TEST_EMAIL });
+  });
+  after(async () => {
+    await ctx.close();
+  });
+
+  const ENV = {
+    ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0',
+    platform: 'Win32', languages: ['zh-CN'], plugins: 5, chrome: true, webdriver: false, cdp: false, screen: [1920, 1080], inner: [1900, 900], dpr: 1, touch: 0,
+    webglRenderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)', uaData: { platform: 'Windows', mobile: false }, worker: true, cookieEnabled: true,
+  };
+  const KEYBOARD_BEHAVIOR = { mouse: 0, key: 5, touch: 0, scroll: 0, durationMs: 1500, visible: true, regular: false };
+  /** 失败计数按「访客 IP + 邮箱」记，所以这里所有请求都用同一个 IP（anon 默认每次换 IP）。 */
+  const IP = '203.0.113.240';
+
+  /** 解一道滑块题拿一个真的表单凭证。测试里知道答案，用键盘方式完成（不用造鼠标轨迹）。 */
+  async function solveCaptcha(siteKey: string): Promise<string> {
+    const issued = body<{ challengeId: string }>(await anon(ctx, 'POST', '/shield/api/v1/captcha/challenge', { sitekey: siteKey, kind: 'slider', env: ENV }, IP));
+    // 出题后 150 毫秒内就交卷会被当成「没有渲染直接答」直接拒（S7 的到达过早检查）。等一会儿再交。
+    await new Promise((r) => setTimeout(r, 220));
+    const rt = await ctx.app.shield.store.bySiteKey(siteKey);
+    const sealed = openPuzzle(issued.challengeId, rt!.puzzleKey);
+    if (!sealed || sealed.k !== 'slider') throw new Error('应为滑块题');
+    const verified = body<{ success: boolean; token?: string }>(
+      await anon(ctx, 'POST', '/shield/api/v1/captcha/verify', { sitekey: siteKey, challengeId: issued.challengeId, answer: sealed.x, keyboard: true, env: ENV, behavior: KEYBOARD_BEHAVIOR }, IP),
+    );
+    if (!verified.success || !verified.token) throw new Error(`没有拿到凭证：${JSON.stringify(verified)}`);
+    return verified.token;
+  }
+
+  it('失败到门槛后才要验证；凭证按站点密钥验签、只能用一次；登录成功后失败计数清零', async () => {
+    const site = await createSite(ctx, ctx.a, { name: '控制台自身', slug: 'self-captcha', hostnames: ['console.test'] });
+    const siteKey = site.site.siteKey;
+    process.env.MESHIELD_SELF_CAPTCHA_SITEKEY = siteKey;
+    try {
+      const login = (payload: Record<string, unknown>) => anon(ctx, 'POST', '/api/v1/auth/login', payload, IP);
+      // 前两次：普通的「邮箱或密码不对」。
+      for (let i = 0; i < 2; i += 1) {
+        const res = await login({ email: ctx.a.email, password: 'wrong-password' });
+        assert.equal(res.statusCode, 401);
+        assert.equal(errorCode(res), 'LOGIN_FAILED');
+      }
+      // 第三次失败：直接告诉客户端「要验证了」，登录页据此把组件亮出来。
+      const third = await login({ email: ctx.a.email, password: 'wrong-password' });
+      assert.equal(third.statusCode, 403);
+      assert.equal(errorCode(third), 'CAPTCHA_REQUIRED');
+      // 这时候密码对也不行：没带凭证、凭证是假的，都过不去。
+      assert.equal(errorCode(await login({ email: ctx.a.email, password: ctx.a.password })), 'CAPTCHA_REQUIRED');
+      assert.equal(errorCode(await login({ email: ctx.a.email, password: ctx.a.password, captcha: 'x'.repeat(60) })), 'CAPTCHA_INVALID');
+      // 拿真的凭证就能登录。
+      const token = await solveCaptcha(siteKey);
+      const ok = await login({ email: ctx.a.email, password: ctx.a.password, captcha: token });
+      assert.equal(ok.statusCode, 200, ok.body);
+      // 成功之后失败计数清零：再错一次只是 401。
+      const afterOk = await login({ email: ctx.a.email, password: 'wrong-password' });
+      assert.equal(afterOk.statusCode, 401);
+      assert.equal(errorCode(afterOk), 'LOGIN_FAILED');
+      // 重新攒到门槛，再用刚才那个凭证：同一个凭证不能用两次。
+      await login({ email: ctx.a.email, password: 'wrong-password' });
+      await login({ email: ctx.a.email, password: 'wrong-password' });
+      const replay = await login({ email: ctx.a.email, password: ctx.a.password, captcha: token });
+      assert.equal(replay.statusCode, 403);
+      assert.equal(errorCode(replay), 'CAPTCHA_INVALID');
+      // 换一个新的凭证可以登录；别的站点签发的凭证不行（按这个站点的密钥验签）。
+      const other = await createSite(ctx, ctx.a, { name: '别的站点', slug: 'self-captcha-other', hostnames: ['other.test'] });
+      const foreign = await solveCaptcha(other.site.siteKey);
+      assert.equal(errorCode(await login({ email: ctx.a.email, password: ctx.a.password, captcha: foreign })), 'CAPTCHA_INVALID');
+      assert.equal((await login({ email: ctx.a.email, password: ctx.a.password, captcha: await solveCaptcha(siteKey) })).statusCode, 200);
+    } finally {
+      delete process.env.MESHIELD_SELF_CAPTCHA_SITEKEY;
+    }
+  });
+
+  it('没配置 siteKey 时不用验证（默认行为不变）', async () => {
+    const res = await anon(ctx, 'POST', '/api/v1/auth/login', { email: ctx.a.email, password: ctx.a.password });
+    assert.equal(res.statusCode, 200, res.body);
+  });});

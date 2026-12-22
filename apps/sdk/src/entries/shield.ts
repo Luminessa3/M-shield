@@ -4,7 +4,7 @@ import { apiBaseFromScript } from '../common/api';
 import { BehaviorTracker } from '../common/behavior';
 import { h, injectStyles } from '../common/dom';
 import { runShieldFlow, type FlowHandlers, type FlowResult } from '../common/flow';
-import { renderClickText, renderSlider } from '../common/puzzle';
+import { renderClickText, renderHold, renderSlider } from '../common/puzzle';
 import { noteReload } from '../common/reload';
 import type { MShieldSdk } from '../global';
 
@@ -139,7 +139,7 @@ function makeHandlers(opts: Options, tracker: BehaviorTracker, title: string): F
       const old = el.querySelector('.ms-puzzle');
       if (old) old.remove();
     },
-    puzzle: async (challenge: CaptchaChallenge, retry) => {
+    puzzle: async (challenge: CaptchaChallenge, retry, latencyMs) => {
       const el = ensureHost();
       const statusRow = el.querySelector('.ms-status');
       if (statusRow) statusRow.remove();
@@ -149,12 +149,14 @@ function makeHandlers(opts: Options, tracker: BehaviorTracker, title: string): F
         el.append(box);
       }
       box.replaceChildren();
-      if (retry) box.append(h('div', { class: 'ms-hint', style: 'color:#b45309;margin:0 0 8px;text-align:left' }, challenge.kind === 'slider' ? '没有对准，再试一次。' : '没有点对，再试一次。'));
+      // 蓄力题自己画「第几轮」的提示；滑块、点字没过时给一句「再试一次」。
+      if (retry && challenge.kind !== 'hold') box.append(h('div', { class: 'ms-hint', style: 'color:#b45309;margin:0 0 8px;text-align:left' }, challenge.kind === 'slider' ? '没有对准，再试一次。' : '没有点对，再试一次。'));
       const inner = h('div');
       box.append(inner);
       const origin = new URL(opts.api, location.href).origin;
       if (challenge.kind === 'slider' && challenge.slider) return renderSlider(inner, challenge.slider, origin);
       if (challenge.kind === 'click-text' && challenge.clickText) return renderClickText(inner, challenge.clickText, origin);
+      if (challenge.kind === 'hold' && challenge.hold) return renderHold(inner, challenge.hold, { latencyMs });
       throw new Error('题目类型不支持。');
     },
   };

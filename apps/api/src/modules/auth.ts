@@ -17,6 +17,8 @@ export interface UserRow {
   role: UserRole;
   created_at: Date;
   system_role: SystemRole;
+  /** 头像：预设 emoji（preset:🐱）或小的图片 data URL。没设为 null。 */
+  avatar: string | null;
   /** 被系统管理员停用的时间。null 表示正常。 */
   disabled_at: Date | null;
   /** 最多能建几个站点。null 表示用平台默认值。 */
@@ -56,6 +58,7 @@ interface SessionRow {
   disabled_at: Date | null;
   site_limit: number | null;
   last_login_at: Date | null;
+  avatar: string | null;
   account_name: string;
   account_created_at: Date;
 }
@@ -127,6 +130,7 @@ export async function createUserWithAccount(db: Db, input: NewUserInput): Promis
           disabled_at: null,
           site_limit: input.siteLimit ?? null,
           last_login_at: null,
+          avatar: null,
         },
         account: { id: accountId, name, created_at: createdAt },
       };
@@ -170,6 +174,7 @@ export async function addUserToAccount(db: Db, accountId: string, input: Omit<Ne
     disabled_at: null,
     site_limit: input.siteLimit ?? null,
     last_login_at: null,
+    avatar: null,
   };
 }
 
@@ -230,7 +235,7 @@ const LAST_SEEN_REFRESH_MS = 5 * 60_000;
 export async function getSession(db: Queryable, token: string): Promise<AuthContext | null> {
   const { rows } = await db.query<SessionRow>(
     `SELECT s.id AS session_id, s.last_seen_at, u.id, u.account_id, u.email, u.role, u.created_at,
-            u.system_role, u.disabled_at, u.site_limit, u.last_login_at,
+            u.system_role, u.disabled_at, u.site_limit, u.last_login_at, u.avatar,
             a.name AS account_name, a.created_at AS account_created_at
      FROM sessions s
      JOIN users u ON u.id = s.user_id
@@ -258,6 +263,7 @@ export async function getSession(db: Queryable, token: string): Promise<AuthCont
       disabled_at: row.disabled_at,
       site_limit: row.site_limit,
       last_login_at: row.last_login_at,
+      avatar: row.avatar,
     },
     account: { id: row.account_id, name: row.account_name, created_at: row.account_created_at },
   };

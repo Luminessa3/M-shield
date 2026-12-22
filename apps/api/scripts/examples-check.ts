@@ -98,6 +98,8 @@ async function main() {
     const rt = await ctx.app.shield.store.bySiteKey(siteKey);
     const sealed = openPuzzle(issued.challengeId, rt!.puzzleKey);
     assert.ok(sealed && sealed.k === 'click');
+    // 出题后 150 毫秒内就交卷会被当成「没有渲染直接答」拒掉（S7 的到达过早检查）：模拟真人看题的时间。
+    await new Promise((r) => setTimeout(r, 900));
     const verified = JSON.parse((await ctx.app.inject({ method: 'POST', url: '/shield/api/v1/captcha/verify', payload: { sitekey: siteKey, challengeId: issued.challengeId, ...humanClickSubmission(sealed.targets), env: ENV, behavior: BEHAVIOR }, headers })).body);
     assert.equal(verified.success, true, '拿到表单凭证');
     const captcha: string = verified.token;

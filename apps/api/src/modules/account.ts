@@ -88,3 +88,39 @@ export async function deleteOwnAccount(db: Db, auth: AuthContext, confirmEmail: 
     return deleteAccountCascade(tx, auth.account.id);
   });
 }
+
+/**
+ * 头像的校验与规整：
+ *   null / 空串 —— 清除；
+ *   preset:<emoji> —— 用内置的预设头像（不存图片，省空间）；
+ *   data:image/(png|jpeg|webp);base64,… —— 小图片，解码后不超过 150KB。
+ * 别的写法一律拒绝：头像会写进每个会话响应里，不能让它成为存放任意内容的地方。
+ */
+export function normalizeAvatar(raw: string | null): string | null {
+  if (raw === null) return null;
+  const value = raw.trim();
+  if (!value) return null;
+  if (/^preset:\p{Extended_Pictographic}{1,8}$/u.test(value)) return value;
+  const match = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(value);
+  if (!match) throw invalid('头像格式不对：只支持预设头像或 PNG/JPEG/WebP 图片');
+  const bytes = Buffer.from(match[2]!, 'base64');
+  if (bytes.length > 150 * 1024) throw invalid('头像太大了，最大 150KB');
+  if (bytes.length < 32) throw invalid('头像图片是坏的（内容太短）');
+  return value;
+}
+
+/** 改头像。审计里只记类型（预设还是图片），不记内容。 */
+export async function setAvatar(db: Db, auth: AuthContext, raw: string | null): Promise<string | null> {
+  const avatar = normalizeAvatar(raw);
+  await db.transaction(async (tx) => {
+    await tx.query('UPDATE users SET avatar = $2 WHERE id = $1', [auth.user.id, avatar]);
+    await audit(tx, {
+      accountId: auth.account.id,
+      userId: auth.user.id,
+      action: 'account.avatar',
+      target: auth.user.id,
+      meta: { kind: avatar === null ? 'none' : avatar.startsWith('preset:') ? 'preset' : 'image' },
+    });
+  });
+  return avatar;
+}

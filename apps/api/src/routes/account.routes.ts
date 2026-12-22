@@ -1,11 +1,12 @@
 import type { FastifyPluginAsyncTypebox } from '@fastify/type-provider-typebox';
 import type { FastifyInstance } from 'fastify';
 import { Type } from '@sinclair/typebox';
-import { AccountDto, ChangePasswordBody, DeleteAccountBody, LogoutOthersDto, OkDto, SessionItemDto, UpdateAccountBody } from '@mshield/protocol';
+import { AccountDto, ChangePasswordBody, DeleteAccountBody, LogoutOthersDto, OkDto, SessionDto, SessionItemDto, UpdateAccountBody, UpdateAvatarBody } from '@mshield/protocol';
 import { notFound } from '../lib/errors';
-import { changePassword, deleteOwnAccount, listSessionItems, renameAccount } from '../modules/account';
+import { changePassword, deleteOwnAccount, listSessionItems, renameAccount, setAvatar } from '../modules/account';
 import { revokeSessionById, revokeUserSessions } from '../modules/auth';
 import { authOf, clearSessionCookie, requireAuth } from '../plugins/auth';
+import { toSessionDto } from './auth.routes';
 
 /** 登录用户自己管理自己的账号。都要先登录。 */
 
@@ -13,6 +14,13 @@ const SessionParams = Type.Object({ id: Type.String({ minLength: 1, maxLength: 6
 
 export const accountRoutes: FastifyPluginAsyncTypebox = async (app) => {
   app.put('/api/v1/account', { preHandler: requireAuth, schema: { body: UpdateAccountBody, response: { 200: AccountDto } } }, async (req) => renameAccount(app.db, authOf(req), req.body.name));
+
+  // 改头像：返回更新后的会话（控制台直接用它刷新右上角的头像）。
+  app.put('/api/v1/account/avatar', { preHandler: requireAuth, schema: { body: UpdateAvatarBody, response: { 200: SessionDto } } }, async (req) => {
+    const auth = authOf(req);
+    const avatar = await setAvatar(app.db, auth, req.body.avatar);
+    return toSessionDto({ ...auth, user: { ...auth.user, avatar } });
+  });
 
   // 改密码要验当前密码，收紧一点，免得拿着别人的会话坐在这里试密码。
   app.put(

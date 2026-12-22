@@ -18,19 +18,17 @@ import {
   captchaJsRender,
   challengePageHtml,
   clearanceMiddlewareExpress,
-  hostedChallengeUrl,
   offlineVerifyNode,
   offlineVerifyPython,
-  proxyUrl,
   shieldHtml,
   siteverifyNode,
   spaTokenJs,
 } from './setup/snippets';
 
 /**
- * 接入指引：把三种接入方式的地址和代码片段直接给出来，能复制的都做成可复制的。
- * 页签按「嵌入式防护盾 → 人机验证组件 → 整站代理 → 亲自试一试」排：前两种只要把代码放进自己的网页就能用，
- * 整站代理对源站有要求，排在最后。密钥只显示一次：建站或轮换时返回的那一次。
+ * 接入指引：把两种接入方式的地址和代码片段直接给出来，能复制的都做成可复制的。
+ * 页签按「嵌入式防护盾 → 人机验证组件 → 亲自试一试」排：两种都是把代码放进自己的网页就能用。
+ * 密钥只显示一次：建站或轮换时返回的那一次。
  */
 export function SetupPage() {
   const { site } = useOutletContext<SiteOutletContext>();
@@ -42,7 +40,6 @@ export function SetupPage() {
   if (keys.error) return <ErrorState detail={errorMessage(keys.error)} onRetry={() => void keys.refetch()} />;
   const info = integration.data!;
   const keyInfo = keys.data!;
-  const proxied = proxyUrl(info.baseUrl, site.slug);
   // 给「把提示词发给 AI」用的站点信息。只有公开信息，密钥从来不进这里。
   const promptFacts: PromptFacts = {
     siteKey: site.siteKey,
@@ -65,8 +62,6 @@ export function SetupPage() {
           description="关闭时不做任何识别和拦截，防护盾会给任何请求直接发令牌。接入后记得到「策略」页把模式改成「观察」或「防护」。"
         />
       ) : null}
-
-      <AiPromptCard facts={promptFacts} />
 
       <Descriptions size="small" column={{ xs: 1, md: 2 }} bordered styles={{ label: { width: 140 } }}>
         <Descriptions.Item label="站点标识 siteKey">
@@ -97,19 +92,16 @@ export function SetupPage() {
             children: <CaptchaTab site={site} info={info} />,
           },
           {
-            key: 'proxy',
-            label: '整站代理',
-            forceRender: true,
-            children: <ProxyTab site={site} baseUrl={info.baseUrl} proxied={proxied} scriptUrl={info.shieldScript} />,
-          },
-          {
             key: 'try',
             label: '亲自试一试',
             forceRender: true,
-            children: <TryTab site={site} info={info} proxied={proxied} />,
+            children: <TryTab site={site} info={info} />,
           },
         ]}
       />
+
+      {/* 提示词放到页签和代码片段后面：先看到接入方式，再决定要不要让 AI 帮忙。 */}
+      <AiPromptCard facts={promptFacts} />
 
       <Card size="small" title="常见问题">
         <Collapse
@@ -117,77 +109,6 @@ export function SetupPage() {
           size="small"
           items={SETUP_FAQ.map((f) => ({ key: f.q, label: f.q, children: f.a }))}
         />
-      </Card>
-    </Space>
-  );
-}
-
-// ---------- 整站代理 ----------
-
-function ProxyTab({ site, baseUrl, proxied, scriptUrl }: { site: SiteDto; baseUrl: string; proxied: string; scriptUrl: string }) {
-  const navigate = useNavigate();
-  return (
-    <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      {site.origin ? (
-        <Card size="small" title="访问地址">
-          <Typography.Paragraph type="secondary" style={{ marginBottom: 8 }}>
-            让访客通过下面的地址访问你的网站。防护盾先验证访客，通过的请求才会转到源站。
-          </Typography.Paragraph>
-          <Typography.Text copyable code className="mshield-mono" style={{ fontSize: 14 }}>
-            {proxied}
-          </Typography.Text>
-          <Space wrap style={{ marginTop: 12 }}>
-            <Button type="primary" href={proxied} target="_blank" rel="noopener noreferrer">
-              打开受保护的站点
-            </Button>
-            <Button onClick={() => navigate(sitePath(site.id, 'origin'))}>源站设置</Button>
-          </Space>
-        </Card>
-      ) : (
-        // 没配源站时访问地址指向不了任何地方，给出来只会让人点开一个错误页。直接说清楚缺什么、去哪儿配。
-        <Alert
-          type="info"
-          showIcon
-          message="还没有配置源站地址"
-          description="整站代理需要先告诉防护盾你的网站在哪里。配好之后这里会给出访问地址。嵌入式防护盾和人机验证组件不需要源站，现在就能用。"
-          action={
-            <Button size="small" type="primary" onClick={() => navigate(sitePath(site.id, 'origin'))}>
-              去「源站」页配置
-            </Button>
-          }
-        />
-      )}
-
-      <Card size="small" title="接入步骤">
-        <ol style={{ paddingInlineStart: 20, margin: 0, lineHeight: 1.9 }}>
-          <li>
-            在「源站」页填上网站真正的地址。部署在 trae-deploy 上的应用填它的 traesite 地址；自己服务器上的网站填对外的域名。
-          </li>
-          <li>
-            在源站装上签名校验（「源站」页有现成代码）。这样有人绕过防护盾直连源站时，会被源站拒绝。
-          </li>
-          {/* 没配源站时上面没有「访问地址」卡片，不能让人去找一个不存在的东西。 */}
-          <li>{site.origin ? '把上面的访问地址发给访客，或者把它配到你的转发层后面。' : '配好之后这一页最上面会给出访问地址。把它发给访客，或者把它配到你的转发层后面。'}</li>
-          <li>用自己的域名时：把域名解析到你的转发层，转发层把请求转到访问地址，并把原始主机名放在 Host 头里传过来。</li>
-        </ol>
-      </Card>
-
-      <Card size="small" title="要知道的几件事">
-        <ul style={{ paddingInlineStart: 20, margin: 0, lineHeight: 1.9 }}>
-          <li>
-            页面里的资源地址要用<strong>相对路径</strong>（<span className="mshield-mono">style.css</span>、<span className="mshield-mono">./app.js</span>）。写成以 <span className="mshield-mono">/</span> 开头的根相对路径会指到防护盾自己的根路径上去，除非你用了自有域名。
-          </li>
-          <li>
-            验证通过后，通行令牌保存在 Cookie <span className="mshield-mono">__mshield_clearance</span> 里，路径限定在这个站点的地址下。其它站点看不到它。
-          </li>
-          <li>
-            站点里的接口（fetch、XHR）在没有令牌时会收到 <span className="mshield-mono">403</span> 和 <span className="mshield-mono">{"{\"error\":{\"code\":\"challenge_required\"}}"}</span>。单页应用可以引入嵌入式脚本，用 <span className="mshield-mono">window.mshield.ensure()</span> 先拿令牌再重试：
-          </li>
-        </ul>
-        <Divider style={{ margin: '12px 0' }} />
-        <CodeBlock code={shieldHtml(site.siteKey, scriptUrl)} />
-        <div style={{ marginTop: 8 }} />
-        <CodeBlock code={spaTokenJs()} />
       </Card>
     </Space>
   );
@@ -367,7 +288,7 @@ function CaptchaTab({ site, info }: { site: SiteDto; info: NonNullable<ReturnTyp
 
 // ---------- 亲自试一试 ----------
 
-function TryTab({ site, info, proxied }: { site: SiteDto; info: NonNullable<ReturnType<typeof useIntegration>['data']>; proxied: string }) {
+function TryTab({ site, info }: { site: SiteDto; info: NonNullable<ReturnType<typeof useIntegration>['data']> }) {
   const navigate = useNavigate();
   const backUrl = site.hostnames[0] ? `https://${site.hostnames[0]}/` : null;
   return (
@@ -375,22 +296,7 @@ function TryTab({ site, info, proxied }: { site: SiteDto; info: NonNullable<Retu
       <Card size="small" title="人机验证组件（这就是访客看到的）">
         <LiveCaptcha siteKey={site.siteKey} scriptUrl={info.captchaScript} />
       </Card>
-      <Card size="small" title="整站代理的验证页">
-        <Space direction="vertical" size={8}>
-          <Typography.Text type="secondary">用无痕窗口打开下面的地址，就能以新访客的身份走一遍验证。当前站点是「{SITE_MODE_LABELS[site.mode]}」模式。</Typography.Text>
-          <Space wrap>
-            <Button href={proxied} target="_blank" rel="noopener noreferrer" disabled={!site.origin}>
-              打开受保护的站点
-            </Button>
-            {backUrl ? (
-              <Button href={hostedChallengeUrl(info.baseUrl, site.siteKey, backUrl)} target="_blank" rel="noopener noreferrer">
-                打开托管的挑战页
-              </Button>
-            ) : null}
-          </Space>
-          {!site.origin ? <Button onClick={() => navigate(sitePath(site.id, 'origin'))}>还没有配置源站，去「源站」页配置</Button> : null}
-        </Space>
-      </Card>
+      
     </Space>
   );
 }

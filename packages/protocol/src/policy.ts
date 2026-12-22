@@ -113,8 +113,16 @@ export const PolicyDocument = Type.Object(
     ),
     challenge: Type.Object(
       {
-        /** auto：滑块和点字随机；也可以指定只用某一种。 */
-        interactiveType: Type.Union([Type.Literal('auto'), Type.Literal('slider'), Type.Literal('click-text')], { default: 'auto' }),
+        /**
+         * auto：按下面的 allowHold 和默认比例出题（滑块 40%、点字 40%、蓄力 20%）；
+         * 也可以指定只用某一种。
+         */
+        interactiveType: Type.Union([Type.Literal('auto'), Type.Literal('slider'), Type.Literal('click-text'), Type.Literal('hold')], { default: 'auto' }),
+        /**
+         * auto 时是否把蓄力题（按住、指针进入高亮区时松手）算进去。默认开。
+         * 关掉它等于只用滑块和点字：蓄力题对慢网络更敏感，站长想先观察时可以先关。
+         */
+        allowHold: Type.Boolean({ default: true }),
         /** 同一个访客最多验证几次。用尽后拒绝，避免死循环。 */
         maxAttempts: Type.Integer({ minimum: 1, maximum: 10, default: 3 }),
         /** 连错到上限之后，这个访客多少分钟内不能再验证。0 表示只到当前计数窗结束。 */
@@ -147,6 +155,7 @@ export function defaultPolicyDocument(mode: SiteMode = 'observe'): PolicyDocumen
     pow: { baseBits: 16, maxBitsMobile: 20, attackMultiplier: 4 },
     challenge: {
       interactiveType: 'auto',
+      allowHold: true,
       maxAttempts: 3,
       failBlockMinutes: 10,
       appearance: { title: '正在验证您的访问', description: '为了保护网站安全，请稍等片刻，完成验证后自动进入。', brandColor: '#3b6cf6' },

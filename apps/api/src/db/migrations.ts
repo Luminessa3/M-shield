@@ -253,4 +253,40 @@ export const MIGRATIONS: readonly Migration[] = [
        ON CONFLICT (key) DO NOTHING`,
     ],
   },
+   {
+     id: '0004-click-trail',
+     name: '点字题的轨迹特征采样（用真人数据校准阈值）',
+     statements: [
+       // 每交一次卷记一行，只记「特征数值 + 结论」，不记 IP、不记 UA、不记坐标、不记是哪个字：
+       // 目的是拿真人的真实分布来校准判定阈值，而不是靠合成数据猜。
+       // reaction_ms：题目画好到第一次点击；samples：两次点击之间的指针采样数（取最小的那段）；
+       // max_dev_px：最直的那段里采样点到连线的最大垂直偏差；uniform_cv：最匀的那段的步长变异系数；
+       // rhythm_delta_ms：两段点击间隔的差（绝对值）。
+       `CREATE TABLE click_trail_samples (
+          id bigserial PRIMARY KEY,
+          site_id text NOT NULL,
+          at timestamptz NOT NULL DEFAULT now(),
+          human boolean NOT NULL,
+          outcome text NOT NULL,
+          reaction_ms integer,
+          samples integer,
+          max_dev_px numeric,
+          uniform_cv numeric,
+          rhythm_delta_ms integer,
+          touch boolean NOT NULL DEFAULT false,
+          keyboard boolean NOT NULL DEFAULT false,
+          reasons text[] NOT NULL DEFAULT '{}'
+        )`,
+       `CREATE INDEX click_trail_samples_site_at_idx ON click_trail_samples(site_id, at)`,
+       `CREATE INDEX click_trail_samples_at_idx ON click_trail_samples(at)`,
+     ],
+   },
+   {
+     id: '0005-avatar',
+     name: '头像',
+     statements: [
+       // 预设 emoji（preset:🐱）或小的图片 data URL（≤150KB，在接口里校验）。没设就是 null。
+       `ALTER TABLE users ADD COLUMN avatar text`,
+     ],
+   },
 ];

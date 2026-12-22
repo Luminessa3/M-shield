@@ -548,11 +548,10 @@ describe('迁移：0003-accounts', () => {
     );
   }
 
-  it('迁移只是追加：旧的两条原样还在', () => {
-    assert.deepEqual(
-      MIGRATIONS.map((m) => m.id),
-      ['0001-init', '0002-shield', '0003-accounts'],
-    );
+  it('迁移只是追加：旧的迁移原样还在、顺序不变，新的接在后面', () => {
+    const ids = MIGRATIONS.map((m) => m.id);
+    assert.deepEqual(ids.slice(0, 3), ['0001-init', '0002-shield', '0003-accounts'], '旧的迁移原样还在、顺序不变');
+    for (const id of ids.slice(3)) assert.match(id, /^\d{4}-[a-z][a-z-]*$/, `新的迁移编号要接在后面：${id}`);
   });
 
   it('已经在用的库：admin@sam03.org 成为系统管理员（库里存的大小写不同也认）', async () => {

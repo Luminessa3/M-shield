@@ -30,11 +30,12 @@ import {
 import { codeEmail, generateEmailCode } from '../modules/email';
 import { EMAIL_CODE_RESEND_SEC, issueEmailCode, verifyEmailCode, withdrawEmailCode, type EmailCodePurpose } from '../modules/emailCodes';
 import { checkRegistrationGate, getPlatformSettings } from '../modules/platform';
-import { SESSION_COOKIE, authOf, clearSessionCookie, requireAuth, sessionMetaOf, setSessionCookie } from '../plugins/auth';
+import { clearLoginFailures, loginNeedsCaptcha, noteLoginFailure, selfCaptchaEnabled, selfCaptchaScript, selfCaptchaSiteKey, verifySelfCaptcha } from '../modules/selfCaptcha';
+import { SESSION_COOKIE, authOf, clearSessionCookie, clientIpOf, requireAuth, sessionMetaOf, setSessionCookie } from '../plugins/auth';
 
 export function toSessionDto(auth: AuthContext): SessionDto {
   return {
-    user: { id: auth.user.id, email: auth.user.email, role: auth.user.role, systemRole: auth.user.system_role, createdAt: auth.user.created_at.toISOString() },
+    user: { id: auth.user.id, email: auth.user.email, role: auth.user.role, systemRole: auth.user.system_role, avatar: auth.user.avatar ?? null, createdAt: auth.user.created_at.toISOString() },
     account: { id: auth.account.id, name: auth.account.name, createdAt: auth.account.created_at.toISOString() },
   };
 }
@@ -121,7 +122,13 @@ export const authRoutes: FastifyPluginAsyncTypebox = async (app) => {
   // 登录页据此决定显示哪些入口。公开的：没登录的人也要能看。
   app.get('/api/v1/auth/settings', { schema: { response: { 200: AuthSettingsDto } } }, async () => {
     const { registrationOpen, inviteRequired } = await getPlatformSettings(app.db);
-    return { registrationOpen, inviteRequired, emailConfigured: app.email.configured };
+    return {
+      registrationOpen,
+      inviteRequired,
+      emailConfigured: app.email.configured,
+      // 控制台自己启用了「登录失败要过人机验证」时，告诉登录页怎么渲染组件（siteKey 是公开信息）。
+      ...(selfCaptchaEnabled() ? { selfCaptcha: { sitekey: selfCaptchaSiteKey(), script: selfCaptchaScript() } } : {}),
+    };
   });
 
   // 登录接口单独收紧限速。
@@ -132,10 +139,35 @@ export const authRoutes: FastifyPluginAsyncTypebox = async (app) => {
       config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
     },
     async (req, reply) => {
+      const ip = clientIpOf(req);
+      const email = normalizeEmail(req.body.email);
+      // 失败到一定次数之后，这个「访客 + 邮箱」必须再过一次人机验证（控制台保护自己，见 modules/selfCaptcha.ts）。
+      if (loginNeedsCaptcha(email, ip)) {
+        const checked = await verifySelfCaptcha(app, req, req.body.captcha);
+        if (!checked.ok) {
+          const message =
+            checked.reason === 'missing'
+              ? '请先完成人机验证'
+              : checked.reason === 'expired'
+                ? '人机验证过期了，请重新验证'
+                : checked.reason === 'replay'
+                  ? '这个验证结果用过了，请重新验证'
+                  : checked.reason === 'site-missing'
+                    ? '人机验证配置有误（站点不存在），请联系管理员'
+                    : '人机验证没有通过，请重试';
+          throw new AppError(403, checked.reason === 'missing' ? 'CAPTCHA_REQUIRED' : 'CAPTCHA_INVALID', message);
+        }
+      }
       const user = await verifyLogin(app.db, req.body.email, req.body.password);
-      if (!user) throw new AppError(401, 'LOGIN_FAILED', '邮箱或密码不对');
+      if (!user) {
+        // 失败到门槛时直接回「要验证」，登录页据此把组件亮出来，用户下一次提交就带上凭证。
+        const needsNow = noteLoginFailure(email, ip);
+        if (needsNow) throw new AppError(403, 'CAPTCHA_REQUIRED', '登录失败次数较多，请先完成人机验证');
+        throw new AppError(401, 'LOGIN_FAILED', '邮箱或密码不对');
+      }
       // 先验密码再说停用：只有拿着正确密码的人才会知道「这个账号被停用了」。
       if (user.disabled_at) throw new AppError(403, 'ACCOUNT_DISABLED', '这个账号已被停用，如有疑问请联系管理员');
+      clearLoginFailures(email, ip);
       const token = await createSession(app.db, user.id, app.config.sessionTtlHours, sessionMetaOf(req), { markLogin: true });
       setSessionCookie(reply, token, app.config);
       const ctx = await getSession(app.db, token);

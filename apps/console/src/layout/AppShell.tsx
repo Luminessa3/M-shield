@@ -1,4 +1,4 @@
-import { Avatar, Badge, Button, Dropdown, Layout, Menu, Select, Tag, Tooltip, Typography, App as AntdApp, theme as antdTheme } from 'antd';
+import { Badge, Button, Dropdown, Layout, Menu, Select, Tag, Tooltip, Typography, App as AntdApp, theme as antdTheme } from 'antd';
 import {
   AimOutlined,
   BulbFilled,
@@ -10,13 +10,13 @@ import {
   MenuOutlined,
   SettingOutlined,
   ThunderboltOutlined,
-  UserOutlined,
 } from '@ant-design/icons';
 import { Outlet, useLocation, useNavigate, useParams } from 'react-router';
 import { useMemo, useState } from 'react';
 import { errorMessage } from '../api/client';
 import { useLogout, useOverview, useSites } from '../api/queries';
 import { useSessionValue } from '../auth/SessionContext';
+import { UserAvatar } from '../components/UserAvatar';
 import { rangeFrom } from '../components/range';
 import { useMediaQuery } from '../hooks/useMediaQuery';
 import { SITE_TABS, sitePath, siteTabFromPath, type SiteTabKey } from '../sites/siteNav';
@@ -89,7 +89,7 @@ function AccountMenu() {
       }}
     >
       <button type="button" style={{ display: 'inline-flex', alignItems: 'center', gap: 8, border: 0, background: 'transparent', cursor: 'pointer', padding: 4, borderRadius: 8, whiteSpace: 'nowrap' }} aria-label="账号菜单">
-        <Avatar size={30} icon={<UserOutlined />} style={{ background: '#3b6cf6' }} />
+        <UserAvatar avatar={session.user.avatar} />
         <span className="mshield-account-email" style={{ fontSize: 13 }}>
           {session.user.email}
         </span>

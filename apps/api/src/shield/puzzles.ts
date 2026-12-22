@@ -1,7 +1,18 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { CaptchaChallenge } from '@mshield/protocol';
-import { layoutClickGlyphs, randomId, seal, unseal, type ClickGlyphBox } from '@mshield/shield-core';
+import type { CaptchaChallenge, HoldPuzzle } from '@mshield/protocol';
+import {
+  HOLD_MIN_HOLD_MS,
+  HOLD_ROUNDS,
+  holdWindowMs,
+  layoutClickGlyphs,
+  newHoldTrack,
+  randomId,
+  seal,
+  unseal,
+  type ClickGlyphBox,
+  type HoldTrackParams,
+} from '@mshield/shield-core';
 import { cutCell, decodeAlpha, maskDataUrl, warpGlyph, type AlphaImage } from './glyphwarp';
 
 /**
@@ -63,6 +74,8 @@ interface PuzzlesIndex {
   /** 图片文件的原始尺寸。文件名 → 宽高。 */
   sheets?: Record<string, { w: number; h: number }>;
   backgrounds: PuzzleBackground[];
+  /** 挖坑之前的干净背景，点字题用它当底色（不然会出现「图片里有个拼图坑」）。 */
+  clean?: PuzzleBackground[];
 }
 
 interface GlyphsIndex {
@@ -76,6 +89,8 @@ export const PUZZLE_ASSET_PATH = '/shield/assets';
 export class AssetPack {
   readonly version: string;
   readonly backgrounds: PuzzleBackground[];
+  /** 挖坑之前的干净背景（点字题用）。老素材目录里没有这一项时为空。 */
+  readonly cleanBackgrounds: PuzzleBackground[];
   readonly glyphs: GlyphItem[];
   /** 每个图片文件的原始尺寸。 */
   readonly sheets: ReadonlyMap<string, SheetSize>;
@@ -86,9 +101,10 @@ export class AssetPack {
    */
   private readonly glyphCells = new Map<string, AlphaImage>();
 
-  constructor(version: string, backgrounds: PuzzleBackground[], glyphs: GlyphItem[], sheets: Record<string, { w: number; h: number }> = {}) {
+  constructor(version: string, backgrounds: PuzzleBackground[], glyphs: GlyphItem[], sheets: Record<string, { w: number; h: number }> = {}, cleanBackgrounds: PuzzleBackground[] = []) {
     this.version = version;
     this.backgrounds = backgrounds;
+    this.cleanBackgrounds = cleanBackgrounds;
     this.glyphs = glyphs;
     this.sheets = new Map(Object.entries(sheets));
     for (const g of glyphs) {
@@ -104,7 +120,8 @@ export class AssetPack {
     const puzzles = JSON.parse(puzzlesRaw) as PuzzlesIndex;
     const glyphs = JSON.parse(glyphsRaw) as GlyphsIndex;
     const backgrounds = (Array.isArray(puzzles.backgrounds) ? puzzles.backgrounds : []).filter((b) => b && Array.isArray(b.pieces) && b.pieces.length > 0);
-    const pack = new AssetPack(`${puzzles.version ?? '0'}/${glyphs.version ?? '0'}`, backgrounds, Array.isArray(glyphs.glyphs) ? glyphs.glyphs : [], { ...puzzles.sheets, ...glyphs.sheets });
+    const clean = (Array.isArray(puzzles.clean) ? puzzles.clean : []).filter((b) => b && typeof b.file === 'string');
+    const pack = new AssetPack(`${puzzles.version ?? '0'}/${glyphs.version ?? '0'}`, backgrounds, Array.isArray(glyphs.glyphs) ? glyphs.glyphs : [], { ...puzzles.sheets, ...glyphs.sheets }, clean);
     await pack.loadGlyphCells(join(dir, 'glyphs'));
     return pack;
   }
@@ -162,6 +179,16 @@ export class AssetPack {
     return ready[Math.floor(Math.random() * ready.length)] ?? null;
   }
 
+  /**
+   * 点字题用的背景：挖坑之前的干净图。
+   * 用滑块题那批带坑的背景时，题面上会多出一个拼图坑和白框，看起来像两张图叠在一起（2026-12-22 用户反馈）。
+   * 老素材目录里没有干净背景时退回带坑的那批（不至于出不了题）。
+   */
+  randomCleanBackground(): PuzzleBackground | null {
+    const pool = this.cleanBackgrounds.length > 0 ? this.cleanBackgrounds : this.backgrounds;
+    return pool[Math.floor(Math.random() * pool.length)] ?? null;
+  }
+
   /** 随机取若干个互不相同的字。exclude 里的字不会被取到（比如已经当过目标字的）。 */
   randomChars(count: number, exclude: readonly string[] = []): string[] {
     const chars = [...this.glyphsByChar.keys()].filter((c) => !exclude.includes(c) && (this.glyphsByChar.get(c) ?? []).some((g) => this.glyphCells.has(g.id)));
@@ -192,6 +219,11 @@ interface SealedCommon {
   n: string;
   /** 过期时间，Unix 秒。 */
   exp: number;
+  /**
+   * 出题时刻，服务端毫秒。交卷请求到达得太早（不到 150 毫秒）就说明题目根本没被看，
+   * 一律判不过（见 engine.ts 的 MIN_ANSWER_GAP_MS）。客户端报的时间也拿它对照。
+   */
+  iat: number;
   /** 绑定值，和管理工作量证明的绑定值一样：换了网段或 UA 就对不上。 */
   bind: string;
 }
@@ -216,10 +248,37 @@ export interface SealedClickText extends SealedCommon {
   height: number;
 }
 
-export type SealedPuzzle = SealedSlider | SealedClickText;
+/**
+ * 蓄力题（S3）一轮的两个阶段共用的封印。按下和松开各来一次请求，各用一个一次性的编号：
+ *   ready → 按下 → armed（服务端把按下时刻记在 iat 里签发）→ 松开 → 判分。
+ * 「服务端记下 T_down」不需要额外的存储：armed 这一份封印的 iat 就是按下请求的到达时刻，改不了、也没法伪造。
+ */
+export interface SealedHold extends SealedCommon {
+  k: 'hold';
+  /** 这一轮的编号，按下、松开两个阶段相同。 */
+  rid: string;
+  step: number;
+  rounds: number;
+  phase: 'ready' | 'armed';
+  /** 下一件该到的事件序号：ready 是 1（按下），armed 是 2（松开）。对不上就是「还没轮到的步骤提前到达」。 */
+  seq: number;
+  /** 整条链的出题时刻（毫秒）。客户端报的时间不能早于它。 */
+  cstart: number;
+  /** 按下请求里客户端报的时间（毫秒），只用来估计上行延迟、放宽窗口。 */
+  dat?: number;
+  /** 第 3 轮通过时签发的令牌等不需要它；指针参数必须每一阶段都一样，否则客户端画的和服务端判的不一致。 */
+  track: HoldTrackParams;
+}
 
-/** 一道题从出到交的有效期。 */
-export const CHALLENGE_TTL_SEC = 180;
+export type SealedPuzzle = SealedSlider | SealedClickText | SealedHold;
+
+/**
+ * 滑块、点字这类一眼能看完的题有效期。设计文档给限时题写的是 10–20 秒，这里只对蓄力题收紧到 20 秒；
+ * 滑块和点字保留 60 秒：点字要看图、点三下，慢网络和老人被卡在 20 秒里会误伤（原来是 180 秒，顺手收紧）。
+ */
+export const CHALLENGE_TTL_SEC = 60;
+/** 蓄力题整条链（三轮）的有效期。按下、松开都在链内发生，中途过期就换一道新题，不算失败。 */
+export const HOLD_CHAIN_TTL_SEC = 20;
 
 export interface SliderClientView {
   bgUrl: string;
@@ -244,7 +303,7 @@ export function issueSlider(pack: AssetPack, puzzleKey: Buffer, binding: string,
   if (!bg) return null;
   const piece = bg.pieces[Math.floor(Math.random() * bg.pieces.length)];
   if (!piece) return null;
-  const sealed: SealedSlider = { k: 'slider', n: randomId(12), exp: Math.floor(now.getTime() / 1000) + CHALLENGE_TTL_SEC, bind: binding, w: bg.w, x: piece.x, y: piece.y };
+  const sealed: SealedSlider = { k: 'slider', n: randomId(12), exp: Math.floor(now.getTime() / 1000) + CHALLENGE_TTL_SEC, iat: now.getTime(), bind: binding, w: bg.w, x: piece.x, y: piece.y };
   const sheet = pack.sheetOf(piece.file, piece.w, piece.h);
   const view: SliderClientView = {
     bgUrl: `${PUZZLE_ASSET_PATH}/puzzles/${bg.file}`,
@@ -284,7 +343,7 @@ export function issueClickText(pack: AssetPack, puzzleKey: Buffer, binding: stri
   if (targets.length < Math.min(2, CLICK_TARGETS)) return null;
   // 干扰字不能和目标字相同，否则题面里会出现两个一样的字。
   const decoys = pack.randomChars(CLICK_DECOYS, targets);
-  const background = pack.randomBackground();
+  const background = pack.randomCleanBackground();
   if (!background) return null;
   const targetsPicked: GlyphItem[] = [];
   for (const char of targets) {
@@ -327,6 +386,7 @@ export function issueClickText(pack: AssetPack, puzzleKey: Buffer, binding: stri
     k: 'click',
     n: randomId(12),
     exp: Math.floor(now.getTime() / 1000) + CHALLENGE_TTL_SEC,
+    iat: now.getTime(),
     bind: binding,
     order: targetsPicked.map((g) => g.id),
     // 目标字的范围，按要点击的顺序。客户端上报的点击坐标逐个和它比。
@@ -349,9 +409,89 @@ export function openClickText(token: string, puzzleKey: Buffer): SealedClickText
   return opened && opened.k === 'click' ? opened : null;
 }
 
-/** 解开一道题。两种题型都试。 */
+// ---------- 蓄力题（按住，指针进入高亮区时松手） ----------
+
+/**
+ * 客户端看到的题面。指针的位置由 track 算出来（和服务端同一个公式），高亮区的范围也在里面，
+ * 但「这一轮算不算过」只有服务端知道：它拿自己的到达时刻去套指针的位置。
+ *
+ * serverNow 在这里取「现在」而不是调用方传进来的请求时刻：出题前要先查库（冷启动时可能几百毫秒），
+ * 请求时刻和响应发出时刻能差半秒。客户端拿「请求往返的一半」当初次对时的话，服务器处理的时间会被算成网络延迟，
+ * 画出来的指针就会跑在服务端时间前面（实测冷启动时差 277 毫秒，会把真人的松手判成没进区）。
+ */
+function holdView(sealed: SealedHold): HoldPuzzle {
+  return {
+    roundId: sealed.rid,
+    step: sealed.step,
+    rounds: sealed.rounds,
+    phase: sealed.phase,
+    serverNow: Date.now(),
+    track: {
+      track: sealed.track.track,
+      zoneFrom: sealed.track.zoneFrom,
+      zoneWidth: sealed.track.zoneWidth,
+      ref: sealed.track.ref,
+      origin: sealed.track.origin,
+      dir: sealed.track.dir,
+      speed: { ...sealed.track.speed },
+    },
+    // 界面上只说「进入高亮区就松手」，用不到这两个数；真判的时候服务端按会话再放宽（见 holdWindowMs）。
+    windowMs: holdWindowMs(),
+    minHoldMs: HOLD_MIN_HOLD_MS,
+  };
+}
+
+function holdChallenge(sealed: SealedHold, puzzleKey: Buffer): CaptchaChallenge {
+  return { challengeId: seal(sealed, puzzleKey), kind: 'hold', hold: holdView(sealed) };
+}
+
+/** 出一道蓄力题（第 1 轮）。蓄力题不需要素材，素材包空了也能出。 */
+export function issueHold(puzzleKey: Buffer, binding: string, now: Date): { challenge: CaptchaChallenge; sealed: SealedHold } {
+  const chainStart = now.getTime();
+  return issueHoldRound(puzzleKey, binding, { rid: randomId(9), step: 1, rounds: HOLD_ROUNDS, cstart: chainStart, exp: Math.floor(chainStart / 1000) + HOLD_CHAIN_TTL_SEC }, now);
+}
+
+/** 出其中一轮（新一轮或重来的一道题）。每轮换一套指针参数，高亮区的位置也跟着变。 */
+export function issueHoldRound(puzzleKey: Buffer, binding: string, round: { rid: string; step: number; rounds: number; cstart: number; exp: number }, now: Date): { challenge: CaptchaChallenge; sealed: SealedHold } {
+  const sealed: SealedHold = {
+    k: 'hold',
+    n: randomId(12),
+    exp: round.exp,
+    iat: now.getTime(),
+    bind: binding,
+    rid: round.rid,
+    step: round.step,
+    rounds: round.rounds,
+    phase: 'ready',
+    seq: 1,
+    cstart: round.cstart,
+    track: newHoldTrack(now.getTime()),
+  };
+  return { sealed, challenge: holdChallenge(sealed, puzzleKey) };
+}
+
+/**
+ * 按下已经记下：换一份封印进入 armed 阶段。iat 就是这一份封印的签发时刻，
+ * 也就是按下请求的**服务端到达时刻**（T_down）——客户端改不了它，所以「按住多久」不依赖客户端的时间。
+ */
+export function armHold(sealed: SealedHold, puzzleKey: Buffer, at: Date, clientDownAt: number): { challenge: CaptchaChallenge; sealed: SealedHold } {
+  const armed: SealedHold = { ...sealed, n: randomId(12), iat: at.getTime(), phase: 'armed', seq: 2, dat: clientDownAt };
+  return { sealed: armed, challenge: holdChallenge(armed, puzzleKey) };
+}
+
+/** 通过之后再给下一轮：同一套链参数，新的指针参数和高亮区。 */
+export function nextHoldRound(sealed: SealedHold, puzzleKey: Buffer, now: Date): { challenge: CaptchaChallenge; sealed: SealedHold } {
+  return issueHoldRound(puzzleKey, sealed.bind, { rid: randomId(9), step: sealed.step + 1, rounds: sealed.rounds, cstart: sealed.cstart, exp: sealed.exp }, now);
+}
+
+export function openHold(token: string, puzzleKey: Buffer): SealedHold | null {
+  const opened = unseal<SealedPuzzle>(token, puzzleKey);
+  return opened && opened.k === 'hold' ? opened : null;
+}
+
+/** 解开一道题。三种题型都试。 */
 export function openPuzzle(token: string, puzzleKey: Buffer): SealedPuzzle | null {
-  return openSlider(token, puzzleKey) ?? openClickText(token, puzzleKey);
+  return openSlider(token, puzzleKey) ?? openClickText(token, puzzleKey) ?? openHold(token, puzzleKey);
 }
 
 /** 供离线素材脚本生成稳定的文件名。 */

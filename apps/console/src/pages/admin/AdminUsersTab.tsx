@@ -179,9 +179,9 @@ export function AdminUsersTab() {
       key: 'sites',
       width: 100,
       render: (_, row) => (
-        <Tooltip title={`已建 ${row.siteCount} 个，上限 ${row.siteLimit} 个`}>
+        <Tooltip title={row.systemRole === 'admin' ? `已建 ${row.siteCount} 个，系统管理员不限` : `已建 ${row.siteCount} 个，上限 ${row.siteLimit} 个`}>
           <span className="mshield-mono">
-            {row.siteCount} / {row.siteLimit}
+            {row.siteCount} / {row.systemRole === 'admin' ? '不限' : row.siteLimit}
           </span>
         </Tooltip>
       ),

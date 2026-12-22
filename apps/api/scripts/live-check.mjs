@@ -131,13 +131,11 @@ async function main() {
       // 接入指引按「嵌入式 → 组件 → 整站代理」排，默认显示第一个页签；「访问地址」在整站代理那一页里。
       await cp.getByText('自己不会做？把这段提示词发给 AI', { exact: false }).first().waitFor({ timeout: 20_000 });
       check('线上：接入指引页可用（顶部有「把提示词发给 AI」卡片）', true);
+      // 只提供两种接入方式（整站代理已从产品里去掉）。
       check(
-        '线上：接入指引的页签顺序是嵌入式优先',
-        (await cp.getByRole('tab', { name: '嵌入式防护盾' }).isVisible()) && (await cp.getByRole('tab', { name: '人机验证组件' }).isVisible()) && (await cp.getByRole('tab', { name: '整站代理' }).isVisible()),
+        '线上：接入指引只有嵌入式防护盾和人机验证组件两个页签',
+        (await cp.getByRole('tab', { name: '嵌入式防护盾' }).isVisible()) && (await cp.getByRole('tab', { name: '人机验证组件' }).isVisible()) && (await cp.getByRole('tab', { name: '整站代理' }).count()) === 0,
       );
-      await cp.getByRole('tab', { name: '整站代理' }).click();
-      await cp.getByText('访问地址', { exact: true }).waitFor({ timeout: 20_000 });
-      check('线上：整站代理的访问地址可用', await cp.getByText(/\/s\/live-[a-z0-9]+\/$/).first().isVisible());
       check('线上：控制台没有脚本错误', consoleErrors.length === 0, consoleErrors.slice(0, 3).join(' | '));
       await consoleCtx.close();
 

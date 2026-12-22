@@ -65,6 +65,8 @@ export interface SessionDto {
     role: UserRole;
     /** 系统角色。admin 是系统管理员，能进「系统管理」；null 是普通用户。和 role 不是一回事。 */
     systemRole: SystemRole;
+    /** 头像：`preset:🐱` 或图片 data URL；没设为 null。 */
+    avatar: string | null;
     createdAt: string;
   };
   account: { id: string; name: string; createdAt: string };
@@ -104,7 +106,8 @@ export function useSession() {
 export function useLogin() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (input: { email: string; password: string }) => api.post<SessionDto>('/auth/login', input),
+    // captcha：登录失败几次之后，服务端会要求过人机验证（控制台保护自己），这里带上组件给的凭证。
+    mutationFn: (input: { email: string; password: string; captcha?: string }) => api.post<SessionDto>('/auth/login', input),
     onSuccess: (session) => {
       qc.clear();
       qc.setQueryData(['session'], session);
@@ -115,6 +118,15 @@ export function useLogin() {
 export function useLogout() {
   const qc = useQueryClient();
   return useMutation({ mutationFn: () => api.post<{ ok: true }>('/auth/logout'), onSuccess: () => qc.clear() });
+}
+
+/** 改头像。接口返回更新后的会话，直接写回缓存，顶栏立刻变。 */
+export function useUpdateAvatar() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (avatar: string | null) => api.put<SessionDto>('/account/avatar', { avatar }),
+    onSuccess: (session) => qc.setQueryData(['session'], session),
+  });
 }
 
 // ---------- 注册、找回密码（公开接口，不用登录） ----------

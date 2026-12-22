@@ -1,12 +1,14 @@
-import type { ClickGlyph, ClickTextPuzzle, SliderPuzzle } from '@mshield/protocol';
+import type { ClickGlyph, ClickTextPuzzle, HoldPuzzle, SliderPuzzle } from '@mshield/protocol';
 import { h, injectStyles } from '../common/dom';
 /**
- * 两道交互题：滑块拼图和点字。
+ * 三道交互题：滑块拼图、点字、蓄力。
  *
  * 滑块：背景图上缺了一块，把下面的拼块拖到缺口里。服务端只认拼块左边缘在背景图坐标系里的位置和拖动的轨迹。
  * 点字：一张壁纸背景上散着几个彩色的字（或符号），按提示的顺序点。客户端上报「点在了哪里」（题面坐标）、每次点击的时刻、
  *       题目画好的时刻和指针的移动采样；每次点击是否落在要点的字上、点得像不像人，由服务端拿封存的字的位置和这些记录来判。
  *       点过的位置画一个带序号的圆圈（1、2、3…）。
+ * 蓄力：按住一个大按钮，一根指针在轨道上往返，指针进入高亮区时松手，连做三轮。
+ *       按下、松开各上报一次；「算不算对」只看服务端收到这两次请求的时刻，客户端报的时间只用于一致性核对。
  */
 
 export type Trail = [number, number, number][];
@@ -32,6 +34,8 @@ export interface PuzzleAnswer {
   touch?: boolean;
   /** 用键盘完成的。轨迹检查对键盘不适用，服务端会跳过。 */
   keyboard?: boolean;
+  /** 蓄力题：这一次上报的是按下还是松开（在 answer 里），以及客户端估计的服务端时刻（只做一致性核对）。 */
+  hold?: { step: number; seq: number; at: number; down?: number };
 }
 
 export interface PuzzleOptions {
@@ -39,6 +43,11 @@ export interface PuzzleOptions {
   signal?: AbortSignal;
   /** 宿主自己画标题栏（人机验证组件：标题 + 换一题）时传 true，题目不再画「点字验证」那一行，免得出现两个标题。 */
   headless?: boolean;
+  /**
+   * 取题往返时间的一半（毫秒），用来估计服务端时间。只影响画面上的指针位置，
+   * 不影响判定：服务端按自己的到达时刻判，对时误差由松手窗口吸收。
+   */
+  latencyMs?: number;
 }
 
 /** 题目被取消时抛的错误。调用方据此直接换题，不计入失败。 */
@@ -149,8 +158,10 @@ export function renderSlider(container: HTMLElement, puzzle: SliderPuzzle, asset
       if (left < 4) return; // 只是点了一下，没拖
       trail.push([Math.round(performance.now() - startedAt), Math.round(left * scale), trail[trail.length - 1]?.[2] ?? 0]);
       cleanup();
-      track.classList.add('is-done');
-      thumb.textContent = '✓';
+      // 松手只是交卷，还没判定。这里只显示「确认中」并锁住拼块；服务端通过之后由组件那边打勾。
+      // 原来松手就打勾，没对准也会先看到一个 ✓（2026-12-22 用户反馈）。
+      track.classList.add('is-busy');
+      thumb.textContent = '…';
       resolve({ answer: Math.round(left * scale), trail });
     };
     const onKey = (e: KeyboardEvent): void => {
@@ -540,5 +551,237 @@ export function renderClickText(container: HTMLElement, puzzle: ClickTextPuzzle,
         cleanup();
         reject(err instanceof Error ? err : new Error('题目没有加载出来'));
       });
+  });
+}
+
+// ---------- 蓄力（按住，指针进入高亮区时松手） ----------
+
+const TAU = Math.PI * 2;
+
+/**
+ * 指针在轨道上的位置（逻辑像素）。和服务端 shield-core/src/hold.ts 的 holdPointerAt 是同一个公式：
+ * 参数一样，算出来的位置就必须一样，否则画在屏幕上的和判在服务端上的会错开。
+ * 这里不直接引那个包（它带着 Node 的加密模块，浏览器端用不了）；端到端测试会读页面上的位置，
+ * 再用服务端公式算一遍对照，公式被改歪会立刻露出来。
+ */
+export function holdPointerAt(track: HoldPuzzle['track'], at: number): number {
+  const seconds = (at - track.ref) / 1000;
+  const { base, amp, t1, t2, phase1, phase2 } = track.speed;
+  const w1 = TAU / (t1 / 1000);
+  const w2 = TAU / (t2 / 1000);
+  const travel = base * seconds + amp * (0.6 * (Math.cos(phase1) - Math.cos(w1 * seconds + phase1)) / w1 + 0.4 * (Math.cos(phase2) - Math.cos(w2 * seconds + phase2)) / w2);
+  const period = track.track * 2;
+  let m = (track.origin + track.dir * travel) % period;
+  if (m < 0) m += period;
+  return m <= track.track ? m : period - m;
+}
+
+/**
+ * 一轮蓄力题的界面状态。按下和松开是两个阶段、两次 renderHold 调用，但视觉上必须是同一轮：
+ * 按会话（roundId）留在内存里，第二阶段的调用把同一个节点搬回容器，指针不会跳回起点。
+ */
+interface HoldSession {
+  /** 这一轮第一次拿到的题面（两个阶段的运动参数相同）。 */
+  puzzle: HoldPuzzle;
+  root: HTMLElement;
+  button: HTMLButtonElement;
+  pointer: HTMLElement;
+  hint: HTMLElement;
+  /** 显示像素 ÷ 逻辑像素。 */
+  scale: number;
+  /** 本地 performance.now() + skew ≈ 服务端毫秒（估计值，只影响画面）。 */
+  skew: number;
+  frame: number;
+  pressedAt: number | null;
+  releasedAt: number | null;
+  usedTouch: boolean;
+  phase: 'ready' | 'armed';
+  onPress: (() => void) | null;
+  onRelease: (() => void) | null;
+  stop: () => void;
+}
+
+const holdSessions = new Map<string, HoldSession>();
+
+/** 服务端时间的估计值（毫秒）。 */
+const serverTimeOf = (session: HoldSession, local: number): number => Math.round(local + session.skew);
+
+function endHoldSession(session: HoldSession): void {
+  session.stop();
+  if (holdSessions.get(session.puzzle.roundId) === session) holdSessions.delete(session.puzzle.roundId);
+}
+
+function createHoldSession(container: HTMLElement, puzzle: HoldPuzzle, options: PuzzleOptions): HoldSession {
+  // 题面是服务端生成的，serverNow 记的是「响应发出前后」的服务端时刻。往返时间里有一半算作回程，
+  // 但服务端的处理时间（冷启动查库时可能几百毫秒）也在这个往返里，不能全算成网络延迟：
+  // 估多了的话画出来的指针会跑到服务端时间前面，真人照着画面松手反而被判「没进区」。所以这里封顶 60 毫秒。
+  const latency = Math.max(0, Math.min(60, options.latencyMs ?? 0));
+  const skew = puzzle.serverNow + latency - performance.now();
+  const logical = puzzle.track.track;
+  const available = Math.max(200, (container.clientWidth || 340) - 8);
+  const scale = Math.min(1, available / logical);
+  const zone = h('div', { class: 'ms-hold-zone', 'aria-hidden': 'true' });
+  const pointer = h('div', { class: 'ms-hold-pointer', 'aria-hidden': 'true' });
+  const track = h('div', { class: 'ms-hold-track', 'aria-hidden': 'true' }, zone, pointer);
+  track.style.width = `${Math.round(logical * scale)}px`;
+  zone.style.left = `${(puzzle.track.zoneFrom * scale).toFixed(1)}px`;
+  zone.style.width = `${(puzzle.track.zoneWidth * scale).toFixed(1)}px`;
+  const button = h('button', { type: 'button', class: 'ms-hold-btn' }, '按住不放');
+  const hint = h('div', { class: 'ms-hint', 'aria-live': 'polite' }, `第 ${puzzle.step}/${puzzle.rounds} 轮：按住下面的按钮，指针进入高亮区时松手`);
+  // data-hold-round / data-pos 是给自动化脚本和排查用的：当前指针在轨道上的逻辑位置。
+  const root = h('div', { class: 'ms-hold', 'data-hold-round': puzzle.roundId, 'data-pos': '', 'data-at': '' }, hint, track, button);
+  const session: HoldSession = {
+    puzzle,
+    root,
+    button,
+    pointer,
+    hint,
+    scale,
+    skew,
+    frame: 0,
+    pressedAt: null,
+    releasedAt: null,
+    usedTouch: false,
+    phase: puzzle.phase,
+    onPress: null,
+    onRelease: null,
+    stop: () => undefined,
+  };
+  // 同一时刻只可能有一轮蓄力题在做：上一轮的会话（连着它的 document 监听和动画）在这里收掉。
+  for (const other of [...holdSessions.values()]) endHoldSession(other);
+  const press = (viaTouch: boolean): void => {
+    // 一轮只认一次按下：松开之后又按下去不算「这一次」。
+    if (session.pressedAt !== null) return;
+    session.pressedAt = performance.now();
+    session.usedTouch = session.usedTouch || viaTouch;
+    session.button.classList.add('is-down');
+    session.onPress?.();
+  };
+  const release = (): void => {
+    if (session.pressedAt === null || session.releasedAt !== null) return;
+    session.releasedAt = performance.now();
+    session.button.classList.remove('is-down');
+    session.onRelease?.();
+  };
+  const onDown = (ev: PointerEvent): void => {
+    // 鼠标只认左键；触屏和触控笔照常。preventDefault 免得长按弹出系统菜单、拖动选中文字。
+    if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+    ev.preventDefault();
+    press(ev.pointerType !== 'mouse');
+  };
+  const onKeyDown = (ev: KeyboardEvent): void => {
+    if (ev.key !== ' ' && ev.key !== 'Enter') return;
+    ev.preventDefault();
+    if (ev.repeat) return;
+    press(false);
+  };
+  const onKeyUp = (ev: KeyboardEvent): void => {
+    if (ev.key !== ' ' && ev.key !== 'Enter') return;
+    ev.preventDefault();
+    release();
+  };
+  const onUp = (ev: PointerEvent): void => {
+    if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+    release();
+  };
+  const onContextMenu = (ev: Event): void => ev.preventDefault();
+  // 松开可能发生在按钮外面（按住后把指针拖走再松手），也可能发生在新一阶段的界面挂上之前，
+  // 所以在 document 上一直听着，直到这一轮结束。
+  const listen = (on: boolean): void => {
+    const method = on ? 'addEventListener' : 'removeEventListener';
+    document[method]('pointerup', onUp as EventListener, true);
+    document[method]('pointercancel', onUp as EventListener, true);
+    document[method]('keyup', onKeyUp as EventListener, true);
+  };
+  button.addEventListener('pointerdown', onDown);
+  button.addEventListener('keydown', onKeyDown);
+  button.addEventListener('keyup', onKeyUp);
+  button.addEventListener('contextmenu', onContextMenu);
+  listen(true);
+  const tick = (): void => {
+    const at = performance.now() + session.skew;
+    const pos = holdPointerAt(session.puzzle.track, at);
+    session.pointer.style.left = `${(pos * session.scale).toFixed(1)}px`;
+    session.root.dataset.pos = pos.toFixed(1);
+    session.root.dataset.at = String(Math.round(at));
+    session.frame = requestAnimationFrame(tick);
+  };
+  session.frame = requestAnimationFrame(tick);
+  session.stop = () => {
+    cancelAnimationFrame(session.frame);
+    listen(false);
+    button.removeEventListener('pointerdown', onDown);
+    button.removeEventListener('keydown', onKeyDown);
+    button.removeEventListener('keyup', onKeyUp);
+    button.removeEventListener('contextmenu', onContextMenu);
+    session.onPress = null;
+    session.onRelease = null;
+  };
+  holdSessions.set(puzzle.roundId, session);
+  return session;
+}
+
+/**
+ * 蓄力题。一次调用交一个事件：
+ *   ready 阶段按下按钮 → 返回「按下」；服务端回一份 armed 的题面，再调一次 → 返回「松开」。
+ * 每次的 answer 只带 { hold: { step, phase } }，关键字段在 hold 里（序号、对时估计）。
+ *
+ * 键盘：Tab 到按钮上按住空格（或回车）再松开，和按住鼠标一样。触屏：按住按钮，松手即松开。
+ */
+export function renderHold(container: HTMLElement, puzzle: HoldPuzzle, options: PuzzleOptions = {}): Promise<PuzzleAnswer> {
+  injectStyles();
+  const session = holdSessions.get(puzzle.roundId) ?? createHoldSession(container, puzzle, options);
+  session.phase = puzzle.phase;
+  // 同一轮续接时把原来的节点搬过来：指针位置连续，按下的状态也还在。
+  container.replaceChildren(session.root);
+  session.button.classList.toggle('is-armed', puzzle.phase === 'armed');
+  session.hint.textContent = puzzle.phase === 'armed' ? '指针进入高亮区时松手' : `第 ${puzzle.step}/${puzzle.rounds} 轮：按住下面的按钮，指针进入高亮区时松手`;
+
+  return new Promise<PuzzleAnswer>((resolve, reject) => {
+    let detached = false;
+    let detachAbort = (): void => undefined;
+    const detach = (): void => {
+      if (detached) return;
+      detached = true;
+      session.onPress = null;
+      session.onRelease = null;
+      detachAbort();
+    };
+    const answer = (phase: 'down' | 'up'): PuzzleAnswer => {
+      const at = serverTimeOf(session, (phase === 'down' ? session.pressedAt : session.releasedAt)!);
+      const down = session.pressedAt === null ? undefined : serverTimeOf(session, session.pressedAt);
+      // phase 放在 answer 里（只做记录），上报的 hold 字段是协议定的四个：第几轮、序号、对时估计、按下估计。
+      return {
+        answer: { hold: { step: puzzle.step, phase } },
+        hold: { step: puzzle.step, seq: phase === 'down' ? 1 : 2, at, ...(phase === 'up' && down !== undefined ? { down } : {}) },
+        ...(session.usedTouch ? { touch: true } : {}),
+      };
+    };
+    if (puzzle.phase === 'ready') {
+      session.onPress = () => {
+        if (session.pressedAt === null) return;
+        const bound = answer('down');
+        detach();
+        resolve(bound);
+      };
+      detachAbort = watchAbort(options, () => {
+        detach();
+        endHoldSession(session);
+      }, reject);
+      return;
+    }
+    session.onRelease = () => {
+      if (session.releasedAt === null) return;
+      const bound = answer('up');
+      detach();
+      endHoldSession(session);
+      resolve(bound);
+    };
+    detachAbort = watchAbort(options, () => {
+      detach();
+      endHoldSession(session);
+    }, reject);
+    // 按下和松开之间要等一次往返（按下要上报给服务端才有 T_down）。松开先到的情况很常见，直接交。
+    if (session.releasedAt !== null) session.onRelease();
   });
 }

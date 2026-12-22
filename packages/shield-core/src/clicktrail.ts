@@ -175,6 +175,45 @@ function rhythmText(clicks: readonly ClickSample[]): string {
 }
 
 /**
+ * 把判定的中间数值摘出来，给「真人数据校准」用（见 apps/api/src/modules/clickTrailStats.ts）。
+ * 只返回数值，不含任何内容：不记坐标、不记是哪个字。旧客户端没报 clicks 时返回全空。
+ */
+export interface ClickTrailFeatures {
+  reactionMs: number | null;
+  samples: number | null;
+  maxDevPx: number | null;
+  uniformCv: number | null;
+  rhythmDeltaMs: number | null;
+}
+
+export function clickTrailFeatures(input: ClickTrailInput | null): ClickTrailFeatures {
+  if (!input) return { reactionMs: null, samples: null, maxDevPx: null, uniformCv: null, rhythmDeltaMs: null };
+  const { clicks, trail, readyAt } = input;
+  const segments = segmentsBetween(trail, clicks);
+  const reactionMs = readyAt !== null ? Math.round(clicks[0]!.t - readyAt) : null;
+  const samples = segments.length > 0 ? Math.min(...segments.map((s) => s.samples.length)) : null;
+  // 「最直的那段」「最匀的那段」最接近被判定的那一段，所以取最小偏差、最小变异系数。
+  const devs = segments.filter((s) => s.samples.length >= 2).map(maxDeviation);
+  const cvs = segments.map((s) => stepCv(s.samples)).filter((v): v is number => v !== null);
+  let rhythmDeltaMs: number | null = null;
+  if (clicks.length >= 3) {
+    const gaps: number[] = [];
+    for (let i = 1; i < clicks.length; i += 1) gaps.push(clicks[i]!.t - clicks[i - 1]!.t);
+    for (let i = 1; i < gaps.length; i += 1) {
+      const delta = Math.abs(gaps[i]! - gaps[i - 1]!);
+      rhythmDeltaMs = rhythmDeltaMs === null ? delta : Math.min(rhythmDeltaMs, delta);
+    }
+  }
+  return {
+    reactionMs,
+    samples,
+    maxDevPx: devs.length > 0 ? Math.round(Math.min(...devs) * 100) / 100 : null,
+    uniformCv: cvs.length > 0 ? Math.round(Math.min(...cvs) * 1000) / 1000 : null,
+    rhythmDeltaMs: rhythmDeltaMs === null ? null : Math.round(rhythmDeltaMs),
+  };
+}
+
+/**
  * 分析一次点字题的点击。任何一项命中就不像人，reasons 里写明是哪一项、具体数值。
  *
  * 没有上报点击记录（旧版脚本、或者故意不带）按不像人处理，和滑块题没有轨迹时的做法一致：

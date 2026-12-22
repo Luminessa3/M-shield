@@ -7,6 +7,12 @@ import {
   checkClickPoints,
   firstClickMiss,
   fixedRhythm,
+  holdInZone,
+  holdNextEntry,
+  holdPointerAt,
+  holdWindowMs,
+  judgeHold,
+  newHoldTrack,
   pointInGlyph,
   layoutClickGlyphs,
   type ClickGlyphBox,
@@ -881,6 +887,119 @@ describe('交互题目判分', () => {
     const bar: ClickGlyphBox = { x: 100, y: 60, w: 120, h: 30, r: 90 };
     assert.equal(pointInGlyph(160, 120, bar), true, '转了之后上下方向更长');
     assert.equal(pointInGlyph(215, 75, bar), false, '转了之后左右方向变短了');
+  });
+});
+
+describe('蓄力题（S3）', () => {
+  const T0 = 1_800_000_000_000;
+  /** 固定的随机序列，保证每次跑出来的分布一样。 */
+  const seeded = (seed: number): (() => number) => {
+    let s = seed;
+    return () => ((s = (s * 9301 + 49297) % 233280) / 233280);
+  };
+
+  it('指针一直在轨道上，速度始终在 120–220 像素/秒之间（不含折返那一步）', () => {
+    let minSpeed = Infinity;
+    let maxSpeed = -Infinity;
+    let turns = 0;
+    for (let seed = 1; seed <= 60; seed += 1) {
+      const track = newHoldTrack(T0, seeded(seed));
+      assert.ok(track.zoneFrom >= 0 && track.zoneFrom + track.zoneWidth <= track.track, `高亮区要在轨道里：${JSON.stringify(track)}`);
+      assert.ok(track.speed.base - track.speed.amp >= 119 && track.speed.base + track.speed.amp <= 221);
+      let back = holdPointerAt(track, T0);
+      let prev = holdPointerAt(track, T0 + 2);
+      for (let t = T0 + 4; t < T0 + 20_000; t += 2) {
+        const pos = holdPointerAt(track, t);
+        assert.ok(pos >= -1e-6 && pos <= track.track + 1e-6, `指针跑出轨道：${pos}`);
+        // 折返的那一步方向会翻过来，量出来的不是真实速度，跳过。贴着两端的几步也一样：
+        // 掉头那一刻正好落在两步之间时，|位移| 会小于 速度×时间，量出来的值偏小，那不是速度真的降了。
+        const nearEnd = pos < 5 || pos > track.track - 5;
+        if (nearEnd || Math.sign(pos - prev) !== Math.sign(prev - back)) turns += 1;
+        else {
+          const speed = Math.abs(pos - prev) / 0.002;
+          minSpeed = Math.min(minSpeed, speed);
+          maxSpeed = Math.max(maxSpeed, speed);
+        }
+        back = prev;
+        prev = pos;
+      }
+    }
+    console.log(`      量到的速度范围 ${minSpeed.toFixed(1)}–${maxSpeed.toFixed(1)} 像素/秒（60 条轨道各 20 秒，跳过了 ${turns} 次折返）`);
+    assert.ok(minSpeed >= 118, `最慢 ${minSpeed.toFixed(1)} 像素/秒，低于设计下限 120`);
+    assert.ok(maxSpeed <= 222, `最快 ${maxSpeed.toFixed(1)} 像素/秒，高于设计上限 220`);
+  });
+
+  it('窗口内的松手算过；太早（还没进区）、太晚（出区太久）、按得太短都不算', () => {
+    // 找一条轨道、算出指针第一次进高亮区的时刻，围绕它造几种松手时刻。
+    const track = newHoldTrack(T0, seeded(7));
+    const entry = holdNextEntry(track, T0 + 500);
+    assert.ok(entry, '12 秒内总该进一次高亮区');
+    const down = entry!.enter - 600;
+    const judge = (upAt: number, windowMs = 600) => judgeHold({ track, downAt: down, upAt, windowMs });
+    assert.equal(judge(entry!.enter + 40).ok, true, '刚进区就松手');
+    assert.equal(judge(entry!.enter + 400).ok, true, '进区 400 毫秒后松手，还在 600 毫秒窗口里');
+    // 穿过高亮区要 218–400 毫秒（48 像素 ÷ 120–220 像素/秒），所以真正能过的松手时刻是
+    // 「进区之后 600 + 穿越时间」以内；再往后就不会被判过了。
+    assert.equal(judge(entry!.enter + 1100).why, 'missed', '进区 1.1 秒后才松手：窗口里已经没有指针在区里的时刻');
+    assert.equal(judge(entry!.enter - 250).why, 'missed', '指针还没进区就松手，窗口里更早的时刻也不在区里');
+    // 靠窗口放宽的那一类松手要求真的按住过：按住 200 毫秒、在进区之前就松手，不算。
+    const short = judgeHold({ track, windowMs: 600, downAt: entry!.enter - 260, upAt: entry!.enter - 60 });
+    assert.deepEqual([short.ok, short.why], [false, 'short'], '按住不到 300 毫秒又要靠窗口放宽：不算');
+    // 但松手时指针正落在高亮区里，就是想要的那一下：真人按下和看到进区几乎同时发生时不该判错。
+    assert.equal(judgeHold({ track, windowMs: 600, downAt: entry!.enter - 80, upAt: entry!.enter + 120 }).ok, true, '松手时在区里，按住时长不再要求');
+    // 进区那一刻的偏差记在 offset 里（正数在区内），事件里要给运营看。
+    assert.ok(judge(entry!.enter + 20).offset > 0, '在区内时 offset 为正');
+    assert.ok(judge(entry!.enter + 900).offset <= 0, '出区之后 offset 为负');
+  });
+
+  it('窗口：默认 600 毫秒，触屏加 100，按会话观测最多放宽到 1 秒', () => {
+    assert.equal(holdWindowMs(), 600);
+    assert.equal(holdWindowMs({ touch: true }), 700);
+    assert.equal(holdWindowMs({ mobile: true }), 700);
+    assert.equal(holdWindowMs({ lagMs: 120 }), 720);
+    assert.equal(holdWindowMs({ touch: true, lagMs: 200 }), 900);
+    assert.equal(holdWindowMs({ touch: true, lagMs: 5000 }), 1000, '放宽有上限');
+    assert.equal(holdWindowMs({ lagMs: -50 }), 600, '负的延迟不放宽');
+  });
+
+  /**
+   * 合成真人、1 秒延迟的代理、300 毫秒延迟的代理，各做三轮，统计整道题的通过率。
+   * 真人：看到指针进区后 120–380 毫秒松手（反应时间 + 手速），提前 400–800 毫秒按下。
+   * 代理：看到的是 L 毫秒前的画面，所以它「看到进区」的时候真实进区已经过去 L 毫秒，松手就晚 L 毫秒。
+   */
+  it('通过率：合成真人 ≥ 97%；1 秒延迟的代理（三轮都过）≤ 5%；300 毫秒档如实记录', () => {
+    let human = 0;
+    let humanPass = 0;
+    let slow = 0;
+    let slowPass = 0;
+    let mid = 0;
+    let midPass = 0;
+    for (let seed = 1; seed <= 300; seed += 1) {
+      const random = seeded(seed);
+      const track = newHoldTrack(T0, random);
+      const entry = holdNextEntry(track, T0 + 600);
+      if (!entry) continue;
+      const down = entry.enter - 400 - Math.round(random() * 400);
+      const windowMs = holdWindowMs();
+      const humanUp = entry.enter + 120 + Math.round(random() * 260);
+      human += 1;
+      if (judgeHold({ track, downAt: down, upAt: humanUp, windowMs }).ok) humanPass += 1;
+      const slowUp = entry.enter + 1000 + Math.round((random() - 0.5) * 120);
+      slow += 1;
+      if (judgeHold({ track, downAt: down, upAt: slowUp, windowMs }).ok) slowPass += 1;
+      const midUp = entry.enter + 300 + Math.round((random() - 0.5) * 120);
+      mid += 1;
+      if (judgeHold({ track, downAt: down, upAt: midUp, windowMs }).ok) midPass += 1;
+    }
+    const pct = (pass: number, all: number): string => `${((pass / all) * 100).toFixed(1)}%（${pass}/${all}）`;
+    console.log(`      单轮通过率：真人 ${pct(humanPass, human)}，1 秒延迟代理 ${pct(slowPass, slow)}，300 毫秒延迟代理 ${pct(midPass, mid)}`);
+    console.log(`      整道题（三轮都要过）：真人 ${((humanPass / human) ** 3 * 100).toFixed(1)}%，1 秒延迟代理 ${((slowPass / slow) ** 3 * 100).toFixed(2)}%，300 毫秒延迟代理 ${((midPass / mid) ** 3 * 100).toFixed(1)}%`);
+    assert.ok(humanPass / human >= 0.97, `合成真人单轮通过率只有 ${pct(humanPass, human)}`);
+    // 设计文档 6.5 的指标是「整道题」的通过率：S3 对 1 秒档不高于 5%。
+    assert.ok((slowPass / slow) ** 3 <= 0.05, `1 秒延迟的代理不该过得去：整道题 ${((slowPass / slow) ** 3 * 100).toFixed(2)}%`);
+    // 300 毫秒档不设拦截目标（设计文档 6.5 的附注）：窗口要吸收真人的反应时间和网络，就一定放得过这个档。
+    // 这里只把它记下来，别让它悄悄变成「意外通过 100%」还没人知道。
+    assert.ok(midPass / mid >= 0.5, `300 毫秒档本来就该大多过得去，量出来的却是 ${pct(midPass, mid)}`);
   });
 });
 

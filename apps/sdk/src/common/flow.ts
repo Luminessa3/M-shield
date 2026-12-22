@@ -15,8 +15,8 @@ import type { PuzzleAnswer } from './puzzle';
 export interface FlowHandlers {
   /** 给访客看的一句话状态。 */
   status(text: string): void;
-  /** 出一道交互题，等访客做完。retry 表示上一道没过。 */
-  puzzle(challenge: CaptchaChallenge, retry: boolean): Promise<PuzzleAnswer>;
+  /** 出一道交互题，等访客做完。retry 表示上一道没过；latencyMs 是取题往返的一半（给蓄力题估计服务端时间用）。 */
+  puzzle(challenge: CaptchaChallenge, retry: boolean, latencyMs?: number): Promise<PuzzleAnswer>;
 }
 
 export type FlowResult =
@@ -41,8 +41,21 @@ export async function runShieldFlow(opts: FlowOptions): Promise<FlowResult> {
   const behavior = opts.behavior;
   behavior.attach();
   const body = (): Record<string, unknown> => ({ env, behavior: behavior.report() });
+  /** 发请求并记下往返时间：蓄力题要用它估计服务端时间。 */
+  const post = async <T>(url: string, payload: Record<string, unknown>): Promise<{ data: T; latencyMs: number }> => {
+    const askedAt = performance.now();
+    const data = await apiPost<T>(url, payload);
+    return { data, latencyMs: Math.round((performance.now() - askedAt) / 2) };
+  };
   try {
-    let step: ShieldStep = opts.initial ?? (await apiPost<ShieldStep>(`${opts.api}/shield/start`, { sitekey: opts.sitekey, page: opts.page, token: opts.token, env }));
+    let step: ShieldStep;
+    let lastLatency = 0;
+    if (opts.initial) step = opts.initial;
+    else {
+      const started = await post<ShieldStep>(`${opts.api}/shield/start`, { sitekey: opts.sitekey, page: opts.page, token: opts.token, env });
+      step = started.data;
+      lastLatency = started.latencyMs;
+    }
     let retried = false;
     for (let round = 0; round < 8; round += 1) {
       if (step.status === 'pass') return { ok: true, token: step.token, expiresAt: step.expiresAt, level: step.level ?? 'silent' };
@@ -50,23 +63,28 @@ export async function runShieldFlow(opts: FlowOptions): Promise<FlowResult> {
       if (step.status === 'pow') {
         opts.handlers.status(step.level === 'light' ? '请稍候，马上就好…' : '正在验证您的浏览器…');
         const counter = await solvePow(step.pow.token);
-        step = await apiPost<ShieldStep>(`${opts.api}/shield/verify`, { sitekey: opts.sitekey, pow: { token: step.pow.token, counter }, ...body() });
+        step = (await post<ShieldStep>(`${opts.api}/shield/verify`, { sitekey: opts.sitekey, pow: { token: step.pow.token, counter }, ...body() })).data;
         continue;
       }
       if (step.status === 'interactive') {
-        const answer = await opts.handlers.puzzle(step.challenge, retried);
+        const challenge = step.challenge;
+        const answer = await opts.handlers.puzzle(challenge, retried, lastLatency);
         retried = true;
-        step = await apiPost<ShieldStep>(`${opts.api}/shield/verify`, {
+        const sent = await post<ShieldStep>(`${opts.api}/shield/verify`, {
           sitekey: opts.sitekey,
-          challengeId: step.challenge.challengeId,
+          challengeId: challenge.challengeId,
           answer: answer.answer,
           ...(answer.trail && answer.trail.length > 1 ? { trail: answer.trail } : {}),
           // 点字题的点击记录、题目画好的时刻：服务端用它看点击的节奏和移动像不像人。没有记录按不像人处理，所以只要有一点就带上。
           ...(answer.clicks && answer.clicks.length > 0 ? { clicks: answer.clicks, readyAt: answer.readyAt } : {}),
           touch: answer.keyboard === true || answer.touch === true,
           keyboard: answer.keyboard === true ? true : undefined,
+          // 蓄力题：这一次是按下还是松开，以及客户端对时估计（服务端只用来做一致性核对）。
+          ...(answer.hold ? { hold: answer.hold } : {}),
           ...body(),
         });
+        lastLatency = sent.latencyMs;
+        step = sent.data;
         continue;
       }
     }
@@ -81,5 +99,5 @@ export function describeStep(step: ShieldStep): string {
   if (step.status === 'pass') return '验证通过';
   if (step.status === 'blocked') return step.message;
   if (step.status === 'pow') return step.level === 'light' ? '请稍候' : '正在验证';
-  return step.challenge.kind === 'slider' ? '请拖动滑块' : '请按顺序点击文字';
+  return step.challenge.kind === 'slider' ? '请拖动滑块' : step.challenge.kind === 'hold' ? '请按住按钮，指针进入高亮区时松手' : '请按顺序点击文字';
 }
