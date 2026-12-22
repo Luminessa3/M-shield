@@ -6,7 +6,8 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 /**
  * 很小的静态文件服务。只做三件事：不许路径穿越、按后缀给类型、按目录给缓存策略。
  *   /shield/cdn/v/<版本>/…  脚本，内容不变，缓存一年
- *   /shield/cdn/…           不带版本的地址，每次都向服务器确认有没有新版本
+ *   /shield/cdn/stable/…    始终是最新版本的脚本，缓存 5 分钟（接入代码默认用它）
+ *   /shield/cdn/…           不带任何前缀的地址，每次都向服务器确认有没有新版本
  *   /shield/assets/…        题目素材，文件名带内容哈希，缓存 30 天
  */
 

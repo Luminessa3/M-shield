@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  analyzeClickTrail,
   analyzeSliderTrail,
   checkClickOrder,
   checkClickPoints,
   firstClickMiss,
+  fixedRhythm,
   pointInGlyph,
   layoutClickGlyphs,
   type ClickGlyphBox,
@@ -21,7 +23,10 @@ import {
   issueToken,
   leadingZeroBits,
   levelSatisfies,
+  normalizeClickTrail,
+  normalizeClicks,
   normalizeEnvReport,
+  NO_CLICK_RECORD,
   powBinding,
   reasonsFor,
   seal,
@@ -31,8 +36,11 @@ import {
   unseal,
   verifyPowSolution,
   verifyToken,
+  type ClickSample,
+  type ClickTrailInput,
   type EnvReport,
   type Signal,
+  type TrailPoint,
 } from '../src';
 
 const KEY = 'test-server-key';
@@ -402,6 +410,374 @@ describe('滑块轨迹', () => {
     const flat = human.map(([t, x]) => [t, x, 0] as [number, number, number]);
     assert.equal(analyzeSliderTrail(flat, { touch: true, moved: 150 }).human, true);
     assert.equal(analyzeSliderTrail(flat, { touch: false, moved: 150 }).human, false);
+  });
+});
+
+describe('点字点击轨迹', () => {
+  // ---------- 合成轨迹 ----------
+  // 题面 320×200 上三个字框的中心，两两至少隔 65 像素（字框 54 像素、留两成空隙时中心的最小距离）。
+  type Pt = { x: number; y: number };
+  interface Trace {
+    clicks: ClickSample[];
+    trail: TrailPoint[];
+    readyAt: number;
+  }
+  const oneDecimal = (v: number): number => Math.round(v * 10) / 10;
+  const inside = (p: Pt): boolean => p.x >= 0 && p.y >= 0 && p.x <= 320 && p.y <= 200;
+
+  /** 可重复的随机数。合成轨迹要可复现：出了问题能重跑同一批。 */
+  const seeded = (seed: number): (() => number) => {
+    let s = seed >>> 0;
+    return () => {
+      s = (s + 0x6d2b79f5) >>> 0;
+      let t = s;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+
+  const targets = (rand: () => number): Pt[] => {
+    const out: Pt[] = [];
+    while (out.length < 3) {
+      const p = { x: 20 + rand() * 280, y: 20 + rand() * 160 };
+      if (out.every((q) => Math.hypot(q.x - p.x, q.y - p.y) >= 65)) out.push(p);
+    }
+    return out;
+  };
+
+  interface MoveSpec {
+    /** 这一段移动持续多久。 */
+    duration: number;
+    /** 先快后慢的程度：位置 = 进度 ^(1/exponent)。1 是匀速。 */
+    exponent: number;
+    /** 横向抖动的幅度（像素）。 */
+    jitter: number;
+    /** 路线弯多少：中点偏出连线多少像素（有正有负）。 */
+    bow: number;
+    /** 随机噪声的幅度。 */
+    noise: number;
+    /** 路上停一下的概率。 */
+    hesitate: number;
+  }
+
+  /** 一次移动的采样。和客户端一样：每 16 毫秒左右一个，偶尔隔 32 毫秒，坐标留一位小数。 */
+  const move = (from: Pt, to: Pt, t0: number, spec: MoveSpec, rand: () => number): TrailPoint[] => {
+    const out: TrailPoint[] = [];
+    const steps = Math.max(1, Math.round(spec.duration / 16.5));
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const nx = -dy / len;
+    const ny = dx / len;
+    const phase = rand() * Math.PI * 2;
+    const freq = 0.7 + rand() * 1.3;
+    const phase2 = rand() * Math.PI * 2;
+    const freq2 = 3 + rand() * 4;
+    const pauseAt = rand() < spec.hesitate ? 0.3 + rand() * 0.4 : -1;
+    const pauseMs = 100 + rand() * 150;
+    let t = t0;
+    let last: Pt = from;
+    for (let i = 1; i <= steps; i += 1) {
+      const s = i / steps;
+      const e = s ** (1 / spec.exponent);
+      // 抖动是两个频率的正弦叠加（慢的摆动加快的颤动）加噪声，都作用在前进方向的垂直方向上。
+      const off = spec.bow * 4 * s * (1 - s) + spec.jitter * (Math.sin(2 * Math.PI * freq * s + phase) + 0.35 * Math.sin(2 * Math.PI * freq2 * s + phase2)) + (rand() - 0.5) * 2 * spec.noise;
+      const p: Pt = { x: from.x + dx * e + nx * off, y: from.y + dy * e + ny * off };
+      t += 16 + (rand() < 0.06 ? 16 : 0) + rand();
+      out.push([Math.round(t), oneDecimal(p.x), oneDecimal(p.y)]);
+      if (pauseAt > 0 && s >= pauseAt && s - 1 / steps < pauseAt) {
+        t += pauseMs;
+        out.push([Math.round(t), oneDecimal(last.x), oneDecimal(last.y)]);
+      }
+      last = p;
+    }
+    return out;
+  };
+
+  /** 机械的匀速：沿一条弧线按弧长等分取点，每一步的长度完全一样。弧线留在题面里（指针出了题面客户端就记不到采样）。 */
+  const uniformCurve = (from: Pt, to: Pt, t0: number, rand: () => number): TrailPoint[] => {
+    const ctrl: Pt = { x: Math.min(305, Math.max(15, (from.x + to.x) / 2 + (rand() * 2 - 1) * 60)), y: Math.min(185, Math.max(15, (from.y + to.y) / 2 + (rand() * 2 - 1) * 60)) };
+    const at = (s: number): Pt => ({ x: (1 - s) ** 2 * from.x + 2 * (1 - s) * s * ctrl.x + s * s * to.x, y: (1 - s) ** 2 * from.y + 2 * (1 - s) * s * ctrl.y + s * s * to.y });
+    // 先把弧线密采样一遍，记下每个点到起点的弧长，再按弧长等分取点。
+    const dense: Pt[] = [];
+    const cum: number[] = [0];
+    for (let i = 0; i <= 400; i += 1) {
+      const p = at(i / 400);
+      if (i > 0) cum.push(cum[i - 1]! + Math.hypot(p.x - dense[i - 1]!.x, p.y - dense[i - 1]!.y));
+      dense.push(p);
+    }
+    const total = cum[cum.length - 1]!;
+    const steps = 9 + Math.floor(rand() * 15);
+    const out: TrailPoint[] = [];
+    let t = t0;
+    let k = 0;
+    for (let i = 1; i <= steps; i += 1) {
+      const want = (total * i) / steps;
+      while (k < 400 && cum[k + 1]! < want) k += 1;
+      // 落在两个密采样点之间：按弧长线性插值，每一步的长度才是严格相等的。
+      const f = (want - cum[k]!) / Math.max(1e-9, cum[k + 1]! - cum[k]!);
+      const a = dense[k]!;
+      const b = dense[Math.min(400, k + 1)]!;
+      t += 16 + rand();
+      out.push([Math.round(t), oneDecimal(a.x + (b.x - a.x) * f), oneDecimal(a.y + (b.y - a.y) * f)]);
+    }
+    return out;
+  };
+
+  /** 交卷时的样子：点击自己也在轨迹里留一个采样（时刻和点击记录相同）。 */
+  const finish = (trail: TrailPoint[], clicks: ClickSample[], readyAt: number): Trace => {
+    for (const c of clicks) trail.push([c.t, c.x, c.y]);
+    return { clicks, trail: trail.sort((a, b) => a[0] - b[0]), readyAt };
+  };
+
+  interface HumanOpts {
+    /** 题目画好到第一次点击：反应时间。 */
+    reaction: [number, number];
+    /** 每段移动持续多久。 */
+    move: [number, number];
+    /** 两次点击之间，移动和停留之外的时间：看提示、找下一个字。 */
+    idle: [number, number];
+    /** 到了字上停多久再按。 */
+    dwell: [number, number];
+    /** 抖动的幅度。 */
+    jitter: [number, number];
+    bow: number;
+    /** 一开始指针在画布外面的概率（在外面时客户端记不到采样）。 */
+    outside: number;
+    /** 两次点击之间的间隔固定为这么多毫秒；null 表示按 move、idle、dwell 随机。 */
+    fixedGap: number | null;
+    /** 每段移动在半路停一下的概率。 */
+    hesitate: number;
+  }
+
+  /**
+   * 像人的一组：反应时间 600–2000 毫秒；每段移动 150–450 毫秒、先快后慢、带 ±1–4 像素的抖动和一点弧度、偶尔在半路停一下；
+   * 到了字上随机停 150–600 毫秒再按，两次点击之间另有 50–250 毫秒看提示、找字；落点有 ±2 像素的误差。参数都在范围内随机取。
+   */
+  const humanTrace = (rand: () => number, over: Partial<HumanOpts> = {}): Trace => {
+    const o: HumanOpts = { reaction: [600, 2000], move: [150, 450], idle: [50, 250], dwell: [150, 600], jitter: [1, 4], bow: 14, outside: 0.5, fixedGap: null, hesitate: 0.25, ...over };
+    const pick = (range: [number, number]): number => range[0] + rand() * (range[1] - range[0]);
+    const readyAt = 200 + rand() * 600;
+    const pts = targets(rand);
+    const trail: TrailPoint[] = [];
+    const clicks: ClickSample[] = [];
+    let at: Pt = rand() < o.outside ? { x: -150 + rand() * 620, y: -120 + rand() * 440 } : { x: rand() * 320, y: rand() * 200 };
+    /**
+     * 从 from 移到 to，在 clickAt 按下去。移动在 clickAt 之前 duration + dwell 毫秒开始。
+     * 半路真的停了的话移动会更长，按下去的时刻顺延到移动结束后至少 40 毫秒。
+     */
+    const leg = (from: Pt, to: Pt, plannedClick: number, duration: number, dwell: number): number => {
+      const spec: MoveSpec = { duration, exponent: 1.6 + rand() * 1.4, jitter: pick(o.jitter), bow: (rand() * 2 - 1) * o.bow, noise: 0.5, hesitate: o.hesitate };
+      let last = plannedClick - dwell;
+      for (const s of move(from, to, plannedClick - dwell - duration, spec, rand)) {
+        if (inside({ x: s[1], y: s[2] })) trail.push(s);
+        last = s[0];
+      }
+      const clickAt = Math.max(plannedClick, last + 40);
+      const c = { t: Math.round(clickAt), x: oneDecimal(to.x + (rand() - 0.5) * 4), y: oneDecimal(to.y + (rand() - 0.5) * 4) };
+      clicks.push(c);
+      at = { x: c.x, y: c.y };
+      return clickAt;
+    };
+    // 第一次点击：题目画好之后 reaction 毫秒。这段时间里找字、移过去、停一下再按，所以移动和停留合起来不能超过它。
+    const budget = pick(o.reaction);
+    const firstDuration = o.move[0] + rand() * Math.max(0, Math.min(o.move[1], budget - 250) - o.move[0]);
+    const firstDwell = Math.max(100, (budget - firstDuration) * (0.6 + rand() * 0.4));
+    let clickAt = leg(at, pts[0]!, readyAt + budget, firstDuration, firstDwell);
+    for (let i = 1; i < pts.length; i += 1) {
+      let duration = pick(o.move);
+      let dwell = pick(o.dwell);
+      let idle = pick(o.idle);
+      if (o.fixedGap !== null) {
+        // 间隔固定：上一次点击到这一次点击正好 fixedGap 毫秒。
+        idle = 50 + rand() * 100;
+        duration = o.move[0] + rand() * Math.max(0, Math.min(o.move[1], o.fixedGap - idle - 300) - o.move[0]);
+        dwell = o.fixedGap - idle - duration;
+      }
+      clickAt = leg(at, pts[i]!, clickAt + idle + duration + dwell, duration, dwell);
+    }
+    return finish(trail, clicks, readyAt);
+  };
+
+  type RobotKind = 'teleport' | 'linear' | 'straight' | 'uniform';
+  interface RobotOpts {
+    /** 题目画好到第一次点击的毫秒数。 */
+    reaction: number;
+    /** 两次点击之间固定隔多久；null 表示每次点击之后随机再等 150–600 毫秒才开始挪。 */
+    fixedGap: number | null;
+  }
+
+  /**
+   * 机械的几组：
+   *   teleport  指针瞬移到字框正中就点（轨迹里每个字只有一个采样）；
+   *   linear    沿直线匀速挪过去（约 20 步）；
+   *   straight  沿直线挪过去，但先快后慢；
+   *   uniform   沿弧线匀速挪过去。
+   */
+  const robotTrace = (rand: () => number, kind: RobotKind, o: RobotOpts): Trace => {
+    const readyAt = 300;
+    const pts = targets(rand);
+    const trail: TrailPoint[] = [];
+    const clicks: ClickSample[] = [];
+    let at: Pt = { x: 160, y: 100 };
+    let prevClick: number | null = null;
+    for (const p of pts) {
+      // 先按从 0 开始生成移动，再整体平移到点击之前：最后一个采样在点击前 10 毫秒。
+      const spec: MoveSpec | null =
+        kind === 'linear' ? { duration: 320, exponent: 1, jitter: 0, bow: 0, noise: 0, hesitate: 0 } : kind === 'straight' ? { duration: 150 + rand() * 300, exponent: 1.6 + rand() * 1.4, jitter: 0, bow: 0, noise: 0, hesitate: 0 } : null;
+      const raw = kind === 'teleport' ? [] : kind === 'uniform' ? uniformCurve(at, p, 0, rand) : move(at, p, 0, spec!, rand);
+      const span = raw.length > 0 ? raw[raw.length - 1]![0] : 0;
+      // 点击的时刻：题目画好之后至少要把移动走完；和上一次点击之间隔 gap（移动更长的话就等移动走完）。
+      const gap = o.fixedGap ?? 150 + rand() * 450;
+      const clickAt = Math.max(readyAt + o.reaction, readyAt + span + 20, prevClick === null ? 0 : prevClick + Math.max(gap, span + 20));
+      if (kind === 'teleport') trail.push([clickAt - 1, oneDecimal(p.x), oneDecimal(p.y)]);
+      else {
+        const shift = clickAt - 10 - span;
+        for (const s of raw) if (inside({ x: s[1], y: s[2] })) trail.push([s[0] + shift, s[1], s[2]]);
+      }
+      clicks.push({ t: clickAt, x: oneDecimal(p.x), y: oneDecimal(p.y) });
+      at = { x: p.x, y: p.y };
+      prevClick = clickAt;
+    }
+    return finish(trail, clicks, readyAt);
+  };
+
+  const analyze = (trace: ClickTrailInput | null, opts: { touch?: boolean; expected?: number } = {}) => analyzeClickTrail(trace, { touch: false, expected: 3, ...opts });
+  /** 把 reasons 归到各项的编号上，方便统计是哪一项拦下的。 */
+  const tags = (r: { reasons: string[] }): string[] => r.reasons.map((x) => (/就点了/.test(x) ? 'a' : /几乎没有移动|瞬移/.test(x) ? 'b' : /笔直/.test(x) ? 'd' : /匀速/.test(x) ? 'e' : x));
+
+  it('像人的一组（1000 组，参数随机取）全部通过', () => {
+    const rand = seeded(20261222);
+    const total = 1000;
+    let human = 0;
+    let rhythm = 0;
+    const hits: Record<string, number> = {};
+    for (let i = 0; i < total; i += 1) {
+      const r = analyze(humanTrace(rand));
+      if (r.human) human += 1;
+      for (const tag of tags(r)) hits[tag] = (hits[tag] ?? 0) + 1;
+      if (r.notes.length > 0) rhythm += 1;
+    }
+    console.log(`      像人的一组：${total} 组，判为像人 ${human}/${total}（${((human / total) * 100).toFixed(1)}%）；各项命中 ${JSON.stringify(hits)}；另外「点击间隔几乎一样」这个观察出现了 ${rhythm} 组（${((rhythm / total) * 100).toFixed(1)}%），所以它不单独定罪`);
+    assert.deepEqual(hits, {});
+    assert.equal(human, total);
+  });
+
+  it('机械的四组（各 1000 组）全部拦下', () => {
+    const groups: Array<[string, RobotKind, RobotOpts]> = [
+      ['瞬移点击、间隔固定 800 毫秒、反应 300 毫秒', 'teleport', { reaction: 300, fixedGap: 800 }],
+      ['瞬移点击、间隔随机、反应 700 毫秒', 'teleport', { reaction: 700, fixedGap: null }],
+      ['匀速直线 + 固定间隔 700 毫秒、反应 700 毫秒', 'linear', { reaction: 700, fixedGap: 700 }],
+      ['完全笔直（先快后慢）、间隔随机', 'straight', { reaction: 700, fixedGap: null }],
+      ['匀速（走弧线）、间隔随机', 'uniform', { reaction: 700, fixedGap: null }],
+    ];
+    for (const [label, kind, opts] of groups) {
+      const rand = seeded(777);
+      const total = 1000;
+      let blocked = 0;
+      let rhythm = 0;
+      const hits: Record<string, number> = {};
+      for (let i = 0; i < total; i += 1) {
+        const r = analyze(robotTrace(rand, kind, opts));
+        if (!r.human) blocked += 1;
+        for (const tag of tags(r)) hits[tag] = (hits[tag] ?? 0) + 1;
+        if (r.notes.length > 0) rhythm += 1;
+      }
+      console.log(`      机械：${label}：${total} 组，拦下 ${blocked}/${total}（${((blocked / total) * 100).toFixed(1)}%）；各项命中 ${JSON.stringify(hits)}${rhythm > 0 ? `；节奏固定 ${rhythm} 组` : ''}`);
+      assert.equal(blocked, total, label);
+    }
+  });
+
+  it('a 反应时间：题目画好不到 450 毫秒就点的不像人；600 毫秒以上没事；没报 readyAt 时不查', () => {
+    const rand = seeded(1);
+    const quick = analyze(humanTrace(rand, { reaction: [200, 440], hesitate: 0 }));
+    assert.equal(quick.human, false);
+    assert.ok(quick.reasons.some((x) => /毫秒就点了第一次/.test(x)), quick.reasons.join('；'));
+    const slow = analyze(humanTrace(rand, { reaction: [600, 2000] }));
+    assert.equal(slow.human, true, slow.reasons.join('；'));
+    // 题目画好的时刻没上报：按不查反应时间处理（比如第三方自己实现的上报，只带了点击记录）。
+    assert.equal(analyze({ ...humanTrace(seeded(2), { reaction: [100, 200], hesitate: 0 }), readyAt: null }).human, true);
+  });
+
+  it('b 轨迹太稀：两次点击之间没有移动采样、或者移动不到 80 毫秒的不像人；像人的移动没事', () => {
+    const rand = seeded(3);
+    const teleported = analyze(robotTrace(rand, 'teleport', { reaction: 700, fixedGap: null }));
+    assert.equal(teleported.human, false);
+    assert.ok(teleported.reasons.length >= 2 && teleported.reasons.every((x) => /几乎没有移动/.test(x)), teleported.reasons.join('；'));
+    // 有 4 个采样，但从头到尾只用了 50 毫秒左右：照样是瞬移。
+    const fast = humanTrace(rand, { reaction: [600, 2000], move: [70, 70], outside: 0, hesitate: 0 });
+    const fastR = analyze(fast);
+    assert.equal(fastR.human, false);
+    assert.ok(fastR.reasons.some((x) => /瞬移过去/.test(x)), fastR.reasons.join('；'));
+    assert.equal(analyze(humanTrace(rand, { reaction: [600, 2000], outside: 0 })).human, true);
+  });
+
+  it('d 完全笔直：沿直线挪过去的（哪怕先快后慢）不像人；带抖动的没事', () => {
+    const rand = seeded(4);
+    const straight = analyze(robotTrace(rand, 'straight', { reaction: 700, fixedGap: null }));
+    assert.equal(straight.human, false);
+    assert.ok(straight.reasons.length >= 1 && straight.reasons.every((x) => /笔直的线/.test(x)), straight.reasons.join('；'));
+    // 抖动只有 1 像素（范围的下限）也不能算笔直。
+    assert.equal(analyze(humanTrace(rand, { jitter: [1, 1], bow: 0 })).human, true);
+  });
+
+  it('e 匀速：沿弧线匀速走的（路线不直、间隔随机）不像人；先快后慢的没事', () => {
+    const rand = seeded(5);
+    const uniform = analyze(robotTrace(rand, 'uniform', { reaction: 700, fixedGap: null }));
+    assert.equal(uniform.human, false);
+    assert.ok(uniform.reasons.some((x) => /匀速挪过去/.test(x)), uniform.reasons.join('；'));
+    assert.equal(analyze(humanTrace(rand)).human, true);
+  });
+
+  it('c 固定节奏：间隔几乎相等的认得出来；但三个字只能比一对间隔，真人也常碰巧相差不大，所以只记下来、不单独定罪', () => {
+    assert.equal(fixedRhythm([{ t: 0, x: 0, y: 0 }, { t: 803, x: 1, y: 1 }, { t: 1601, x: 2, y: 2 }]), true);
+    assert.equal(fixedRhythm([{ t: 0, x: 0, y: 0 }, { t: 300, x: 1, y: 1 }, { t: 1500, x: 2, y: 2 }]), false, '差太多');
+    assert.equal(fixedRhythm([{ t: 0, x: 0, y: 0 }, { t: 200, x: 1, y: 1 }, { t: 400, x: 2, y: 2 }]), false, '点得很快的不算');
+    assert.equal(fixedRhythm([{ t: 0, x: 0, y: 0 }, { t: 800, x: 1, y: 1 }, { t: 1600, x: 2, y: 2 }, { t: 2400, x: 3, y: 3 }, { t: 3550, x: 4, y: 4 }]), false, '四次点击里有一对差得多');
+    assert.equal(fixedRhythm([{ t: 0, x: 0, y: 0 }, { t: 800, x: 1, y: 1 }]), false, '只点两次无从比较');
+    // 移动像人、但每次点击之间的间隔一模一样：记下这个观察，判定仍然通过。
+    const steady = analyze(humanTrace(seeded(6), { fixedGap: 700, hesitate: 0 }));
+    assert.equal(steady.human, true, steady.reasons.join('；'));
+    assert.equal(steady.notes.length, 1, steady.notes.join('；'));
+    assert.match(steady.notes[0]!, /点击间隔几乎一样（700、700 毫秒）/);
+    // 和别的项一起出现时也照记，事件里能看到「连节奏都是定死的」。
+    const linear = analyze(robotTrace(seeded(7), 'linear', { reaction: 700, fixedGap: 700 }));
+    assert.equal(linear.human, false);
+    assert.equal(linear.notes.length, 1);
+  });
+
+  it('触屏：不查移动，反应时间照样查', () => {
+    const rand = seeded(8);
+    const taps = robotTrace(rand, 'teleport', { reaction: 300, fixedGap: null });
+    const touch = analyze(taps, { touch: true });
+    assert.equal(touch.human, false);
+    assert.deepEqual(touch.reasons, ['题目出来 300 毫秒就点了第一次']);
+    assert.equal(analyze(robotTrace(rand, 'teleport', { reaction: 700, fixedGap: null }), { touch: true }).human, true, '手指点按之间没有移动采样是正常的');
+    assert.equal(analyze(robotTrace(rand, 'linear', { reaction: 700, fixedGap: null }), { touch: true }).human, true, '说自己是触屏就不看指针怎么动的');
+  });
+
+  it('没有点击记录、记录和答案对不上、内容不合法', () => {
+    assert.deepEqual(analyze(null), { human: false, reasons: [NO_CLICK_RECORD], notes: [], samples: 0 });
+    assert.equal(normalizeClickTrail(undefined), null);
+    assert.equal(normalizeClickTrail({}), null);
+    assert.equal(normalizeClickTrail({ clicks: [], trail: [[0, 1, 2]] }), null, '一条有效的点击都没有');
+    assert.equal(normalizeClickTrail({ clicks: [{ t: 'a', x: 1, y: 1 }], readyAt: 1 }), null);
+    assert.deepEqual(analyzeClickTrail(null, { touch: true }), { human: false, reasons: [NO_CLICK_RECORD], notes: [], samples: 0 }, '触屏也要有点击记录');
+    // 非法的条目丢掉，其余的照用；时刻不是非负有限数的 readyAt 当没报。
+    const kept = normalizeClickTrail({ clicks: [{ t: 900, x: 5, y: 6 }, { t: 1, x: 'no', y: 2 }, 'x', { t: 300, x: 1, y: 2 }], trail: [[1, 1, 1], [1, 2], 'x', [2, 2, 2]], readyAt: -5 });
+    assert.deepEqual(kept, { clicks: [{ t: 300, x: 1, y: 2 }, { t: 900, x: 5, y: 6 }], trail: [[1, 1, 1], [2, 2, 2]], readyAt: null });
+    assert.equal(normalizeClicks([{ t: 1, x: 1, y: 1 }])?.length, 1);
+    // 答案里有 3 个点，点击记录只有 2 条：等于有一次点击没有轨迹可查。
+    const rand = seeded(9);
+    const trace = humanTrace(rand, { reaction: [600, 2000] });
+    const short = analyze({ ...trace, clicks: trace.clicks.slice(0, 2) });
+    assert.equal(short.human, false);
+    assert.ok(short.reasons.includes('点击记录有 2 条，答案里有 3 个点'), short.reasons.join('；'));
+    // 轨迹里一条都没有：两次点击之间都没有移动采样。
+    const noTrail = analyze({ ...trace, trail: [] });
+    assert.equal(noTrail.human, false);
+    assert.ok(noTrail.reasons.every((x) => /几乎没有移动（0 个采样）/.test(x)), noTrail.reasons.join('；'));
   });
 });
 

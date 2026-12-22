@@ -117,7 +117,8 @@ async function request<T>(method: string, path: string, options: RequestOptions 
     }
   }
   // 登录接口自己的 401 不算会话失效，其余接口的 401 都说明没登录或会话过期了。
-  if (res.status === 401 && !path.startsWith('/auth/')) {
+  // 例外：改密码时当前密码不对也是 401（错误码 WRONG_PASSWORD），那和会话无关，不能把人踢回登录页。
+  if (res.status === 401 && !path.startsWith('/auth/') && extractError(parsed)?.code !== 'WRONG_PASSWORD') {
     window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
   }
   if (!res.ok) throw new ApiError(res.status, parsed);
@@ -129,5 +130,6 @@ export const api = {
   post: <T>(path: string, body?: unknown, query?: Record<string, QueryValue>) => request<T>('POST', path, { body, query }),
   put: <T>(path: string, body?: unknown) => request<T>('PUT', path, { body }),
   patch: <T>(path: string, body?: unknown) => request<T>('PATCH', path, { body }),
-  delete: <T>(path: string) => request<T>('DELETE', path),
+  // DELETE 也可以带请求体：注销账号这类危险操作要服务端再核对一遍邮箱。
+  delete: <T>(path: string, body?: unknown) => request<T>('DELETE', path, { body }),
 };

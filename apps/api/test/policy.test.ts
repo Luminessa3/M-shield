@@ -46,6 +46,31 @@ describe('策略', () => {
     assert.equal(siteDto.policyVersion, 2);
   });
 
+  it('策略可以用 base64 编码的形式保存（线上必须用这种：边缘防火墙会拦掉含敏感路径的请求体）', async () => {
+    const { site } = await createSite(ctx, ctx.a, { name: '编码保存' });
+    const doc = defaultPolicyDocument('protect');
+    doc.thresholds.block = 86;
+    // 蜜罐路径就是会触发边缘防火关的那类字符串，确认原样带着它也能存。
+    assert.ok(doc.waf.honeypotPaths.some((p) => p.includes('.env')));
+    const encode = (value: unknown): string => Buffer.from(JSON.stringify(value), 'utf8').toString('base64');
+    const res = await api(ctx, ctx.a, 'PUT', url(site.id), { documentBase64: encode(doc), note: '编码保存' });
+    assert.equal(res.statusCode, 200, res.body);
+    assert.equal(body<PolicyStateDto>(res).effective.thresholds.block, 86);
+    assert.equal(body<PolicyStateDto>(res).current.note, '编码保存');
+    // 编码坏了、解开后不是对象、两个都没给：都是 400，并且说清楚原因。
+    const broken = await api(ctx, ctx.a, 'PUT', url(site.id), { documentBase64: '这不是 base64' });
+    assert.equal(broken.statusCode, 400);
+    assert.equal(body<{ error: { code: string } }>(broken).error.code, 'INVALID_DOCUMENT_BASE64');
+    const notObject = await api(ctx, ctx.a, 'PUT', url(site.id), { documentBase64: Buffer.from('[1,2]').toString('base64') });
+    assert.equal(notObject.statusCode, 400);
+    assert.equal(body<{ error: { code: string } }>(notObject).error.code, 'INVALID_DOCUMENT_BASE64');
+    assert.equal((await api(ctx, ctx.a, 'PUT', url(site.id), { note: '什么都没给' })).statusCode, 400);
+    // 解开之后照样要做完整的结构校验：未知字段不能悄悄混进去。
+    const smuggled = await api(ctx, ctx.a, 'PUT', url(site.id), { documentBase64: encode({ ...doc, nope: 1 }) });
+    assert.equal(smuggled.statusCode, 400, smuggled.body);
+    assert.equal(body<PolicyStateDto>(await api(ctx, ctx.a, 'GET', url(site.id))).activeVersion, 2, '失败的几次都不该生成新版本');
+  });
+
   it('阈值顺序不对时被拒绝，并说明原因', async () => {
     const { site } = await createSite(ctx, ctx.a, { name: '坏阈值' });
     const doc = defaultPolicyDocument('protect');

@@ -2,11 +2,12 @@ import { App as AntdApp, Alert, Button, Card, Col, ColorPicker, Form, Input, Pop
 import { useState } from 'react';
 import { useOutletContext } from 'react-router';
 import type { ChallengeAppearance, PolicyDocument } from '@mshield/protocol';
-import { ApiError, errorDetailText, errorMessage } from '../../api/client';
+import { errorMessage } from '../../api/client';
 import { useIntegration, usePolicy, useSavePolicy } from '../../api/queries';
 import { CenteredLoading, ErrorState } from '../../components/Page';
 import { sitePath } from '../../sites/siteNav';
 import type { SiteOutletContext } from './SiteLayout';
+import { policySaveErrorText } from './policy/shared';
 
 const DEFAULTS: ChallengeAppearance = { title: '正在验证您的访问', description: '为了保护网站安全，请稍等片刻，完成验证后自动进入。', brandColor: '#3b6cf6' };
 
@@ -43,7 +44,7 @@ export function ChallengeAppearancePage() {
           message.success('外观已保存并生效');
           setError(null);
         },
-        onError: (err) => setError([errorMessage(err), err instanceof ApiError ? errorDetailText(err) : ''].filter(Boolean).join('：')),
+        onError: (err) => setError(policySaveErrorText(err)),
       },
     );
   };

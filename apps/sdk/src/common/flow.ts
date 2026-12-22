@@ -61,7 +61,9 @@ export async function runShieldFlow(opts: FlowOptions): Promise<FlowResult> {
           challengeId: step.challenge.challengeId,
           answer: answer.answer,
           ...(answer.trail && answer.trail.length > 1 ? { trail: answer.trail } : {}),
-          touch: answer.keyboard === true,
+          // 点字题的点击记录、题目画好的时刻：服务端用它看点击的节奏和移动像不像人。没有记录按不像人处理，所以只要有一点就带上。
+          ...(answer.clicks && answer.clicks.length > 0 ? { clicks: answer.clicks, readyAt: answer.readyAt } : {}),
+          touch: answer.keyboard === true || answer.touch === true,
           keyboard: answer.keyboard === true ? true : undefined,
           ...body(),
         });

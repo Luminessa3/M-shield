@@ -1,11 +1,16 @@
-import { createBrowserRouter, Navigate } from 'react-router';
+import { createBrowserRouter, Navigate, Outlet } from 'react-router';
+import { RequireAdmin } from './auth/RequireAdmin';
 import { RequireAuth } from './auth/SessionContext';
 import { AppShell } from './layout/AppShell';
 import { RouteError } from './components/Page';
 import { LoginPage } from './pages/LoginPage';
+import { RegisterPage } from './pages/RegisterPage';
+import { ForgotPasswordPage } from './pages/ForgotPasswordPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { NewSitePage, SitesPage } from './pages/SitesPage';
 import { IpLookupPage } from './pages/IpLookupPage';
+import { AccountPage } from './pages/AccountPage';
+import { AdminPage } from './pages/AdminPage';
 import { SiteLayout } from './pages/site/SiteLayout';
 import { SiteOverviewPage } from './pages/site/SiteOverviewPage';
 import { SetupPage } from './pages/site/SetupPage';
@@ -20,10 +25,14 @@ import { SiteTabPage } from './pages/site/SiteTabPage';
 /**
  * 地址结构：
  * /login                     登录
+ * /register                  注册（要不要邀请码、邮箱验证码由 /auth/settings 决定）
+ * /forgot-password           找回密码
  * /                          总览
  * /sites                     站点列表
  * /sites/new                 新建站点向导（要排在 :siteId 前面，靠静态段优先匹配）
  * /ips                       IP 查询
+ * /account                   账号设置
+ * /admin                     系统管理（只有系统管理员能进，别的用户看到「需要系统管理员权限」）
  * /sites/:siteId             站点概览
  * /sites/:siteId/setup       接入指引
  * /sites/:siteId/events      安全事件
@@ -35,7 +44,16 @@ import { SiteTabPage } from './pages/site/SiteTabPage';
  * /sites/:siteId/<其它>       还没开发的页面，显示说明
  */
 export const router = createBrowserRouter([
-  { path: '/login', element: <LoginPage /> },
+  {
+    // 不用登录的三个页面放在一起，共用一个出错时的兜底页：哪个页面抛了错都显示提示，而不是整页空白。
+    element: <Outlet />,
+    errorElement: <RouteError />,
+    children: [
+      { path: '/login', element: <LoginPage /> },
+      { path: '/register', element: <RegisterPage /> },
+      { path: '/forgot-password', element: <ForgotPasswordPage /> },
+    ],
+  },
   {
     path: '/',
     element: (
@@ -49,6 +67,15 @@ export const router = createBrowserRouter([
       { path: 'sites', element: <SitesPage /> },
       { path: 'sites/new', element: <NewSitePage /> },
       { path: 'ips', element: <IpLookupPage /> },
+      { path: 'account', element: <AccountPage /> },
+      {
+        path: 'admin',
+        element: (
+          <RequireAdmin>
+            <AdminPage />
+          </RequireAdmin>
+        ),
+      },
       {
         path: 'sites/:siteId',
         element: <SiteLayout />,

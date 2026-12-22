@@ -11,7 +11,7 @@ import type { MShieldSdk } from '../global';
 /**
  * 嵌入式防护盾。放在网站自己的页面里：
  *
- *   <script src="https://<防护盾>/shield/cdn/v/<版本>/shield.js" data-sitekey="sk_…"></script>
+ *   <script src="https://<防护盾>/shield/cdn/stable/shield.js" data-sitekey="sk_…"></script>
  *
  * 做的事：
  *   1. 看页面上有没有还有效的通行令牌（Cookie 里的 __mshield_clearance）。

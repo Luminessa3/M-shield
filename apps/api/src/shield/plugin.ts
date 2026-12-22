@@ -31,7 +31,7 @@ import type { ShieldServices, ShieldSettings } from './services';
 import { IMAGE_EXTS, sendStatic } from './static';
 import { SiteStore } from './store';
 import { visitorFromRequest, decodePath, type HeaderMap } from './visitor';
-import { blockedBody, challengeRequiredBody, hostedRoutes, publicApiRoutes } from './api';
+import { blockedBody, challengeRequiredBody, hostedRoutes, publicApiRoutes, SITE_PAUSED_MESSAGE } from './api';
 
 /**
  * 防护盾的入口。挂在控制面同一个进程里：
@@ -112,10 +112,20 @@ export const shieldPlugin: FastifyPluginAsyncTypebox = async (app) => {
   // ---------- 脚本与素材 ----------
   app.get('/shield/cdn/*', async (req, reply) => {
     const rel = (req.params as { '*': string })['*'];
-    return sendStatic(settings.clientDir, rel, req, reply, rel.startsWith('v/') ? 'public, max-age=31536000, immutable' : 'no-cache');
+    // stable/<文件名>：始终是最新版本的脚本，缓存 5 分钟。接入代码默认用它：脚本更新后 5 分钟内自动生效，
+    // 又不用每次页面加载都来服务器确认。带版本号的地址（v/<版本>/…）缓存一年，更新脚本后别人网页里的旧脚本
+    // 要等他们改接入代码才会换；而协议变了以后旧脚本可能过不了验证。
+    const stable = /^stable\/([A-Za-z0-9._-]+\.js)$/.exec(rel);
+    const cache = stable ? 'public, max-age=300' : rel.startsWith('v/') ? 'public, max-age=31536000, immutable' : 'no-cache';
+    return sendStatic(settings.clientDir, stable ? stable[1]! : rel, req, reply, cache);
   });
   // 题目素材只给图片。目录里的 index.json 记着每个字形是哪个字、每张背景的缺口在哪，给了它脚本不用看图就能查表解题。
-  app.get('/shield/assets/*', async (req, reply) => sendStatic(settings.assetsDir, (req.params as { '*': string })['*'], req, reply, 'public, max-age=2592000', IMAGE_EXTS));
+  // 字形图集也不给：出题时服务端已经把每个字逐题变形、以 data URL 发给客户端，图集只剩服务端自己用。
+  app.get('/shield/assets/*', async (req, reply) => {
+    const rel = (req.params as { '*': string })['*'];
+    if (/^glyphs(\/|$)/i.test(rel)) return reply.code(404).send({ error: { code: 'NOT_FOUND', message: '没有这个文件' } });
+    return sendStatic(settings.assetsDir, rel, req, reply, 'public, max-age=2592000', IMAGE_EXTS);
+  });
 
   // ---------- 网站图标 ----------
   // 代理模式下，浏览器会向防护盾域名的根路径要 /favicon.ico（页面自己没声明图标的时候）。给它一个，免得控制台里多一条 404。
@@ -162,6 +172,8 @@ async function handleProxy(svc: ShieldServices, req: FastifyRequest, reply: Fast
   const { slug } = req.params as { slug: string };
   const rt = await svc.store.bySlug(slug);
   if (!rt) return reply.code(404).type('text/plain; charset=utf-8').send('M-Shield: 站点不存在或已下线。\n');
+  // 被系统管理员暂停的站点：不识别、不记录、不回源，整站一律 403。
+  if (rt.paused) return pausedSite(svc, req, reply, rt);
   if (!rt.origin) return reply.code(503).type('text/plain; charset=utf-8').send('M-Shield: 这个站点还没有配置源站。\n');
 
   // 原始地址去掉 /s/<slug> 前缀就是转给源站的部分。不能用它解码后的版本：查询串里的 %20 之类要原样保留。
@@ -250,6 +262,31 @@ async function handleProxy(svc: ShieldServices, req: FastifyRequest, reply: Fast
       svc.recorder.record(rt.site.id, visitor, { ...baseEvent, action: 'block', reasons: j.reasons, score: j.score, status });
     }
   }
+}
+
+/**
+ * 暂停的站点：整站一律 403。浏览器要网页就给一页说明（不带脚本，免得脚本再去调接口），其它请求给 JSON。
+ * 不记事件：站点已经停了，没必要再为它攒数据。
+ */
+function pausedSite(svc: ShieldServices, req: FastifyRequest, reply: FastifyReply, rt: NonNullable<Awaited<ReturnType<SiteStore['bySlug']>>>): FastifyReply {
+  const visitor = visitorFromRequest({ headers: req.headers as HeaderMap, method: req.method, url: req.raw.url ?? '/', socketAddress: req.raw.socket?.remoteAddress ?? null, trustedHops: svc.settings.trustedHops });
+  if (visitor.wantsHtml) {
+    reply.headers(pageHeaders()).type('text/html; charset=utf-8').code(403);
+    return reply.send(
+      renderChallengePage({
+        sitekey: rt.site.site_key,
+        step: { status: 'blocked', message: SITE_PAUSED_MESSAGE },
+        appearance: rt.policy.challenge.appearance,
+        mode: 'proxy',
+        api: '/shield/api/v1',
+        returnMode: 'query',
+        build: svc.settings.build,
+        plain: true,
+        heading: '站点已被暂停',
+      }),
+    );
+  }
+  return reply.code(403).send({ error: { code: 'site-paused', message: SITE_PAUSED_MESSAGE } });
 }
 
 function blockMessageFor(reasons: string[]): string {

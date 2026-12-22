@@ -1,9 +1,11 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest, preHandlerHookHandler } from 'fastify';
+import { clientIpFromHeaders } from '@mshield/shield-core';
 import { timingSafeEqual } from 'node:crypto';
 import type { Config } from '../config';
 import type { Db } from '../db/db';
 import { AppError } from '../lib/errors';
-import { getSession, type AuthContext } from '../modules/auth';
+import { getSession, isAdmin, type AuthContext, type SessionMeta } from '../modules/auth';
+import type { Mailer } from '../modules/email';
 import type { ShieldServices } from '../shield/services';
 
 declare module 'fastify' {
@@ -16,6 +18,8 @@ declare module 'fastify' {
     db: Db;
     /** 防护盾的服务对象：站点缓存、事件记录器、验证引擎的依赖。 */
     shield: ShieldServices;
+    /** 发信服务。注册验证码和找回密码的邮件从它发出去；configured 为 false 时这些功能按「邮件未配置」处理。 */
+    email: Mailer;
   }
 }
 
@@ -105,6 +109,26 @@ export async function registerAuthHooks(app: FastifyInstance): Promise<void> {
 export const requireAuth: preHandlerHookHandler = async (req) => {
   if (!req.auth) throw new AppError(401, 'UNAUTHORIZED', '请先登录');
 };
+
+/** 给系统管理（/api/v1/admin/…）的路由用。没登录是 401，登录了但不是系统管理员是 403。 */
+export const requireAdmin: preHandlerHookHandler = async (req) => {
+  if (!req.auth) throw new AppError(401, 'UNAUTHORIZED', '请先登录');
+  if (!isAdmin(req.auth.user)) throw new AppError(403, 'FORBIDDEN', '需要系统管理员权限');
+};
+
+/**
+ * 这次请求的访客 IP。在反向代理后面时按配置的可信跳数从 X-Forwarded-For 里取（逻辑见 shield-core 的 clientIpFromHeaders）。
+ * 认不出时返回 null：会话记录里就空着，限速那边由调用方自己兜底。
+ */
+export function clientIpOf(req: FastifyRequest): string | null {
+  return clientIpFromHeaders(req.headers, req.raw.socket?.remoteAddress ?? null, { trustedHops: req.server.config.shield.trustedHops })?.ip ?? null;
+}
+
+/** 建会话时记下的「从哪登录的」。 */
+export function sessionMetaOf(req: FastifyRequest): SessionMeta {
+  const ua = req.headers['user-agent'];
+  return { ip: clientIpOf(req), userAgent: typeof ua === 'string' ? ua : null };
+}
 
 /** 给网关调用的内部路由用：校验 Bearer 令牌。 */
 export const requireInternal: preHandlerHookHandler = async (req) => {

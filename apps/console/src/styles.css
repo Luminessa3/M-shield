@@ -102,6 +102,28 @@ a {
   white-space: pre;
 }
 
+/* 「把提示词发给 AI」的文本框：只读、可选中复制，观感和代码片段一致。 */
+.mshield-prompt {
+  display: block;
+  width: 100%;
+  padding: 12px 14px;
+  border: 0;
+  border-radius: 8px;
+  outline: 1px solid transparent;
+  resize: vertical;
+  color: inherit;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  background: rgba(127, 127, 127, 0.08);
+  white-space: pre;
+  overflow: auto;
+}
+
+.mshield-prompt:focus-visible {
+  outline-color: #3b6cf6;
+}
+
 .mshield-threshold-bar {
   display: flex;
   height: 10px;
@@ -148,6 +170,33 @@ a {
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+}
+
+/* 实时页排行的每一行：整行可点，悬停有底色。 */
+.mshield-top-row:hover {
+  background: rgba(128, 128, 128, 0.07);
+}
+
+/* 排行里的小进度条：红色是被拒绝、橙色是被挑战，各占该行请求的比例。 */
+.mshield-topbar {
+  display: flex;
+  width: 72px;
+  height: 6px;
+  border-radius: 3px;
+  overflow: hidden;
+  background: rgba(128, 128, 128, 0.2);
+}
+
+.mshield-topbar > span {
+  height: 100%;
+}
+
+.mshield-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin: 0 3px 0 6px;
 }
 
 /* 顶栏：副标题占满剩余空间并可截断；右侧一组整体不换行。 */

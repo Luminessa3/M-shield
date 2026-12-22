@@ -5,7 +5,7 @@ import type { Db, Queryable } from '../db/db';
 import { effectivePolicy } from '../modules/policies';
 import { activeListEntries } from '../modules/lists';
 import { getOrigin, type OriginRow } from '../modules/origins';
-import { getSiteByKey, getSiteBySlug, getSiteInternal, listAllSites, type SiteWithState } from '../modules/sites';
+import { getSiteByKey, getSiteBySlug, getSiteInternal, isSitePaused, listAllSites, type SiteWithState } from '../modules/sites';
 import { getSiteSecrets } from '../modules/secrets';
 
 /**
@@ -27,6 +27,11 @@ export interface SiteRuntime {
   originKey: string;
   /** 封装交互题答案用的密钥，不对外。由主密钥派生，不落库。 */
   puzzleKey: Buffer;
+  /**
+   * 被系统管理员暂停了。暂停的站点一律按「没有开启防护」处理：整站代理回 403，取题、交卷、校验凭证都回 site-disabled。
+   * 这件事在接口入口处拦（api.ts、plugin.ts），引擎本身不用知道。
+   */
+  paused: boolean;
 }
 
 const TTL_MS = 2_000;
@@ -55,9 +60,9 @@ export class SiteStore {
     return site ? this.load(site) : null;
   }
 
-  /** 把全部站点加载一遍，刷新缓存。启动时和定时调用。返回加载成功的站点数。 */
+  /** 把全部站点加载一遍，刷新缓存。启动时和定时调用。暂停的站点也加载：请求进来时要靠它知道「这个站被暂停了」。返回加载成功的站点数。 */
   async refreshAll(): Promise<number> {
-    const sites = await listAllSites(this.db);
+    const sites = await listAllSites(this.db, { includePaused: true });
     const fresh = new Map<string, Promise<SiteRuntime>>();
     for (const site of sites) {
       try {
@@ -79,9 +84,17 @@ export class SiteStore {
     else this.cache.clear();
   }
 
-  private load(site: SiteWithState): Promise<SiteRuntime> {
+  /**
+   * 站点行是每次请求刚从库里读出来的，缓存里的其它信息最多晚两秒。
+   * 暂停标记单独盯一下：只要它和缓存里的不一样就重新加载，这样管理员暂停或恢复一个站点不用等缓存过期，也不依赖调用方记得 invalidate。
+   */
+  private async load(site: SiteWithState): Promise<SiteRuntime> {
+    const paused = isSitePaused(site);
     const cached = this.cache.get(site.id);
-    if (cached && Date.now() - cached.at < TTL_MS) return cached.loaded;
+    if (cached && Date.now() - cached.at < TTL_MS) {
+      const loaded = await cached.loaded.catch(() => null);
+      if (loaded && loaded.paused === paused) return loaded;
+    }
     const loaded = this.fetch(site);
     this.cache.set(site.id, { at: Date.now(), loaded });
     // 加载失败不留缓存，下次请求重试。
@@ -106,6 +119,7 @@ export class SiteStore {
       powKey: secrets.pow,
       originKey: secrets.origin,
       puzzleKey: createHmac('sha256', this.masterKey).update(`puzzle:${site.id}`).digest(),
+      paused: isSitePaused(site),
     };
   }
 }

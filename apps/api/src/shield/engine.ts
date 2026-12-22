@@ -1,5 +1,6 @@
 import type { CaptchaChallenge, CaptchaVerifyResult, ChallengeKindParam, ListEntryDto, PathRule, ShieldStep, ShieldStartBody, ShieldVerifyBody, SiteMode, SiteverifyError, SiteverifyResult } from '@mshield/protocol';
 import {
+  analyzeClickTrail,
   analyzeSliderTrail,
   checkClickOrder,
   checkSlider,
@@ -14,6 +15,7 @@ import {
   ipPrefix,
   issueToken,
   normalizeBehavior,
+  normalizeClickTrail,
   normalizeEnvReport,
   normalizeIp,
   normalizeTrail,
@@ -101,6 +103,7 @@ export const SIGNAL_LABELS: Record<string, string> = {
   'slider.miss': '滑块落点不对',
   'trail.bot': '轨迹不像人',
   'click.wrong': '点击位置或顺序不对',
+  'click.trail': '点击方式不像人',
   'list.block': '命中封禁名单',
   path: '路径规则',
   'min.level': '需要更高级别验证',
@@ -632,7 +635,7 @@ export async function verifyShield(deps: EngineDeps, rt: SiteRuntime, visitor: V
   if (pre) return { step: pre.step, why: 'blocked', event: { mode: policy.mode, kind: 'request', action: 'block', reasons: pre.reasons, score: 100, hasToken: false, trace: makeTrace(pre.stages, pre.signals) } };
 
   if (body.challengeId) {
-    return verifyPuzzle(deps, rt, visitor, { challengeId: body.challengeId, answer: body.answer, trail: body.trail, touch: body.touch, keyboard: body.keyboard, env: body.env, behavior: body.behavior }, { now, nowSec, captcha: false });
+    return verifyPuzzle(deps, rt, visitor, { challengeId: body.challengeId, answer: body.answer, trail: body.trail, clicks: body.clicks, readyAt: body.readyAt, touch: body.touch, keyboard: body.keyboard, env: body.env, behavior: body.behavior }, { now, nowSec, captcha: false });
   }
 
   // ---- 工作量证明 ----
@@ -680,11 +683,27 @@ interface PuzzleContext {
   captcha: boolean;
 }
 
+/** 交互题交卷时客户端上报的字段。防护盾和人机验证组件共用。 */
+export interface PuzzleAnswerBody {
+  challengeId: string;
+  answer: unknown;
+  /** 滑块题：拖动的轨迹。点字题：指针在题面上的移动采样。 */
+  trail?: unknown;
+  /** 点字题：每次点击的时刻和位置（按点击顺序）、题目画好的时刻。 */
+  clicks?: unknown;
+  readyAt?: unknown;
+  /** 用手指（防护盾和人机验证组件）或者键盘（组件）操作的。 */
+  touch?: boolean;
+  keyboard?: boolean;
+  env?: unknown;
+  behavior?: unknown;
+}
+
 /**
  * 交互题的判分：先验题目的封印（没被改、没过期、没交过），再看答案和轨迹，
  * 最后合上客户端信号决定发令牌、换题还是拒绝。
  */
-async function verifyPuzzle(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor, body: { challengeId: string; answer: unknown; trail?: unknown; touch?: boolean; keyboard?: boolean; env?: unknown; behavior?: unknown }, ctx: PuzzleContext): Promise<Outcome> {
+async function verifyPuzzle(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor, body: PuzzleAnswerBody, ctx: PuzzleContext): Promise<Outcome> {
   const { now, nowSec, captcha } = ctx;
   const policy = rt.policy;
   const ms = normalizeBehavior(body.behavior).durationMs;
@@ -736,8 +755,10 @@ async function verifyPuzzle(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor,
     const x = typeof body.answer === 'number' ? body.answer : Number.NaN;
     ok = checkSlider(x, sealed.x, sealed.w);
     const trail = analyzeSliderTrail(normalizeTrail(body.trail), { touch: body.touch === true || visitor.mobile, moved: Number.isFinite(x) ? Math.abs(x) : 0 });
-    // 用键盘（方向键）移过去的没有轨迹可查。这是给不方便用鼠标的人留的路。
-    human = body.keyboard === true || trail.human;
+    // 用键盘（方向键）移过去的没有轨迹可查。这是给不方便用鼠标的人留的路。但「我用的是键盘」不能只凭客户端的一句话：
+    // 要真有按键记录才认，否则程序带上这个标记就能跳过整项轨迹检查（点字题也是这么判的）。
+    const keyboard = body.keyboard === true && normalizeBehavior(body.behavior).key > 0;
+    human = keyboard || trail.human;
     const offset = Number.isFinite(x) ? Math.round(x - sealed.x) : null;
     summary = `落点偏差 ${offset ?? '?'} 像素，${ok ? '在容差内' : '超出容差'}`;
     if (!ok) extra.push(signal('slider.miss', 60, true, summary));
@@ -762,6 +783,21 @@ async function verifyPuzzle(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor,
       summary = ok ? '点击顺序正确' : '点击顺序不对';
     }
     if (!ok) extra.push(signal('click.wrong', 60, true, summary));
+    // 怎么点的。答案靠看图认字就能拿到，光点对不够，还要看点得像不像人：反应时间、点击之间的移动、节奏。
+    // 「用键盘点的」会跳过这项检查，「用手指点的」只查其中一部分，所以不能只凭客户端的一句话：
+    // 键盘要有按键记录佐证，触屏要 UA 是手机、或者上报的触摸点数大于 0，否则程序只要带上这两个标记就能绕过去。
+    const keyboard = body.keyboard === true && normalizeBehavior(body.behavior).key > 0;
+    const touch = body.touch === true && (visitor.mobile || normalizeEnvReport(body.env).touch > 0);
+    const trail = analyzeClickTrail(normalizeClickTrail({ clicks: body.clicks, trail: body.trail, readyAt: body.readyAt }), { touch, expected: answer.kind === 'points' ? answer.points.length : undefined });
+    human = keyboard || trail.human;
+    const notes = [...trail.reasons, ...trail.notes].join('；');
+    if (!human) {
+      extra.push(signal('click.trail', 50, true, notes));
+      summary += `；${notes}`;
+    } else if (trail.notes.length > 0) {
+      // 判定通过，但「点击间隔几乎一样」这类观察照记进事件，方便事后回看。
+      extra.push(signal('click.trail', 0, false, trail.notes.join('；')));
+    }
   }
   const signals = [...client, ...extra];
   const score = scoreOfSignals(signals);
@@ -863,7 +899,7 @@ export async function beginCaptcha(deps: EngineDeps, rt: SiteRuntime, visitor: V
   return { issued, error: issued ? undefined : 'invalid' };
 }
 
-export async function verifyCaptcha(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor, body: { challengeId: string; answer: unknown; trail?: unknown; env?: unknown; behavior?: unknown; touch?: boolean; keyboard?: boolean }, now = new Date()): Promise<{ result: CaptchaVerifyResult; event?: EventInput }> {
+export async function verifyCaptcha(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor, body: PuzzleAnswerBody, now = new Date()): Promise<{ result: CaptchaVerifyResult; event?: EventInput }> {
   const pre = await precheck(deps, rt, visitor, now, { issue: false });
   if (pre) {
     const blocked = pre.reasons.some((r) => r === 'R_IP_BLOCKLIST' || r === 'R_ASN_BLOCKLIST' || r === 'R_JA3_TOOL' || r === 'R_CHALLENGE_EXHAUSTED' || r === 'R_SCORE_BLOCK');

@@ -2,7 +2,7 @@
  * 嵌入式防护盾：Express 中间件。没有有效通行令牌的访客，打开网页时给「验证页」，调接口时给 403。
  *
  *   const { mshieldGuard, CHALLENGE_PAGE } = require('./express-guard');
- *   app.use(mshieldGuard({ siteKey: process.env.MSHIELD_SITEKEY, scriptUrl: 'https://<防护盾>/shield/cdn/v/<版本>/shield.js' }));
+ *   app.use(mshieldGuard({ siteKey: process.env.MSHIELD_SITEKEY, scriptUrl: 'https://<防护盾>/shield/cdn/stable/shield.js' }));
  *
  * 页面里要放防护盾的脚本（scriptUrl 和这里填的一样），访客通过验证后脚本会把令牌写进 Cookie，再刷新页面。
  * 这个中间件只认 Cookie 里 typ 为 clearance 的令牌。

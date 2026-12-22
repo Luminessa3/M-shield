@@ -1,15 +1,15 @@
-import { Alert, Card, Col, Row, Space, Tag, Typography } from 'antd';
+import { Alert, Card, Col, Empty, Row, Segmented, Space, Spin, Tag, Typography } from 'antd';
 import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useNavigate } from 'react-router';
-import type { EventDto } from '@mshield/protocol';
+import type { EventDto, TopItemDto, TopKind } from '@mshield/protocol';
 import { SITE_MODE_LABELS } from '@mshield/protocol';
 import { errorMessage } from '../../api/client';
-import { seriesQueryOptions, useEvents } from '../../api/queries';
+import { seriesQueryOptions, useEvents, useTop } from '../../api/queries';
 import { EventDrawer } from '../../components/EventDrawer';
 import { ActionTag, ReasonTags } from '../../components/tags';
 import { KpiCard } from '../../components/KpiCard';
-import { TrafficChart } from '../../components/TrafficChart';
+import { TRAFFIC_COLORS, TrafficChart } from '../../components/TrafficChart';
 import { rangeFrom } from '../../components/range';
 import { sitePath } from '../../sites/siteNav';
 import { useOutletContext } from 'react-router';
@@ -17,6 +17,11 @@ import type { SiteOutletContext } from './SiteLayout';
 import { fmtInt, fmtPct, fmtRelative } from '../../components/fmt';
 
 const REFRESH_MS = 2_000;
+/** 排行卡片比事件流刷得慢：被攻击时来源排行不会一秒一变，5 秒足够看出趋势。 */
+const TOP_REFRESH_MS = 5_000;
+
+/** 排行卡片里「被挑战」那一段的颜色。三种挑战级别在这里合成一段，用轻量挑战的橙色。 */
+const CHALLENGED_COLOR = TRAFFIC_COLORS.light;
 
 /**
  * 实时页：最近 15 分钟的请求走势，加上一条每 2 秒刷新的事件流。
@@ -80,6 +85,15 @@ export function RealtimePage() {
         {series.error ? <div style={{ color: '#cf1322', fontSize: 13 }}>{errorMessage(series.error)}</div> : null}
       </Card>
 
+      <Row gutter={[12, 12]}>
+        <Col xs={24} xl={12}>
+          <TopCard siteId={site.id} kind="ip" from={from} title="请求来源 Top 10（IP）" />
+        </Col>
+        <Col xs={24} xl={12}>
+          <TopCard siteId={site.id} kind="path" from={from} title="访问路径 Top 10" />
+        </Col>
+      </Row>
+
       <Card size="small" title="事件流" extra={<Typography.Text type="secondary" style={{ fontSize: 12 }}>最新 30 条，每 2 秒刷新</Typography.Text>} styles={{ body: { padding: 0 } }}>
         {events.error ? (
           <div style={{ padding: 16, color: '#cf1322' }}>{errorMessage(events.error)}</div>
@@ -115,5 +129,88 @@ export function RealtimePage() {
       </Card>
       <EventDrawer siteId={site.id} event={opened} onClose={() => setOpened(null)} />
     </Space>
+  );
+}
+
+const FLAGGED_OPTIONS = [
+  { label: '全部', value: 'all' },
+  { label: '只看被挑战或拒绝', value: 'flagged' },
+];
+
+/**
+ * 排行卡片：最近 15 分钟请求最多的 IP 或路径，每 5 秒刷新。
+ * 每行的小进度条画的是这个键的请求里「被拒绝」「被挑战」各占多少，一眼看出谁在挨打、哪个接口在被刷。
+ * 点 IP 去 IP 查询（地址栏带上这个 IP，过去就自动查），点路径去安全事件（带上关键词筛选，事件页本来就从地址栏读它）。
+ */
+function TopCard({ siteId, kind, from, title }: { siteId: string; kind: 'ip' | 'path'; from: string; title: string }) {
+  const navigate = useNavigate();
+  const [flaggedOnly, setFlaggedOnly] = useState(false);
+  const top = useTop(siteId, kind, from, { flaggedOnly, limit: 10, refetchInterval: TOP_REFRESH_MS });
+  const items = top.data?.items ?? [];
+
+  const open = (key: string) => {
+    if (kind === 'ip') navigate(`/ips?ip=${encodeURIComponent(key)}`);
+    else navigate(`${sitePath(siteId, 'events')}?range=15m&q=${encodeURIComponent(key)}`);
+  };
+
+  return (
+    <Card size="small" title={title} styles={{ body: { padding: 0 } }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', padding: '10px 16px 8px' }}>
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          最近 15 分钟，每 5 秒刷新 ·
+          <span className="mshield-dot" style={{ background: TRAFFIC_COLORS.block }} />
+          拒绝
+          <span className="mshield-dot" style={{ background: CHALLENGED_COLOR }} />
+          挑战（占该行请求的比例）
+        </Typography.Text>
+        <Segmented size="small" value={flaggedOnly ? 'flagged' : 'all'} options={FLAGGED_OPTIONS} onChange={(v) => setFlaggedOnly(v === 'flagged')} aria-label={`${title}的统计范围`} />
+      </div>
+      {top.isPending ? (
+        <div style={{ padding: 24, textAlign: 'center' }}>
+          <Spin />
+        </div>
+      ) : top.error ? (
+        <div style={{ padding: 16, color: '#cf1322' }}>{errorMessage(top.error)}</div>
+      ) : items.length === 0 ? (
+        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={flaggedOnly ? '最近 15 分钟没有被挑战或拒绝的请求' : '最近 15 分钟没有请求'} style={{ padding: 24 }} />
+      ) : (
+        <div style={{ display: 'flex', flexDirection: 'column' }}>
+          {items.map((item, index) => (
+            <TopRow key={item.key} item={item} rank={index + 1} onOpen={open} />
+          ))}
+        </div>
+      )}
+    </Card>
+  );
+}
+
+function TopRow({ item, rank, onOpen }: { item: TopItemDto; rank: number; onOpen: (key: string) => void }) {
+  // 占比按这个键自己的请求数算。「只看被挑战或拒绝」时请求数就是两者之和，条子是满的；「全部」时能看出它有多大部分被处置了。
+  const share = (part: number): number => (item.requests > 0 ? Math.min(100, (part / item.requests) * 100) : 0);
+  return (
+    <button
+      type="button"
+      className="mshield-top-row"
+      onClick={() => onOpen(item.key)}
+      style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10, padding: '8px 16px', border: 0, borderBottom: '1px solid rgba(128,128,128,.15)', cursor: 'pointer', textAlign: 'left', font: 'inherit', color: 'inherit', width: '100%' }}
+    >
+      <span style={{ width: 20, flexShrink: 0, fontSize: 12, opacity: 0.5 }}>{rank}</span>
+      <span className="mshield-mono" style={{ flex: '1 1 120px', minWidth: 0, fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+        {item.key}
+      </span>
+      <span className="mshield-mono" style={{ flexShrink: 0, width: 84, textAlign: 'right', fontSize: 13 }}>
+        {fmtInt(item.requests)}
+        <span style={{ opacity: 0.55, fontSize: 12 }}> 次</span>
+      </span>
+      <span style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }} title={`拒绝 ${fmtPct(item.requests > 0 ? item.blocked / item.requests : null)} · 挑战 ${fmtPct(item.requests > 0 ? item.challenged / item.requests : null)}`}>
+        <span className="mshield-topbar" aria-hidden>
+          <span style={{ width: `${share(item.blocked)}%`, background: TRAFFIC_COLORS.block }} />
+          <span style={{ width: `${share(item.challenged)}%`, background: CHALLENGED_COLOR }} />
+        </span>
+        <span className="mshield-mono" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+          拒绝 {fmtInt(item.blocked)} · 挑战 {fmtInt(item.challenged)}
+        </span>
+      </span>
+    </button>
   );
 }

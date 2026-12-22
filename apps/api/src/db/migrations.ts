@@ -194,4 +194,63 @@ export const MIGRATIONS: readonly Migration[] = [
       `CREATE INDEX used_challenges_exp_idx ON used_challenges(expires_at)`,
     ],
   },
+  {
+    id: '0003-accounts',
+    name: '多用户：系统管理员、站点上限、站点暂停、平台设置、邮箱验证码',
+    statements: [
+      // system_role 是平台层面的角色：admin 是系统管理员，null 是普通用户。
+      // 它和 users.role（账号内的 owner/admin/member）不是一回事：一个账号目前只有一个用户，role 用处不大；
+      // 系统管理员要能跨账号管理所有用户和站点，所以另立一列。
+      `ALTER TABLE users ADD COLUMN system_role text`,
+      // 被系统管理员停用的时间。停用后不能登录，已有会话全部作废。
+      `ALTER TABLE users ADD COLUMN disabled_at timestamptz`,
+      // 这个用户最多能建几个站点。null 表示用平台默认值（platform_settings.default_site_limit）。
+      `ALTER TABLE users ADD COLUMN site_limit integer`,
+      `ALTER TABLE users ADD COLUMN last_login_at timestamptz`,
+      // 会话是从哪台机器、哪个浏览器登录的。用户在「登录设备」里靠这些认出可疑会话。
+      `ALTER TABLE sessions ADD COLUMN ip text`,
+      `ALTER TABLE sessions ADD COLUMN user_agent text`,
+      // 被系统管理员暂停的时间。暂停期间防护盾把这个站点当作「没有开启防护」处理。
+      `ALTER TABLE sites ADD COLUMN paused_at timestamptz`,
+      // 平台设置：开放注册、邀请码、默认站点上限。值是 JSON，一行一项。
+      `CREATE TABLE platform_settings (
+         key text PRIMARY KEY,
+         value jsonb NOT NULL
+       )`,
+      // 邮箱验证码。只存哈希；同一个邮箱同一种用途同时只有一个有效的码（主键），重新发送会覆盖旧的。
+      // attempts 是这个码被填错了几次，到了上限就作废，免得被人把六位数穷举出来。
+      `CREATE TABLE email_codes (
+         email text NOT NULL,
+         purpose text NOT NULL,
+         code_hash text NOT NULL,
+         expires_at timestamptz NOT NULL,
+         created_at timestamptz NOT NULL,
+         attempts integer NOT NULL DEFAULT 0,
+         PRIMARY KEY (email, purpose)
+       )`,
+      `CREATE INDEX email_codes_expires_idx ON email_codes(expires_at)`,
+      // 按时间查或清理分钟聚合（管理后台的 24 小时统计、定时清理）以前只能全表扫，补一个按时间桶的索引。
+      `CREATE INDEX rollups_1m_bucket_idx ON rollups_1m(bucket)`,
+      // 已经在用的库：把现有的那个用户（admin@sam03.org；找不到就取最早注册的那个）提升为系统管理员。
+      // 否则这次升级之后没有任何人能进管理后台。全新的库在这一步没有用户，第一个用户由启动时的 bootstrap 建立，那边会直接给管理员。
+      `UPDATE users
+       SET system_role = 'admin'
+       WHERE id = COALESCE(
+         (SELECT id FROM users WHERE lower(email) = 'admin@sam03.org' ORDER BY created_at, id LIMIT 1),
+         (SELECT id FROM users WHERE system_role IS DISTINCT FROM 'admin' ORDER BY created_at, id LIMIT 1)
+       )`,
+      // 初始是「开放注册 + 需要邀请码」（2026-12-22 定的）：别人凭管理员发的邀请码自助注册，不怕被批量注册。
+      // 管理员随时可以在系统管理里关掉注册，或者改成不需要邀请码。
+      // 邀请码用数据库的随机数生成（gen_random_uuid 是 PostgreSQL 13 起内置的，不依赖扩展），格式 xxxx-xxxx-xxxx。
+      `INSERT INTO platform_settings (key, value) VALUES
+         ('registration_open', 'true'::jsonb),
+         ('invite_required', 'true'::jsonb),
+         ('invite_code', to_jsonb(
+           substr(md5(gen_random_uuid()::text), 1, 4) || '-' ||
+           substr(md5(gen_random_uuid()::text), 1, 4) || '-' ||
+           substr(md5(gen_random_uuid()::text), 1, 4))),
+         ('default_site_limit', '10'::jsonb)
+       ON CONFLICT (key) DO NOTHING`,
+    ],
+  },
 ];

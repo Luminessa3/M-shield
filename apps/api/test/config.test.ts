@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { loadConfig } from '../src/config';
+import { isEmailConfigured } from '../src/modules/email';
 import { isAllowedOrigin, isLoopbackOrigin } from '../src/plugins/auth';
 
 describe('来源白名单', () => {
@@ -123,5 +124,19 @@ describe('配置读取', () => {
     assert.equal(custom.apiUrl, 'https://example.com/wallpaper');
     assert.deepEqual(custom.allowedImageHosts, ['img.example.com', 'cdn.example.org'], '主机名统一小写，去掉空项');
     assert.equal(custom.maxImageBytes, 1024);
+  });
+
+  it('邮件：地址默认是 EmailThing 官方发信接口；令牌和发信地址都填了才算配置好', () => {
+    const none = loadConfig({}, dir).email;
+    // 2026-12-22 对照官方仓库 apps/api/src/routes/v0/README.md 和 npm 包 emailthing 的 src/api.ts 核对过。
+    assert.equal(none.apiUrl, 'https://api.emailthing.app/api/v0/send');
+    assert.equal(isEmailConfigured(none), false, '什么都没填');
+
+    assert.equal(isEmailConfigured(loadConfig({ MESHIELD_EMAIL_API_TOKEN: 'et__abc' }, dir).email), false, '只有令牌不算');
+    assert.equal(isEmailConfigured(loadConfig({ MESHIELD_EMAIL_FROM: 'M-Shield <noreply@example.com>' }, dir).email), false, '只有发信地址不算');
+
+    const full = loadConfig({ MESHIELD_EMAIL_API_TOKEN: ' et__abc ', MESHIELD_EMAIL_FROM: ' M-Shield <noreply@example.com> ', MESHIELD_EMAIL_API_URL: 'https://mail.example.com/api/v0/send' }, dir).email;
+    assert.deepEqual(full, { apiUrl: 'https://mail.example.com/api/v0/send', apiToken: 'et__abc', from: 'M-Shield <noreply@example.com>' }, '首尾空格去掉，地址可以用环境变量换');
+    assert.equal(isEmailConfigured(full), true);
   });
 });

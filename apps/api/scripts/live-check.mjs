@@ -70,7 +70,10 @@ async function main() {
   const setCookie = login.headers.getSetCookie()[0] ?? '';
   check('线上：会话 Cookie 带 Secure、HttpOnly、SameSite', /Secure/i.test(setCookie) && /HttpOnly/i.test(setCookie) && /SameSite=Lax/i.test(setCookie), setCookie.split(';').slice(1).map((s) => s.trim()).join('; '));
   const integration = await json('/api/v1/integration', { headers: { cookie } });
-  check('线上：接入信息里的地址是站点自己的', integration.body?.baseUrl === BASE && String(integration.body?.captchaScript ?? '').startsWith(`${BASE}/shield/cdn/v/`), `${integration.body?.baseUrl} build=${integration.body?.build}`);
+  check('线上：接入信息里的地址是站点自己的', integration.body?.baseUrl === BASE && String(integration.body?.captchaScript ?? '') === `${BASE}/shield/cdn/stable/captcha.js`, `${integration.body?.baseUrl} build=${integration.body?.build}`);
+  // 「稳定版」地址：始终是最新脚本、缓存 5 分钟（接入代码默认用它）。
+  const stable = await fetch(`${BASE}/shield/cdn/stable/captcha.js`);
+  check('线上：脚本的稳定版地址可取、缓存 5 分钟', stable.status === 200 && /max-age=300/.test(stable.headers.get('cache-control') ?? '') && !/immutable/.test(stable.headers.get('cache-control') ?? ''), `${stable.status} ${stable.headers.get('cache-control') ?? ''}`);
 
   const stamp = Date.now().toString(36);
   const ORIGIN = process.env.LIVE_ORIGIN ?? 'https://example.com';
@@ -81,6 +84,15 @@ async function main() {
   try {
     const script = await fetch(`${BASE}/shield/cdn/v/${integration.body.build}/captcha.js`);
     check('线上：访客脚本能取到', script.status === 200 && /javascript/.test(script.headers.get('content-type') ?? ''));
+    // 保存策略。必须用 base64 形式：平台边缘的防火墙会把请求体里含「敏感路径」的请求当成攻击拦掉（空响应体的 403），
+    // 而策略里的蜜罐路径正是这类字符串——2026-12-22 之前线上一直存不了策略，当时的检查没有在线上保存过策略，所以没发现。
+    const policyState = await json(`/api/v1/sites/${site.id}/policy`, { headers: { cookie } });
+    const policyDocument = policyState.body?.current?.document;
+    const encoded = await json(`/api/v1/sites/${site.id}/policy`, { method: 'PUT', headers: { cookie }, body: JSON.stringify({ documentBase64: Buffer.from(JSON.stringify(policyDocument), 'utf8').toString('base64'), note: '线上检查：保存策略' }) });
+    check('线上：保存策略成功', encoded.status === 200 && encoded.body?.activeVersion === 2, `HTTP ${encoded.status}，版本 ${encoded.body?.activeVersion ?? '?'}`);
+    // 对照：原样明文保存。在这个平台上预期被边缘拦掉；只记录，不计入失败（换个平台可能是通的）。
+    const plain = await json(`/api/v1/sites/${site.id}/policy`, { method: 'PUT', headers: { cookie }, body: JSON.stringify({ document: policyDocument, note: '线上检查：明文保存' }) });
+    console.log(`     （对照）明文保存策略：HTTP ${plain.status}${plain.status === 403 ? '，被平台边缘防火墙拦掉，所以控制台用 base64 形式' : plain.status === 200 ? '，这个平台不拦' : ''}`);
     // 题目素材：图片能取到；索引文件不能。索引记着每个字形是哪个字、每张背景的缺口在哪，2026-12-21 发现线上在给，
     // 脚本不用看图、查表就能解题。样本图片的文件名从本地素材目录的索引里拿（线上已经不给索引了）。
     const localIndex = JSON.parse(readFileSync(resolve(here, '..', 'assets', 'puzzles', 'index.json'), 'utf8'));
@@ -116,8 +128,16 @@ async function main() {
       await cp.getByText('总请求', { exact: true }).first().waitFor({ timeout: 30_000 });
       check('线上：控制台登录后进入总览', true);
       await cp.goto(`${BASE}/sites/${site.id}/setup`, { waitUntil: 'networkidle' });
+      // 接入指引按「嵌入式 → 组件 → 整站代理」排，默认显示第一个页签；「访问地址」在整站代理那一页里。
+      await cp.getByText('自己不会做？把这段提示词发给 AI', { exact: false }).first().waitFor({ timeout: 20_000 });
+      check('线上：接入指引页可用（顶部有「把提示词发给 AI」卡片）', true);
+      check(
+        '线上：接入指引的页签顺序是嵌入式优先',
+        (await cp.getByRole('tab', { name: '嵌入式防护盾' }).isVisible()) && (await cp.getByRole('tab', { name: '人机验证组件' }).isVisible()) && (await cp.getByRole('tab', { name: '整站代理' }).isVisible()),
+      );
+      await cp.getByRole('tab', { name: '整站代理' }).click();
       await cp.getByText('访问地址', { exact: true }).waitFor({ timeout: 20_000 });
-      check('线上：接入指引页可用', await cp.getByText(/\/s\/live-[a-z0-9]+\/$/).first().isVisible());
+      check('线上：整站代理的访问地址可用', await cp.getByText(/\/s\/live-[a-z0-9]+\/$/).first().isVisible());
       check('线上：控制台没有脚本错误', consoleErrors.length === 0, consoleErrors.slice(0, 3).join(' | '));
       await consoleCtx.close();
 
@@ -159,7 +179,13 @@ async function main() {
       check('线上：通行令牌 Cookie：Secure + HttpOnly，路径限定在站点下', Boolean(clear?.secure && clear?.httpOnly) && clear?.path === `/s/${site.slug}`, clear ? `path=${clear.path} secure=${clear.secure} httpOnly=${clear.httpOnly}` : '没找到');
       const traceText = await page.evaluate(async () => (await fetch('/cdn-cgi/trace', { cache: 'no-store' })).text());
       const ja3 = traceText.split('\n').find((l) => l.startsWith('ja3=')) ?? '';
-      check('线上：拿到浏览器的 TLS 指纹', /^ja3=[0-9a-f]{32}$/.test(ja3), `${ja3}（浏览器自己发的请求）`);
+      if (/^ja3=[0-9a-f]{32}$/.test(ja3)) {
+        check('线上：拿到浏览器的 TLS 指纹', true, `${ja3}（浏览器自己发的请求）`);
+      } else {
+        // 2026-12-22 起观测到平台边缘不再透传 TLS 指纹（/cdn-cgi/trace 回 ja3=unknown）。这是平台侧的能力变化，不归我们控制；
+        // 没有指纹时那几个信号自动失效，不影响其它判定，所以只如实记一笔，不算失败。
+        check('线上：TLS 指纹（平台这次没有提供，相关信号自动失效）', traceText.includes('ja3='), ja3 || '没有 ja3 这一行');
+      }
       check('线上：验证过程没有脚本错误', errors.length === 0, errors.slice(0, 3).join(' | '));
       await ctx.close();
     } finally {
@@ -168,9 +194,35 @@ async function main() {
 
     const events = await json(`/api/v1/sites/${site.id}/events?limit=10`, { headers: { cookie } });
     const items = events.body?.items ?? [];
-    check('线上：验证过程记成了事件', items.some((e) => e.kind === 'challenge' && e.challenge?.outcome === 'passed'), items.map((e) => `${e.kind}:${e.action}`).join(' '));
+    // 这次访客可能被无感放行、也可能被要求交互验证，取决于风险评分；两种都算「验证过程被记成了事件」。
+    check(
+      '线上：验证过程记成了事件（无感或交互验证都算）',
+      items.some((e) => (e.kind === 'challenge' && e.challenge?.outcome === 'passed') || (e.kind === 'request' && (e.action === 'silent' || e.action === 'pass'))),
+      items.map((e) => `${e.kind}:${e.action}${e.challenge ? `(${e.challenge.outcome})` : ''}`).join(' '),
+    );
     const silent = items.find((e) => e.kind === 'request' && e.action === 'silent');
     check('线上：事件里的访客 IP 是真实 IP', Boolean(silent?.ip) && !/^(10\.|127\.)/.test(silent?.ip ?? ''), silent?.ip ?? '没有请求事件');
+
+    // 账号体系和邮件。本地能发信不代表线上能发：平台容器的出网受限，必须从线上真发一次才算数。
+    // 用「注册验证码」这个接口来试，因为它发信失败会报 502（找回密码接口为了不暴露邮箱是否注册，失败也回 ok）。
+    const authSettings = await json('/api/v1/auth/settings');
+    check('线上：公开的注册设置能取到', authSettings.status === 200 && typeof authSettings.body?.registrationOpen === 'boolean', JSON.stringify(authSettings.body));
+    const me = await json('/api/v1/auth/me', { headers: { cookie } });
+    check('线上：会话信息里有系统角色', me.body?.user?.systemRole === 'admin', `systemRole=${me.body?.user?.systemRole ?? '?'}`);
+    const adminUsers = await json('/api/v1/admin/users?pageSize=1', { headers: { cookie } });
+    check('线上：系统管理接口可用', adminUsers.status === 200 && typeof adminUsers.body?.total === 'number', `HTTP ${adminUsers.status}，用户数 ${adminUsers.body?.total ?? '?'}`);
+    if (authSettings.body?.emailConfigured && process.env.LIVE_TEST_EMAIL === '1') {
+      // 这一跑会真的发一封邮件，默认不跑（免得每次检查都浪费发信额度）：要验证「平台容器连不连得上邮件服务」时，
+      // 设 LIVE_TEST_EMAIL=1 再跑。用「注册验证码」这个接口来试，因为它发信失败会报 502（找回密码接口为了不暴露邮箱是否注册，失败也回 ok）。
+      const adminSettings = await json('/api/v1/admin/settings', { headers: { cookie } });
+      const sent = await json('/api/v1/auth/email-code', { method: 'POST', body: JSON.stringify({ email: EMAIL, purpose: 'register', inviteCode: adminSettings.body?.inviteCode ?? undefined }) });
+      check('线上：邮件服务可用（从线上真发了一封验证码邮件到站长邮箱）', sent.status === 200 && sent.body?.emailRequired === true, `HTTP ${sent.status} ${JSON.stringify(sent.body ?? {}).slice(0, 120)}`);
+    } else {
+      console.log(`     邮件真发信的检查没有跑（${authSettings.body?.emailConfigured ? '要跑请设 LIVE_TEST_EMAIL=1' : '邮件服务没有配置'}）。容器重启、休眠唤醒都不会发信，只有访客点「发送验证码」才会。`);
+    }
+    // 普通用户的界面：首页是登录页；未登录时系统管理的页面会送去登录。
+    const anonAdmin = await json('/api/v1/admin/stats');
+    check('线上：没登录访问不了系统管理', anonAdmin.status === 401, `HTTP ${anonAdmin.status}`);
   } finally {
     const del = await json(`/api/v1/sites/${site.id}`, { method: 'DELETE', headers: { cookie } });
     check('线上：清理测试站点', del.status === 204, `HTTP ${del.status}`);

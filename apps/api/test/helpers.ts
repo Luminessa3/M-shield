@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import type { CreateSiteResult, IngestEvent } from '@mshield/protocol';
 import http from 'node:http';
 import { verifyOriginSignature } from '../src/lib/crypto';
-import { createTestContext, BROWSER_HEADERS, visitorHeaders, type TestAccount, type TestContext } from '../src/testkit';
+import type { PlatformSettings } from '../src/modules/platform';
+import { getPlatformSettings } from '../src/modules/platform';
+import { createTestContext, BROWSER_HEADERS, visitorHeaders, ipHeaders, freshIp, codeFromMail, TEST_EMAIL, TEST_SITE_LIMIT, type TestAccount, type TestContext } from '../src/testkit';
 
-export { createTestContext, visitorHeaders, BROWSER_HEADERS };
+export { createTestContext, visitorHeaders, BROWSER_HEADERS, ipHeaders, freshIp, codeFromMail, TEST_EMAIL, TEST_SITE_LIMIT };
 export type { TestAccount, TestContext };
 
 /** 发一个模拟请求。Fastify 的类型里 inject() 的返回值是个花哨的交叉类型，这里统一成普通的 Promise。 */
@@ -20,6 +22,51 @@ function withPayload(opts: InjectOptions, payload: unknown): InjectOptions {
 /** 以登录账号的身份调控制台接口。 */
 export async function api(ctx: TestContext, account: TestAccount, method: HTTPMethods, url: string, payload?: unknown): Promise<LightMyRequestResponse> {
   return send(ctx, withPayload({ method, url, headers: { cookie: account.cookie } }, payload));
+}
+
+/**
+ * 不带登录，调公开接口（登录、注册、验证码这些）。默认每次换一个新的访客 IP：
+ * 这些接口按 IP 限速，不换 IP 的话一个用例里的几次请求就会把后面的用例挡住。要测限速时自己传 ip。
+ */
+export async function anon(ctx: TestContext, method: HTTPMethods, url: string, payload?: unknown, ip?: string): Promise<LightMyRequestResponse> {
+  return send(ctx, withPayload({ method, url, headers: ipHeaders(ip) }, payload));
+}
+
+/** 从错误响应里取出错误码。 */
+export function errorCode(res: LightMyRequestResponse): string {
+  return (res.json<{ error?: { code?: string } }>().error?.code) ?? '';
+}
+
+/** 现在的平台设置。 */
+export function platformSettings(ctx: TestContext): Promise<PlatformSettings> {
+  return getPlatformSettings(ctx.db);
+}
+
+/**
+ * 直接改平台设置（不走管理接口）。给只关心「设置现在是什么」的用例用；
+ * 改设置的接口本身在 admin.test.ts 里测。
+ */
+export async function setPlatformSettings(ctx: TestContext, patch: Partial<PlatformSettings>): Promise<void> {
+  const columns = { registrationOpen: 'registration_open', inviteRequired: 'invite_required', inviteCode: 'invite_code', defaultSiteLimit: 'default_site_limit' } as const;
+  for (const [field, column] of Object.entries(columns) as [keyof typeof columns, string][]) {
+    const value = patch[field];
+    if (value !== undefined) await ctx.db.query('INSERT INTO platform_settings (key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value', [column, JSON.stringify(value)]);
+  }
+}
+
+export interface AuditRow {
+  account_id: string;
+  user_id: string | null;
+  site_id: string | null;
+  action: string;
+  target: string | null;
+  meta: unknown;
+}
+
+/** 某一类动作的审计记录，按写入顺序。actionPrefix 例如 'admin.user.'。 */
+export async function auditRows(ctx: TestContext, actionPrefix: string): Promise<AuditRow[]> {
+  const { rows } = await ctx.db.query<AuditRow>('SELECT account_id, user_id, site_id, action, target, meta FROM audit_log WHERE action LIKE $1 ORDER BY id', [`${actionPrefix}%`]);
+  return rows;
 }
 
 /** 不带登录，调内部接口。 */

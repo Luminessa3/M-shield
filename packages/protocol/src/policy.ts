@@ -244,6 +244,12 @@ export type PolicyStateDto = Static<typeof PolicyStateDto>;
 
 export const SavePolicyBody = Type.Object({
   document: PolicyDocument,
+  /**
+   * 不直接放 document 时改放它：策略文档的 JSON 经 base64 编码，服务端解开后当作 document 处理（两者只能给一个）。
+   * 控制台默认用它：托管平台边缘的防火墙会检查请求体，里面有「敏感路径」就当成攻击拦掉，而策略里的蜜罐路径正是这类字符串
+   * （2026-12-22 之前线上一直存不了策略，返回空响应体的 403）。编码之后边缘看不到内容。
+   */
+  documentBase64: Type.Optional(Type.String({ minLength: 2, maxLength: 400_000 })),
   note: Type.Optional(Type.String({ maxLength: 200 })),
   /** 传入将来时间表示临时生效，到期自动回到上一个版本；传 null 表示长期生效。 */
   expiresAt: Type.Optional(Type.Union([IsoDateTime, Type.Null()])),

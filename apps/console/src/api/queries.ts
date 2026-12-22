@@ -1,29 +1,56 @@
 import { useMutation, useQuery, useQueryClient, type QueryFunctionContext } from '@tanstack/react-query';
 import type {
+  AccountDto,
+  AdminCreateUserBody,
+  AdminCreateUserDto,
+  AdminPauseSiteBody,
+  AdminResetPasswordDto,
+  AdminSettingsDto,
+  AdminSiteDto,
+  AdminSitePageDto,
+  AdminStatsDto,
+  AdminUpdateSettingsBody,
+  AdminUpdateUserBody,
+  AdminUserDto,
+  AdminUserPageDto,
+  AuthSettingsDto,
+  ChangePasswordBody,
   CreateSiteBody,
   CreateSiteResult,
+  DeleteAccountBody,
   EventListQuery,
   EventPageDto,
+  ForgotPasswordBody,
   ImpactDto,
   IntegrationInfo,
   ListAction,
   ListEntriesDto,
   ListEntryDto,
+  LogoutOthersDto,
+  OkDto,
   OriginCheckResult,
   OverviewDto,
+  PolicyDocument,
   PolicyStateDto,
   PolicyVersionDto,
   ReasonCategory,
+  RegisterBody,
+  RequestEmailCodeBody,
+  RequestEmailCodeDto,
+  ResetPasswordBody,
   RotateOriginKeyResult,
   RotateSiteKeyResult,
   SavePolicyBody,
   SelectorType,
   SeriesBucket,
   SeriesDto,
+  SessionItemDto,
   SiteDto,
   SiteKeysDto,
+  SystemRole,
   TopDto,
   TopKind,
+  UpdateAccountBody,
   UpdateOriginBody,
   UpdateSiteBody,
   UserRole,
@@ -31,7 +58,15 @@ import type {
 import { api, type QueryValue } from './client';
 
 export interface SessionDto {
-  user: { id: string; email: string; role: UserRole };
+  user: {
+    id: string;
+    email: string;
+    /** 账号内的角色（所有者 / 管理员 / 成员）。 */
+    role: UserRole;
+    /** 系统角色。admin 是系统管理员，能进「系统管理」；null 是普通用户。和 role 不是一回事。 */
+    systemRole: SystemRole;
+    createdAt: string;
+  };
   account: { id: string; name: string; createdAt: string };
 }
 
@@ -80,6 +115,205 @@ export function useLogin() {
 export function useLogout() {
   const qc = useQueryClient();
   return useMutation({ mutationFn: () => api.post<{ ok: true }>('/auth/logout'), onSuccess: () => qc.clear() });
+}
+
+// ---------- 注册、找回密码（公开接口，不用登录） ----------
+
+/** 登录、注册、找回密码三个页面共用的开关：开没开放注册、要不要邀请码、能不能发邮箱验证码。 */
+export function useAuthSettings() {
+  return useQuery({
+    queryKey: ['auth-settings'],
+    queryFn: (ctx) => api.get<AuthSettingsDto>('/auth/settings', undefined, ctx.signal),
+    staleTime: 60_000,
+  });
+}
+
+/** 发邮箱验证码。purpose 是 register（注册）或 reset-password（找回密码）。注册页用它。 */
+export function useRequestEmailCode() {
+  return useMutation({ mutationFn: (body: RequestEmailCodeBody) => api.post<RequestEmailCodeDto>('/auth/email-code', body) });
+}
+
+/**
+ * 找回密码页发的验证码走单独的接口：不管邮箱有没有注册、信有没有发出去，对外都回 ok（只有限速照常回 429），
+ * 免得被拿来一个个试哪些邮箱注册过。响应里不带重发间隔，所以倒计时按 60 秒算。
+ */
+export function useForgotPassword() {
+  return useMutation({ mutationFn: (body: ForgotPasswordBody) => api.post<OkDto>('/auth/forgot-password', body) });
+}
+
+/** 注册成功就等于登录了：服务端种下会话 Cookie，并把会话原样返回。 */
+export function useRegister() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: RegisterBody) => api.post<SessionDto>('/auth/register', body),
+    onSuccess: (session) => {
+      qc.clear();
+      qc.setQueryData(['session'], session);
+    },
+  });
+}
+
+export function useResetPassword() {
+  return useMutation({ mutationFn: (body: ResetPasswordBody) => api.post<OkDto>('/auth/reset-password', body) });
+}
+
+// ---------- 账号设置（登录后管理自己） ----------
+
+export function useUpdateAccount() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: UpdateAccountBody) => api.put<AccountDto>('/account', body),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['session'] }),
+  });
+}
+
+export function useChangePassword() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: ChangePasswordBody) => api.put<OkDto>('/account/password', body),
+    // 改密码会让其它设备退出，登录设备列表要重新拉。当前会话按约定保持登录，刷新一下会话以防服务端换了会话编号。
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['session'] });
+      void qc.invalidateQueries({ queryKey: ['account', 'sessions'] });
+    },
+  });
+}
+
+export function useAccountSessions() {
+  return useQuery({ queryKey: ['account', 'sessions'], queryFn: (ctx) => api.get<SessionItemDto[]>('/account/sessions', undefined, ctx.signal) });
+}
+
+export function useRevokeSession() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.delete<OkDto>(`/account/sessions/${encodeURIComponent(id)}`),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['account', 'sessions'] }),
+  });
+}
+
+export function useLogoutOthers() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.post<LogoutOthersDto>('/account/logout-others'),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['account', 'sessions'] }),
+  });
+}
+
+export function useDeleteAccount() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: DeleteAccountBody) => api.delete<void>('/account', body),
+    // 账号没了，缓存里的站点、事件都不再属于任何人：全部清掉再回登录页，别让下一个登录的人看到。
+    onSuccess: () => qc.clear(),
+  });
+}
+
+// ---------- 系统管理（只有系统管理员能调） ----------
+
+/**
+ * 系统管理的接口地址。和 apps/api/src/routes/admin.routes.ts 一一对应：
+ * 列表的搜索词参数名是 query（不是 q），分页是 page 和 pageSize（默认 20，最大 100）。
+ * 后端改了路径的话只改这里。
+ */
+const ADMIN = {
+  stats: '/admin/stats',
+  users: '/admin/users',
+  user: (id: string) => `/admin/users/${encodeURIComponent(id)}`,
+  resetPassword: (id: string) => `/admin/users/${encodeURIComponent(id)}/reset-password`,
+  sites: '/admin/sites',
+  pauseSite: (id: string) => `/admin/sites/${encodeURIComponent(id)}/pause`,
+  settings: '/admin/settings',
+} as const;
+
+/** 概览数字的刷新间隔。全平台的统计，10 秒看一次足够。 */
+export const ADMIN_STATS_REFRESH_MS = 10_000;
+
+/** 管理页的列表查询：搜索词加页码。 */
+export interface AdminListQuery {
+  query: string;
+  page: number;
+  pageSize: number;
+}
+
+export function useAdminStats(options: { enabled?: boolean } = {}) {
+  return useQuery({
+    queryKey: ['admin', 'stats'],
+    queryFn: (ctx) => api.get<AdminStatsDto>(ADMIN.stats, undefined, ctx.signal),
+    // 切到别的标签页时停掉定时刷新，回来再接着刷。
+    enabled: options.enabled ?? true,
+    refetchInterval: options.enabled === false ? false : ADMIN_STATS_REFRESH_MS,
+  });
+}
+
+export function useAdminUsers(query: AdminListQuery) {
+  return useQuery({
+    queryKey: ['admin', 'users', query],
+    queryFn: (ctx) => api.get<AdminUserPageDto>(ADMIN.users, { ...query }, ctx.signal),
+    enabled: query.page > 0,
+  });
+}
+
+export function useAdminSites(query: AdminListQuery) {
+  return useQuery({
+    queryKey: ['admin', 'sites', query],
+    queryFn: (ctx) => api.get<AdminSitePageDto>(ADMIN.sites, { ...query }, ctx.signal),
+    enabled: query.page > 0,
+  });
+}
+
+/**
+ * 只刷新受影响的那几份缓存。平台设置的表单里可能有没保存的修改，用户的操作不应该把它冲掉，
+ * 所以用户相关的操作不碰 settings，设置保存也不碰用户列表。
+ */
+const invalidateUsers = (qc: ReturnType<typeof useQueryClient>) => {
+  void qc.invalidateQueries({ queryKey: ['admin', 'users'] });
+  void qc.invalidateQueries({ queryKey: ['admin', 'stats'] });
+};
+
+const invalidateSites = (qc: ReturnType<typeof useQueryClient>) => {
+  void qc.invalidateQueries({ queryKey: ['admin', 'sites'] });
+  void qc.invalidateQueries({ queryKey: ['admin', 'stats'] });
+};
+
+export function useAdminCreateUser() {
+  const qc = useQueryClient();
+  return useMutation({ mutationFn: (body: AdminCreateUserBody) => api.post<AdminCreateUserDto>(ADMIN.users, body), onSuccess: () => invalidateUsers(qc) });
+}
+
+export function useAdminUpdateUser() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { id: string; body: AdminUpdateUserBody }) => api.patch<AdminUserDto>(ADMIN.user(input.id), input.body),
+    onSuccess: () => invalidateUsers(qc),
+  });
+}
+
+export function useAdminResetPassword() {
+  const qc = useQueryClient();
+  return useMutation({ mutationFn: (id: string) => api.post<AdminResetPasswordDto>(ADMIN.resetPassword(id)), onSuccess: () => invalidateUsers(qc) });
+}
+
+export function useAdminDeleteUser() {
+  const qc = useQueryClient();
+  // 删除成功服务端回 204，没有内容。
+  return useMutation({ mutationFn: (id: string) => api.delete<void>(ADMIN.user(id)), onSuccess: () => invalidateUsers(qc) });
+}
+
+export function useAdminPauseSite() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { id: string; body: AdminPauseSiteBody }) => api.post<AdminSiteDto>(ADMIN.pauseSite(input.id), input.body),
+    onSuccess: () => invalidateSites(qc),
+  });
+}
+
+export function useAdminSettings() {
+  return useQuery({ queryKey: ['admin', 'settings'], queryFn: (ctx) => api.get<AdminSettingsDto>(ADMIN.settings, undefined, ctx.signal) });
+}
+
+export function useAdminUpdateSettings() {
+  const qc = useQueryClient();
+  return useMutation({ mutationFn: (body: AdminUpdateSettingsBody) => api.put<AdminSettingsDto>(ADMIN.settings, body), onSuccess: () => void qc.invalidateQueries({ queryKey: ['admin', 'settings'] }) });
 }
 
 export function useReasonCodes() {
@@ -194,11 +428,22 @@ export function useSeries(siteId: string, from: string, bucket: SeriesBucket) {
   return useQuery(seriesQueryOptions(siteId, from, bucket));
 }
 
-export function useTop(siteId: string, kind: TopKind, from: string, options: { flaggedOnly?: boolean; limit?: number } = {}) {
+export interface TopOptions {
+  /** 只统计被挑战或被拒绝的请求。不传时服务端按 true 处理。 */
+  flaggedOnly?: boolean;
+  limit?: number;
+  /** 自动刷新间隔（毫秒）。不传不刷新。 */
+  refetchInterval?: number | false;
+}
+
+export function useTop(siteId: string, kind: TopKind, from: string, options: TopOptions = {}) {
+  // 刷新间隔不参与缓存键：同一份数据隔多久刷新一次，不该决定它是不是同一条缓存。
+  const { refetchInterval = false, ...query } = options;
   return useQuery({
-    queryKey: ['top', siteId, kind, from, options],
-    queryFn: (ctx) => api.get<TopDto>(`/sites/${siteId}/top`, { kind, from, ...options } as Record<string, QueryValue>, ctx.signal),
+    queryKey: ['top', siteId, kind, from, query],
+    queryFn: (ctx) => api.get<TopDto>(`/sites/${siteId}/top`, { kind, from, ...query } as Record<string, QueryValue>, ctx.signal),
     enabled: siteId.length > 0,
+    refetchInterval,
   });
 }
 
@@ -239,10 +484,38 @@ function invalidatePolicy(qc: ReturnType<typeof useQueryClient>, siteId: string)
   invalidateSite(qc, siteId);
 }
 
+/**
+ * 保存策略时实际发出去的请求体：不放 document，放它的 base64（两者只能给一个）。
+ * 为什么要绕一下：托管平台边缘的防火墙会检查请求体，里面有「敏感路径」就当成攻击直接拦掉（空响应体的 403），
+ * 而策略里的蜜罐路径（/.env 这些）正是这类字符串，线上因此一直存不了策略。编码之后边缘看不到内容，
+ * 服务端解开再照常校验（解不开回 400 INVALID_DOCUMENT_BASE64）。
+ */
+interface SavePolicyRequest {
+  documentBase64: string;
+  note?: SavePolicyBody['note'];
+  expiresAt?: SavePolicyBody['expiresAt'];
+}
+
+/**
+ * 策略文档 → UTF-8 字节 → base64。不能直接 btoa(JSON.stringify(…))：btoa 只认 latin1，
+ * 文档里有中文（挑战页的标题和说明）时会抛错。分段转是为了不一次给 fromCharCode 传太多参数（参数个数有上限）。
+ */
+function encodePolicyDocument(document: PolicyDocument): string {
+  const bytes = new TextEncoder().encode(JSON.stringify(document));
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(binary);
+}
+
 export function useSavePolicy(siteId: string) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (body: SavePolicyBody) => api.put<PolicyStateDto>(`/sites/${siteId}/policy`, body),
+    // 调用方照旧给 { document, note, expiresAt }；只有发出去的这一份把 document 换成 base64。
+    mutationFn: (body: SavePolicyBody) => {
+      const { document, ...rest } = body;
+      const request: SavePolicyRequest = { documentBase64: encodePolicyDocument(document), ...rest };
+      return api.put<PolicyStateDto>(`/sites/${siteId}/policy`, request);
+    },
     onSuccess: () => invalidatePolicy(qc, siteId),
   });
 }

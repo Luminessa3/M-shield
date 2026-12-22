@@ -1,4 +1,3 @@
-import { clientIpFromHeaders } from '@mshield/shield-core';
 import cookie from '@fastify/cookie';
 import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
@@ -8,7 +7,8 @@ import { openDatabase, type Db } from './db/db';
 import { runMigrations } from './db/migrate';
 import { setErrorHandler, setJsonNotFoundHandler } from './lib/errors';
 import { bootstrapOwner } from './modules/auth';
-import { registerAuthHooks } from './plugins/auth';
+import { createMailer, type Mailer } from './modules/email';
+import { clientIpOf, registerAuthHooks } from './plugins/auth';
 import { registerRoutes } from './routes';
 import { createShieldServices, detectClientBuild, shieldPlugin } from './shield/plugin';
 import type { ShieldServices } from './shield/services';
@@ -18,6 +18,8 @@ export interface BuildServerOptions {
   db?: Db;
   /** false 关闭日志；不传按 config.logLevel。 */
   logger?: boolean;
+  /** 传入自己的发信实现。测试用它把邮件接住，不去碰真实的邮件服务。 */
+  email?: Mailer;
 }
 
 export interface BuiltServer {
@@ -58,6 +60,8 @@ export async function buildServer(config: Config, opts: BuildServerOptions = {})
   });
   app.decorate('config', config);
   app.decorate('db', db);
+  // 测试环境里一律用内存实现，绝不在测试里碰真实的邮件服务。
+  app.decorate('email', opts.email ?? createMailer(config));
   setErrorHandler(app);
 
   await app.register(cookie);
@@ -66,7 +70,7 @@ export async function buildServer(config: Config, opts: BuildServerOptions = {})
     max: 1200,
     timeWindow: '1 minute',
     keyGenerator: (req: FastifyRequest) => {
-      const ip = clientIpFromHeaders(req.headers, req.raw.socket?.remoteAddress ?? null, { trustedHops: config.shield.trustedHops })?.ip;
+      const ip = clientIpOf(req);
       // 认不出 IP 时按 UA 哈希分桶，别让所有这样的请求挤在一个桶里。
       return ip ?? `unknown:${req.headers['user-agent']?.slice(0, 64) ?? ''}`;
     },

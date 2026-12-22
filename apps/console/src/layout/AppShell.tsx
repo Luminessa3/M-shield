@@ -1,17 +1,20 @@
-import { Avatar, Badge, Button, Dropdown, Layout, Menu, Select, Tag, Tooltip, Typography, theme as antdTheme } from 'antd';
+import { Avatar, Badge, Button, Dropdown, Layout, Menu, Select, Tag, Tooltip, Typography, App as AntdApp, theme as antdTheme } from 'antd';
 import {
   AimOutlined,
   BulbFilled,
   BulbOutlined,
+  ControlOutlined,
   DashboardOutlined,
   GlobalOutlined,
   LogoutOutlined,
   MenuOutlined,
+  SettingOutlined,
   ThunderboltOutlined,
   UserOutlined,
 } from '@ant-design/icons';
 import { Outlet, useLocation, useNavigate, useParams } from 'react-router';
 import { useMemo, useState } from 'react';
+import { errorMessage } from '../api/client';
 import { useLogout, useOverview, useSites } from '../api/queries';
 import { useSessionValue } from '../auth/SessionContext';
 import { rangeFrom } from '../components/range';
@@ -61,10 +64,13 @@ function AccountMenu() {
   const session = useSessionValue();
   const logout = useLogout();
   const navigate = useNavigate();
+  const { message } = AntdApp.useApp();
 
   const doLogout = () => {
     logout.mutate(undefined, {
       onSuccess: () => navigate('/login', { replace: true }),
+      // 退出没成功时要让人知道（比如网络断了），否则点了没反应，像是界面坏了。
+      onError: (err) => message.error(`退出登录没有成功：${errorMessage(err)}`),
     });
   };
 
@@ -74,7 +80,11 @@ function AccountMenu() {
         items: [
           { key: 'who', disabled: true, label: <Typography.Text type="secondary">{session.user.email}</Typography.Text> },
           { type: 'divider' },
-          { key: 'logout', icon: <LogoutOutlined />, label: '退出登录', onClick: doLogout },
+          { key: 'account', icon: <SettingOutlined />, label: '账号设置', onClick: () => navigate('/account') },
+          // 「系统管理」只给系统管理员看。不是管理员的用户即使知道地址也进不去（路由上有守卫）。
+          ...(session.user.systemRole === 'admin' ? [{ key: 'admin', icon: <ControlOutlined />, label: '系统管理', onClick: () => navigate('/admin') }] : []),
+          { type: 'divider' },
+          { key: 'logout', icon: <LogoutOutlined />, label: '退出登录', danger: true, onClick: doLogout },
         ],
       }}
     >
@@ -170,7 +180,9 @@ export function AppShell() {
   const { token } = antdTheme.useToken();
 
   const tab = useMemo(() => (siteId ? siteTabFromPath(location.pathname) : null), [siteId, location.pathname]);
-  const globalKey = location.pathname.startsWith('/sites') ? '/sites' : location.pathname.startsWith('/ips') ? '/ips' : '/';
+  // 侧边栏高亮当前所在的入口。账号设置和系统管理不在侧边栏里，这时谁都不高亮。
+  const onGlobalPage = (prefix: string): boolean => location.pathname === prefix || location.pathname.startsWith(`${prefix}/`);
+  const globalKey = onGlobalPage('/sites') ? '/sites' : onGlobalPage('/ips') ? '/ips' : location.pathname === '/' ? '/' : '';
 
   return (
     <Layout style={{ minHeight: '100vh' }}>

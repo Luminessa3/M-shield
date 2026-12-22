@@ -10,6 +10,7 @@ import { getSiteSecrets } from './secrets';
 /**
  * 生成网关需要的全量配置：每个站点的主机名、生效策略、有效名单、源站和密钥明文。
  * 只有带内部令牌的请求能拿到。revision 是内容的哈希，内容不变它就不变。
+ * 被系统管理员暂停的站点不在里面（和删掉的站点一样对待）：暂停的站点不该再被任何网关防护或转发。
  */
 export async function buildGatewayConfig(db: Queryable, masterKey: Buffer): Promise<GatewayConfig> {
   const sites = await listAllSites(db);

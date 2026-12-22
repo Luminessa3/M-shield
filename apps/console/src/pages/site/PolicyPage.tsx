@@ -3,14 +3,14 @@ import dayjs, { type Dayjs } from 'dayjs';
 import { useState, type ReactNode } from 'react';
 import { useOutletContext } from 'react-router';
 import { SITE_MODES, SITE_MODE_HINTS, SITE_MODE_LABELS, type PathRule, type PolicyDocument, type SiteMode } from '@mshield/protocol';
-import { ApiError, errorDetailText, errorMessage } from '../../api/client';
+import { errorMessage } from '../../api/client';
 import { usePolicy, useSavePolicy } from '../../api/queries';
 import { TRAFFIC_COLORS } from '../../components/TrafficChart';
 import { CenteredLoading, ErrorState } from '../../components/Page';
 import { ListsSection } from './policy/ListsSection';
 import { PathRulesEditor } from './policy/PathRulesEditor';
 import { VersionsSection } from './policy/VersionsSection';
-import { ImpactPanel } from './policy/shared';
+import { ImpactPanel, policySaveErrorText } from './policy/shared';
 import type { SiteOutletContext } from './SiteLayout';
 
 function Field({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
@@ -107,7 +107,7 @@ export function PolicyPage() {
           setDraft(null);
           setSaveOpen(false);
         },
-        onError: (err) => setSaveError([errorMessage(err), err instanceof ApiError ? errorDetailText(err) : ''].filter(Boolean).join('：')),
+        onError: (err) => setSaveError(policySaveErrorText(err)),
       },
     );
   };
@@ -197,6 +197,9 @@ export function PolicyPage() {
                 </Field>
                 <Field label="最多验证几次" hint="用尽后暂时拒绝，避免死循环">
                   <InputNumber min={1} max={10} value={doc.challenge.maxAttempts} onChange={(v) => edit((d) => ({ ...d, challenge: { ...d.challenge, maxAttempts: num(v) } }))} style={{ width: '100%' }} />
+                </Field>
+                <Field label="连错后的限流时长（分钟）" hint="连错到上限后，这个访客多少分钟内不能再验证。0 表示只拒到当前这一分钟结束。">
+                  <InputNumber min={0} max={1440} value={doc.challenge.failBlockMinutes} onChange={(v) => edit((d) => ({ ...d, challenge: { ...d.challenge, failBlockMinutes: num(v) } }))} style={{ width: '100%' }} aria-label="连错后的限流时长" />
                 </Field>
                 <Field label="搜索引擎蜘蛛" hint="验证通过指反向 DNS 确认是搜索蜘蛛">
                   <Radio.Group

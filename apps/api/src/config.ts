@@ -61,6 +61,17 @@ export interface Config {
   };
   /** 控制台构建产物的目录。部署时和接口同站点；本地开发走 Vite，目录不存在就不发。 */
   consoleDir: string;
+  /** 邮件（EmailThing）。注册验证码和找回密码的邮件从这里发。令牌和发信地址都有才算配置好，见 isEmailConfigured。 */
+  email: EmailConfig;
+}
+
+export interface EmailConfig {
+  /** 发信接口的完整地址。 */
+  apiUrl: string;
+  /** EmailThing 的 API 令牌（Bearer）。 */
+  apiToken: string;
+  /** 发信地址。必须是这个令牌所属邮箱里已经添加的别名，否则对方会回 400 invalid alias。 */
+  from: string;
 }
 
 type Env = Record<string, string | undefined>;
@@ -191,8 +202,21 @@ export function loadConfig(env: Env = process.env, cwd: string = process.cwd()):
       rollupRetentionDays: parseIntOpt(env.MESHIELD_ROLLUP_RETENTION_DAYS, 400, 'MESHIELD_ROLLUP_RETENTION_DAYS'),
     },
     consoleDir: env.MESHIELD_CONSOLE_DIR?.trim() || firstExisting(cwd, ['console', 'apps/console/dist', '../../apps/console/dist'], 'console'),
+    email: {
+      apiUrl: env.MESHIELD_EMAIL_API_URL?.trim() || DEFAULT_EMAIL_API_URL,
+      apiToken: env.MESHIELD_EMAIL_API_TOKEN?.trim() || '',
+      from: env.MESHIELD_EMAIL_FROM?.trim() || '',
+    },
   };
 }
+
+/**
+ * EmailThing 发信接口的地址。2026-12-22 对照官方来源核对过：
+ *   https://github.com/RiskyMH/EmailThing  apps/api/src/routes/v0/README.md（接口地址、请求头、字段）
+ *   npm 包 emailthing@0.0.10 的 src/api.ts（baseURL = https://api.emailthing.app/api/v0，send → POST /send）
+ * 任务里给的文档路径 apps/web/app/api/v0/README.md 已经搬走了，以仓库现在的位置为准。
+ */
+export const DEFAULT_EMAIL_API_URL = 'https://api.emailthing.app/api/v0/send';
 
 /** 对外地址只认 http(s)，去掉末尾的斜杠。填错了启动时就报，别等到控制台里生成出错误的接入代码。 */
 function normalizePublicUrl(raw: string | undefined): string | null {

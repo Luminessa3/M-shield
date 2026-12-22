@@ -8,5 +8,6 @@ export * from './ua';
 export * from './serverSignals';
 export * from './clientSignals';
 export * from './trail';
+export * from './clicktrail';
 export * from './puzzle';
 export * from './decide';

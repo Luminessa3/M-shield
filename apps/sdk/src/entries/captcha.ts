@@ -9,7 +9,7 @@ import { isPuzzleCancelled, renderClickText, renderSlider, type PuzzleAnswer } f
  * 人机验证组件。接入方式和同类产品一样：
  *
  *   <div class="mshield-captcha" data-sitekey="sk_…"></div>
- *   <script src="https://<防护盾>/shield/cdn/v/<版本>/captcha.js" async defer></script>
+ *   <script src="https://<防护盾>/shield/cdn/stable/captcha.js" async defer></script>
  *
  * 验证通过后令牌自动写进一个隐藏的表单字段（名字默认是 mshield-captcha-response），
  * 网站后端收到表单后拿它调 siteverify，或者用站点密钥离线校验。
@@ -161,7 +161,9 @@ async function submit(widget: Widget, challenge: CaptchaChallenge, answer: Puzzl
     challengeId: challenge.challengeId,
     answer: answer.answer,
     ...(answer.trail && answer.trail.length > 1 ? { trail: answer.trail } : {}),
-    touch: answer.keyboard === true,
+    // 点字题的点击记录、题目画好的时刻：服务端用它看点击的节奏和移动像不像人。没有记录按不像人处理，所以只要有一点击就带上。
+    ...(answer.clicks && answer.clicks.length > 0 ? { clicks: answer.clicks, readyAt: answer.readyAt } : {}),
+    touch: answer.keyboard === true || answer.touch === true,
     keyboard: answer.keyboard === true ? true : undefined,
     env,
     behavior: widget.tracker.report(),

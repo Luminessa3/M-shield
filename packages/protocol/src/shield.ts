@@ -10,6 +10,12 @@ export const TrailPointSchema = Type.Array(Type.Number(), { minItems: 2, maxItem
 /** 轨迹：[[毫秒, x, y], …]。 */
 export const TrailSchema = Type.Array(TrailPointSchema, { maxItems: 600 });
 
+/** 点字题的一次点击：题目开始渲染之后的毫秒数，以及点击的位置（题面逻辑坐标）。 */
+export const ClickSampleSchema = Type.Object({ t: Type.Number({ minimum: 0 }), x: Type.Number(), y: Type.Number() }, { additionalProperties: false });
+export type ClickSample = Static<typeof ClickSampleSchema>;
+/** 点字题的点击记录，按点击顺序。 */
+export const ClickSamplesSchema = Type.Array(ClickSampleSchema, { maxItems: 12 });
+
 /** 滑块题在客户端需要的素材。缺口的位置不在里面，封在 challengeId 对应的服务端记录里。 */
 export const SliderPuzzleSchema = Type.Object(
   {
@@ -34,6 +40,10 @@ export type SliderPuzzle = Static<typeof SliderPuzzleSchema>;
 /** 点字题里的一个字或符号。不告诉客户端它是哪个字：题面上是哪个字只能看图认。 */
 export const ClickGlyphSchema = Type.Object(
   {
+    /**
+     * 字形的图片。现在是 data URL（image/png）：服务端出题时把这个字从图集里切出来做了一次随机变形，
+     * 每道题的图都不一样，按图查表查不出是哪个字。旧的服务端给的是图集地址，配下面的 ox…sh。
+     */
     img: Type.String(),
     /** 在题面坐标系里的左上角和尺寸。坐标系见题面的 width / height，点击坐标也按它上报。 */
     x: Type.Integer(),
@@ -101,19 +111,23 @@ export const CaptchaChallengeBody = Type.Object(
   { additionalProperties: false },
 );
 
-/** 提交答案。trail 只在滑块题里有。env 和 behavior 是脚本采集的环境和行为记录。 */
+/** 提交答案。trail 在滑块题里是拖动轨迹，在点字题里是指针移动的采样。env 和 behavior 是脚本采集的环境和行为记录。 */
 export const CaptchaVerifyBody = Type.Object(
   {
     sitekey: SiteKey,
     challengeId: Type.String({ minLength: 8, maxLength: 4096 }),
-    /** 滑块题：落点的 x（按背景图原始宽度）。点字题：按点击顺序的图片编号。 */
+    /** 滑块题：落点的 x（按背景图原始宽度）。点字题：{ points: [[x, y], …] }（题面的逻辑坐标）；很旧的脚本上报的是图片编号。 */
     answer: Type.Unknown(),
     trail: Type.Optional(TrailSchema),
+    /** 点字题：每次点击的时刻和位置，按点击顺序。服务端用它看点击的节奏和移动像不像人。 */
+    clicks: Type.Optional(ClickSamplesSchema),
+    /** 点字题：题目画好的时刻（题目开始渲染之后的毫秒数）。服务端据此算反应时间。 */
+    readyAt: Type.Optional(Type.Number({ minimum: 0 })),
     env: Type.Optional(Type.Unknown()),
     behavior: Type.Optional(Type.Unknown()),
-    /** 滑块是用鼠标还是手指拖的。 */
+    /** 滑块是用鼠标还是手指拖的；点字是用鼠标还是手指点的。 */
     touch: Type.Optional(Type.Boolean()),
-    /** 滑块是用键盘（方向键）移过去的。这时没有轨迹可查。 */
+    /** 是用键盘完成的（滑块用方向键移、点字用方向键选、回车落点）。这时轨迹查不了。 */
     keyboard: Type.Optional(Type.Boolean()),
   },
   { additionalProperties: false },
@@ -225,7 +239,13 @@ export const ShieldVerifyBody = Type.Object(
     /** 交互题。 */
     challengeId: Type.Optional(Type.String({ minLength: 8, maxLength: 4096 })),
     answer: Type.Optional(Type.Unknown()),
+    /** 滑块题：拖动轨迹。点字题：指针在题面上的移动采样。 */
     trail: Type.Optional(TrailSchema),
+    /** 点字题：每次点击的时刻和位置，按点击顺序。服务端用它看点击的节奏和移动像不像人。 */
+    clicks: Type.Optional(ClickSamplesSchema),
+    /** 点字题：题目画好的时刻（题目开始渲染之后的毫秒数）。服务端据此算反应时间。 */
+    readyAt: Type.Optional(Type.Number({ minimum: 0 })),
+    /** 滑块是用鼠标还是手指拖的；点字是用鼠标还是手指点的。 */
     touch: Type.Optional(Type.Boolean()),
     keyboard: Type.Optional(Type.Boolean()),
     env: Type.Optional(Type.Unknown()),

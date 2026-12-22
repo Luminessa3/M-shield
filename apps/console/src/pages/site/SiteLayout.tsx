@@ -1,4 +1,4 @@
-import { Button, Space, Tabs, Tag } from 'antd';
+import { Alert, Button, Space, Tabs, Tag } from 'antd';
 import { Outlet, useLocation, useNavigate, useParams } from 'react-router';
 import type { SiteDto } from '@mshield/protocol';
 import { errorMessage, ApiError } from '../../api/client';
@@ -52,6 +52,16 @@ export function SiteLayout() {
           </Button>
         }
       />
+      {/* 被平台管理员暂停时，这个站点的每个页面都要看得见：站长会奇怪为什么不拦截了，得知道原因和该找谁。 */}
+      {site.data.paused ? (
+        <Alert
+          type="error"
+          showIcon
+          role="alert"
+          style={{ marginBottom: 12 }}
+          message="这个站点已被平台管理员暂停，验证和防护接口都按『没有开启防护』处理。如有疑问请联系平台管理员。"
+        />
+      ) : null}
       <Tabs
         activeKey={tab ?? 'overview'}
         onChange={(key) => navigate(sitePath(siteId, key as SiteTabKey))}

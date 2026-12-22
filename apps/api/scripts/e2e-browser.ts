@@ -7,6 +7,9 @@
  *   D. 嵌入式防护盾：放在网站自己的页面里，无感通过后 Cookie 里有了通行令牌；
  *      正式接法（网站自己的验证页 + 后端认 Cookie）能走通；换了网络、后端配置有误、浏览器禁用 Cookie 时不无声卡住、不死循环
  *   E. 自动化工具过不了：旧无头模式、带自动化标记的新无头 + 匀速直线拖动
+ *   F. 会截图点击的 AI 代理打点字题：它知道答案（直接读封存的目标框），但点的方式不像人。
+ *      最粗率的（瞬移到字框正中就点）和像人一点的（沿直线匀速挪过去再点）都过不了，连错三次被限流；
+ *      而上面 B2、C2、C3 里真人样的点击照常通过——这是「不误伤真人」的证据。
  * 前面的场景模拟真人（新无头模式，藏掉自动化标记）；每个场景都要求页面脚本错误为 0。
  *
  * 运行：pnpm e2e（先 pnpm sdk && pnpm assets）
@@ -20,6 +23,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Browser, type Page } from 'playwright-core';
 import type { ClickTextPuzzle } from '@mshield/protocol';
+import { PNG } from 'pngjs';
 import { issueToken, pointInGlyph, verifyToken, type ClickGlyphBox } from '@mshield/shield-core';
 import { openPuzzle } from '../src/shield/puzzles';
 import { buildServer } from '../src/server';
@@ -329,6 +333,28 @@ async function main(): Promise<void> {
     await sleep(50 + Math.random() * 60);
     await page.mouse.up();
   };
+  /**
+   * 最粗率的「代理」的点击：page.mouse.click 直接落在目标上，中间不留任何移动事件（指针瞬移过去）。
+   * 它知道答案：测试里直接读封存的目标框，相当于看图认出了字。
+   */
+  const teleportClick = async (page: Page, target: { x: number; y: number }): Promise<void> => {
+    await page.mouse.click(target.x, target.y);
+    pointer = { x: target.x, y: target.y };
+  };
+  /**
+   * 「像人一点」的代理的点击：沿直线匀速挪过去（16 步、每步 20 毫秒）再按。有移动了，但路线是直线、速度是匀速、节奏是定死的。
+   */
+  const linearClick = async (page: Page, target: { x: number; y: number }): Promise<void> => {
+    const from = { ...pointer };
+    for (let k = 1; k <= 16; k += 1) {
+      await page.mouse.move(from.x + ((target.x - from.x) * k) / 16, from.y + ((target.y - from.y) * k) / 16);
+      await sleep(20);
+    }
+    pointer = { x: target.x, y: target.y };
+    await page.mouse.down();
+    await sleep(30);
+    await page.mouse.up();
+  };
   type ClickIssue = { issued: ClickTextPuzzle & { challengeId: string }; targets: ClickGlyphBox[]; challengeId: string };
   /** 把取题接口的返回整理成「题目 + 封在服务端的答案（要点的字的范围，按顺序）」。 */
   const asClick = (raw: { challengeId: string; clickText?: ClickTextPuzzle }, what = '应出点字题'): ClickIssue => {
@@ -510,6 +536,15 @@ async function main(): Promise<void> {
       // 所以「画出来了」靠提示语判断——图片全部加载并画完之后提示语才会变成「按顺序点击」；观感靠截图复核。）
       assert.ok(issued.background.url.includes('/shield/assets/puzzles/'), '背景是壁纸');
       assert.ok(new Set(issued.glyphs.map((g) => g.color)).size >= 3, '字不止一种颜色');
+      // 字形是出题时逐题变形过的 PNG，直接放在题目里（data URL），不再发图集地址和格子坐标。
+      // 这样同一个字每道题的图都不一样，别人把图集认一遍建「图 → 字」对照表没用。
+      for (const g of issued.glyphs) {
+        assert.match(g.img, /^data:image\/png;base64,[A-Za-z0-9+/]+=*$/);
+        assert.equal(g.ox, undefined, '不再发图集坐标');
+        const png = PNG.sync.read(Buffer.from(g.img.slice(g.img.indexOf(',') + 1), 'base64'));
+        assert.ok(png.width >= 112 && png.width <= 160 && png.height >= 112 && png.height <= 160, `字形尺寸 ${png.width}×${png.height}`);
+      }
+      assert.equal(new Set(issued.glyphs.map((g) => g.img)).size, issued.glyphs.length, '一道题里的字形图各不相同');
       assert.equal(await page.locator('.ms-pop-head').count(), 1, '只有一个标题行（题目自己不再画标题）');
       assert.equal(await page.locator('.ms-pop-head b').textContent(), '点字验证');
       assert.equal(await page.locator('.ms-click-foot button').isDisabled(), true, '还没点的时候「撤销」不可用');
@@ -534,6 +569,8 @@ async function main(): Promise<void> {
       // 图加载好之后换一题。
       const second = await refreshCaptcha(page);
       assert.notEqual(second.challengeId, first.challengeId, '换一题后应是一道新题');
+      const firstImages = new Set(first.issued.glyphs.map((g) => g.img));
+      assert.equal(second.issued.glyphs.filter((g) => firstImages.has(g.img)).length, 0, '换一题后每个字的图都变了（字形逐题变形）');
       await shot(page, 'click-text-refreshed');
       await sleep(300 + Math.random() * 200);
       // 点了两个字、做到一半时换一题：已点的圆圈应清掉，出一道新题。
@@ -618,6 +655,95 @@ async function main(): Promise<void> {
       } finally {
         await clearFailBlocks();
       }
+    });
+
+    /**
+     * 「会截图点击的代理」打点字题：它知道答案（直接读封存的目标框，相当于看图认出了字），按指定的方式点，连做三次。
+     * 返回三次交卷的错误码，以及服务端事件里记下的 click.* 信号（每次尝试一条）。
+     * 用独立的访客 IP：失败计数和连错拦截不连累别的场景。
+     */
+    const agentScenario = async (
+      ip: string,
+      click: (page: Page, target: { x: number; y: number }) => Promise<void>,
+      opts: { reaction: number; gap: number },
+    ): Promise<{ errors: Array<string | undefined>; signals: string[][]; blocked: string }> => {
+      await clearFailBlocks();
+      try {
+        const { page, logs } = await newPage();
+        await visitorIp(page, ip);
+        let issue = await openClickCaptcha(page, `${originUrl}/captcha-click`);
+        // 打开组件时鼠标停在组件那一行上，代理从这里开始挪。
+        const row = (await page.locator('.ms-captcha-row').boundingBox())!;
+        pointer = { x: row.x + row.width / 2, y: row.y + row.height / 2 };
+        const results: Array<{ success: boolean; error?: string; retryAfterSec?: number }> = [];
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+          await sleep(opts.reaction);
+          const verified = nextVerify(page);
+          for (const [i, t] of issue.targets.entries()) {
+            await click(page, await canvasPoint(page, t.x + t.w / 2, t.y + t.h / 2, issue.issued.width));
+            if (i < issue.targets.length - 1) await sleep(opts.gap);
+          }
+          const result = await verified;
+          results.push(result);
+          if (result.retry?.clickText) {
+            issue = asClick({ challengeId: result.retry.challengeId, clickText: result.retry.clickText }, '没过时带着下一道题，且仍是点字');
+            await waitCanvasReady(page);
+          }
+        }
+        await page.locator('.ms-captcha.is-blocked').waitFor({ timeout: 10_000 });
+        const text = (await page.locator('.ms-captcha-text').textContent()) ?? '';
+        const sub = (await page.locator('.ms-captcha-sub').textContent()) ?? '';
+        const token = await page.evaluate(() => (window as unknown as { mshieldCaptcha: { getResponse: () => string } }).mshieldCaptcha.getResponse());
+        assertClean(logs);
+        await shot(page, 'agent-blocked');
+        await page.context().close();
+        // 服务端这边：三次尝试各记了一条验证事件，看里面命中的 click.* 信号。
+        await shield.recorder.flush();
+        const ev = await app.inject({ method: 'GET', url: `/api/v1/sites/${site.site.id}/events?ip=${ip}&limit=50`, headers: { cookie: ctx.a.cookie } });
+        const events = (ev.statusCode === 200 ? (ev.json() as { items: EventLike[] }).items : []).filter((e) => e.kind === 'challenge');
+        const signals = events.map((e) => e.trace.signals.filter((s) => s.hit && s.key.startsWith('click.')).map((s) => `${s.key}：${s.detail ?? ''}`));
+        return {
+          errors: results.map((r) => r.error),
+          signals,
+          blocked: `${text} · ${sub} · 凭证 ${token ? '有' : '无'} · 前两次 retryAfterSec ${results.slice(0, 2).map((r) => r.retryAfterSec).join('/')} · 第三次 retryAfterSec ${results[2]!.retryAfterSec}`,
+        };
+      } finally {
+        await clearFailBlocks();
+      }
+    };
+
+    await run('F1 会截图点击的代理（最粗率）：知道答案、瞬移到字框正中就点、间隔固定 800 毫秒、题目一出来 300 毫秒就点 → 三次都不过，被限流', async () => {
+      const { errors, signals, blocked } = await agentScenario('203.0.113.240', teleportClick, { reaction: 300, gap: 800 });
+      assert.deepEqual(errors, ['unhuman', 'unhuman', 'blocked'], `三次交卷的结果：${JSON.stringify(errors)}`);
+      assert.equal(signals.length, 3, `应有三次验证事件：${JSON.stringify(signals)}`);
+      for (const [i, hits] of signals.entries()) {
+        assert.equal(hits.some((h) => h.startsWith('click.wrong')), false, `第 ${i + 1} 次位置都点对了，不该记「点错」：${JSON.stringify(hits)}`);
+        const trail = hits.find((h) => h.startsWith('click.trail')) ?? '';
+        assert.match(trail, /题目出来 \d+ 毫秒就点了第一次/, `第 ${i + 1} 次：${trail}`);
+        assert.match(trail, /指针几乎没有移动（[01] 个采样）/, `第 ${i + 1} 次：${trail}`);
+        assert.match(trail, /点击间隔几乎一样/, `第 ${i + 1} 次：${trail}`);
+      }
+      assert.match(blocked, /^验证失败 · /);
+      assert.match(blocked, /凭证 无/, '没有拿到凭证');
+      return `三次交卷 ${errors.join('/')}；每次命中的 click.* 信号：${signals.map((hits) => hits.map((h) => h.replace(/^click\.trail：/, '')).join(' | ')).join(' ‖ ')}；界面：${blocked}`;
+    });
+
+    await run('F2 会截图点击的代理（像人一点）：知道答案、沿直线匀速挪 16 步再点、间隔固定、反应 700 毫秒 → 仍被拦', async () => {
+      const { errors, signals, blocked } = await agentScenario('203.0.113.241', linearClick, { reaction: 700, gap: 250 });
+      let rhythmSeen = 0;
+      assert.deepEqual(errors, ['unhuman', 'unhuman', 'blocked'], `三次交卷的结果：${JSON.stringify(errors)}`);
+      assert.equal(signals.length, 3, `应有三次验证事件：${JSON.stringify(signals)}`);
+      for (const [i, hits] of signals.entries()) {
+        const trail = hits.find((h) => h.startsWith('click.trail')) ?? '';
+        assert.doesNotMatch(trail, /就点了第一次|几乎没有移动|瞬移/, `第 ${i + 1} 次反应时间够、也有移动，不该命中 a、b：${trail}`);
+        assert.match(trail, /笔直的线/, `第 ${i + 1} 次应命中 d 笔直：${trail}`);
+        assert.match(trail, /匀速挪过去/, `第 ${i + 1} 次应命中 e 匀速：${trail}`);
+        // 「点击间隔几乎一样」只记录、不单独定罪（单独定罪会误伤真人），而且受计时抖动影响时有时无，所以只观察、不断言。
+        rhythmSeen += /点击间隔几乎一样/.test(trail) ? 1 : 0;
+      }
+      assert.match(blocked, /^验证失败 · /);
+      assert.match(blocked, /凭证 无/, '没有拿到凭证');
+      return `三次交卷 ${errors.join('/')}；每次命中的 click.* 信号：${signals.map((hits) => hits.map((h) => h.replace(/^click\.trail：/, '')).join(' | ')).join(' ‖ ')}；另外观察到「点击间隔几乎一样」${rhythmSeen} 次；界面：${blocked}`;
     });
 
     await run('D 嵌入式防护盾：网站自己的页面里无感通过', async () => {

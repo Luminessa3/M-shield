@@ -104,14 +104,18 @@ async function main() {
   const ping = await (await fetch(`${BASE}/shield/api/v1/ping`)).json();
   const script = await fetch(`${BASE}/shield/cdn/v/${ping.build}/captcha.js`);
   check('发布包：访客脚本能取到', script.status === 200, `脚本版本 ${ping.build}`);
+  // 「稳定版」地址：接入代码默认用它。始终是最新脚本、缓存 5 分钟，所以脚本更新后别人网页里不用改代码。
+  const stable = await fetch(`${BASE}/shield/cdn/stable/captcha.js`);
+  check('发布包：脚本的稳定版地址可取、缓存 5 分钟', stable.status === 200 && (await stable.text()) === (await script.text()) && /max-age=300/.test(stable.headers.get('cache-control') ?? ''), `${stable.status} ${stable.headers.get('cache-control') ?? ''}`);
   // 题目素材只给图片。索引文件记着每个字形是哪个字、每张背景的缺口在哪，给了它脚本不用看图就能查表解题（2026-12-21 发现线上在给）。
   const packIndex = JSON.parse(readFileSync(join(release, 'assets', 'puzzles', 'index.json'), 'utf8'));
   const sampleImage = packIndex.backgrounds[0].file;
-  const [indexPuzzles, indexGlyphs, image] = await Promise.all([fetch(`${BASE}/shield/assets/puzzles/index.json`), fetch(`${BASE}/shield/assets/glyphs/index.json`), fetch(`${BASE}/shield/assets/puzzles/${sampleImage}`)]);
+  const glyphSheet = Object.keys(JSON.parse(readFileSync(join(release, 'assets', 'glyphs', 'index.json'), 'utf8')).sheets)[0];
+  const [indexPuzzles, indexGlyphs, image, glyphImage] = await Promise.all([fetch(`${BASE}/shield/assets/puzzles/index.json`), fetch(`${BASE}/shield/assets/glyphs/index.json`), fetch(`${BASE}/shield/assets/puzzles/${sampleImage}`), fetch(`${BASE}/shield/assets/glyphs/${glyphSheet}`)]);
   check(
-    '发布包：题目素材的图片能取到，索引文件取不到',
-    image.status === 200 && (image.headers.get('content-type') ?? '').startsWith('image/') && indexPuzzles.status === 404 && indexGlyphs.status === 404,
-    `${sampleImage} → ${image.status}；两个索引 → ${indexPuzzles.status} / ${indexGlyphs.status}`,
+    '发布包：题目素材的图片能取到，索引文件和字形图集取不到',
+    image.status === 200 && (image.headers.get('content-type') ?? '').startsWith('image/') && indexPuzzles.status === 404 && indexGlyphs.status === 404 && glyphImage.status === 404,
+    `${sampleImage} → ${image.status}；两个索引 → ${indexPuzzles.status} / ${indexGlyphs.status}；字形图集 → ${glyphImage.status}`,
   );
 
   // 读配置里的站长账号来登录（没有就跳过登录后的检查）。

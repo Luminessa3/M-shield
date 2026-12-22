@@ -3,15 +3,18 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { FastifyInstance } from 'fastify';
-import type { Config } from './config';
-import type { Db } from './db/db';
+import { DEFAULT_EMAIL_API_URL, type Config } from './config';
+import { prepareDatabaseUrl, type Db } from './db/db';
 import { createUserWithAccount } from './modules/auth';
+import { MemoryMailer, type EmailMessage } from './modules/email';
 import { DEFAULT_WALLPAPER_SOURCE } from './modules/assets/wallpaper';
 import { buildServer } from './server';
+import pg from 'pg';
 
 /**
  * 测试夹具：内存数据库 + 两个互不相干的账号。
- * 账号 A 由启动时的 bootstrap 创建，账号 B 直接写库创建，用来验证数据隔离。
+ * 账号 A 由启动时的 bootstrap 创建（所以它是系统管理员），账号 B 直接写库创建，是普通用户，用来验证数据隔离和权限。
+ * 平台默认的站点上限在这里调得很大：别的用例只关心站点本身，不该被名额绊住。上限的逻辑在 admin.test.ts 里单独验证。
  */
 
 export interface TestAccount {
@@ -33,12 +36,17 @@ export interface TestContext {
   login: (email: string, password: string) => Promise<string>;
   /** 网关调用内部接口时用的请求头。 */
   internalHeaders: () => Record<string, string>;
+  /** 到目前为止发出去的邮件（测试环境的发信实现把它们留在内存里）。 */
+  mails: () => EmailMessage[];
   close: () => Promise<void>;
 }
 
 export const TEST_PASSWORD_A = 'correct-horse-battery';
 export const TEST_PASSWORD_B = 'battery-staple-horse';
 export const TEST_BUILD = 'testbuild';
+
+/** 让邮件服务「看起来配置好了」的一组配置。测试环境不会真的去发，邮件落在内存里。 */
+export const TEST_EMAIL = { apiUrl: 'https://emailthing.test/api/v0/send', apiToken: 'et_test_token', from: 'M-Shield <noreply@mshield.test>' };
 
 /** 浏览器打开页面时的请求头。认得出访客 IP、没有程序库痕迹的那种。 */
 export const BROWSER_HEADERS = {
@@ -57,6 +65,29 @@ export function visitorHeaders(ip: string, extra: Record<string, string | undefi
   const out: Record<string, string> = { ...BROWSER_HEADERS, 'x-forwarded-for': `${ip}, 150.139.140.77, 10.97.94.208`, ...Object.fromEntries(Object.entries(extra).filter((pair): pair is [string, string] => pair[1] !== undefined)) };
   for (const [k, v] of Object.entries(extra)) if (v === undefined) delete out[k];
   return out;
+}
+
+let ipSeq = 0;
+
+/** 一个还没用过的访客 IP（198.51.100.0/24 是文档专用的测试网段）。 */
+export function freshIp(): string {
+  ipSeq += 1;
+  return `198.51.${Math.floor(ipSeq / 250) % 250}.${(ipSeq % 250) + 1}`;
+}
+
+/**
+ * 让模拟请求看起来是从某个 IP 发来的：反向代理会在 X-Forwarded-For 右边固定追加两跳（见 shield-core 的 clientIpFromHeaders）。
+ * 测试里发出去的请求本来认不出访客 IP，按 IP 的限速会把它们全算成同一个人，所以调公开接口时都带上这个头。
+ */
+export function ipHeaders(ip = freshIp()): Record<string, string> {
+  return { 'x-forwarded-for': `${ip}, 150.139.140.77, 10.97.94.208` };
+}
+
+/** 从验证码邮件的正文里取出六位数字验证码。 */
+export function codeFromMail(mail: EmailMessage): string {
+  const m = /(\d{6})/.exec(mail.text);
+  if (!m?.[1]) throw new Error('邮件里没有找到六位数字验证码');
+  return m[1];
 }
 
 /**
@@ -134,16 +165,46 @@ export function testConfig(overrides: Partial<Config> = {}): Config {
     },
     events: { retentionDays: 30, maxPerSite: 200_000, rollupRetentionDays: 400 },
     consoleDir: join(dirs.clientDir, 'no-console'),
+    email: { apiUrl: DEFAULT_EMAIL_API_URL, apiToken: '', from: '' },
     ...overrides,
   };
 }
 
+/** 测试里用的站点上限：足够大，别的用例不会撞上。 */
+export const TEST_SITE_LIMIT = 1000;
+
+/**
+ * 外部 Postgres 上，同一个测试文件里的多个测试上下文共用同一个测试库（进程内库每次都是全新的）。
+ * 给每个上下文一个自己的 schema，并让它的所有连接默认用这个 schema：业务 SQL 和迁移脚本都不带 schema 前缀，
+ * 所以上下文之间互相看不见，效果等同「一个全新的库」，而且两个上下文可以同时活着。
+ * 2026-12-22 在真库上跑测试时发现：共用一个库时，第二个上下文种测试账号撞唯一约束、第一个上下文的会话被冲掉。
+ * 只对专门的测试库这么做：库名不是 mshield_test 就拒绝执行。
+ */
+async function isolateTestDatabase(url: string): Promise<string> {
+  const name = new URL(url).pathname.replace(/^\//, '');
+  if (!/^mshield_test/.test(name)) throw new Error(`拒绝在数据库「${name}」里建测试用的 schema：只有专门的测试库（mshield_test）才行`);
+  const schema = `t_${randomBytes(6).toString('hex')}`;
+  const client = new pg.Client({ connectionString: prepareDatabaseUrl(url) });
+  await client.connect();
+  try {
+    await client.query(`CREATE SCHEMA "${schema}"`);
+  } finally {
+    await client.end();
+  }
+  // options 是 PostgreSQL 客户端启动参数：每个连接一开始就把默认 schema 设成自己的。
+  const isolated = new URL(prepareDatabaseUrl(url));
+  isolated.searchParams.set('options', `-c search_path=${schema}`);
+  return isolated.toString();
+}
+
 export async function createTestContext(overrides: Partial<Config> = {}): Promise<TestContext> {
   const config = testConfig(overrides);
+  if (config.database.mode === 'postgres' && config.database.url) config.database.url = await isolateTestDatabase(config.database.url);
   const { app, db } = await buildServer(config, { logger: false });
+  await db.query(`UPDATE platform_settings SET value = $1::jsonb WHERE key = 'default_site_limit'`, [JSON.stringify(TEST_SITE_LIMIT)]);
 
   const login = async (email: string, password: string): Promise<string> => {
-    const res = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { email, password } });
+    const res = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { email, password }, headers: ipHeaders() });
     const cookie = res.cookies[0];
     if (res.statusCode !== 200 || !cookie) throw new Error(`测试账号登录失败：${res.statusCode} ${res.body}`);
     return `${cookie.name}=${cookie.value}`;
@@ -174,6 +235,7 @@ export async function createTestContext(overrides: Partial<Config> = {}): Promis
     b,
     login,
     internalHeaders: () => ({ authorization: `Bearer ${config.ingestToken}` }),
+    mails: () => (app.email instanceof MemoryMailer ? app.email.sent : []),
     close: async () => {
       await app.close();
       const root = config.shield.assetsDir;

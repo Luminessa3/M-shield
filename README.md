@@ -52,17 +52,18 @@ pnpm seed                                # 灌演示数据：3 个站点、12 �
 |---|---|
 | `pnpm dev` | 起开发服务器：API 在 4787，控制台在 5173（接口和 `/shield` 都走代理） |
 | `pnpm seed` | 往运行中的 API 灌演示数据。重复执行会追加事件 |
-| `pnpm test` | 自动化测试：核心逻辑 47 个、API 133 个，跑在进程内 Postgres 上 |
+| `pnpm test` | 自动化测试：核心逻辑 59 个、API 224 个，跑在进程内 Postgres 上 |
 | `pnpm typecheck` | 四个包一起做类型检查 |
+| `pnpm verify` | 一键跑完全部检查，每步一行结论：类型检查、核心包和 API 测试、示例比对、构建脚本、真实浏览器端到端、构建控制台。加 `-- --smoke` 带上界面冒烟，加 `-- --release` 带上打包和发布包检查。改了代码、发版之前跑一遍 |
 | `pnpm sdk` / `pnpm assets` | 构建浏览器脚本 / 生成题目素材（从壁纸接口取图、渲染字形、合成图集） |
 | `pnpm build` | 构建控制台到 `apps/console/dist` |
 | `pnpm preview` | 预览构建产物，端口 4173 |
-| `pnpm smoke` | 控制台界面冒烟：无头浏览器登录并逐页检查（含每个站点页面直接打开一次），67 项。需要先 `build`、`preview`、`seed` |
-| `pnpm e2e` | 真实浏览器端到端：整站代理、滑块、点字、嵌入式防护盾（含正式接法和三种出错情况）、三种自动化工具，13 项。需要先 `sdk`、`assets` |
+| `pnpm smoke` | 控制台界面冒烟：无头浏览器登录并逐页检查（含每个站点页面直接打开一次），132 项。加 `SMOKE_ACCOUNT=1`（并设 `SMOKE_MAIL_URL` 指向 `_fake-mail-sink.mjs`）再跑一遍注册、找回密码、账号设置、系统管理的完整流程，共 219 项。需要先 `build`、`preview`、`seed` |
+| `pnpm e2e` | 真实浏览器端到端：整站代理、滑块、点字、嵌入式防护盾（含正式接法和三种出错情况）、三种自动化工具、两种「会截图点击的 AI 代理」，18 项。需要先 `sdk` |
 | `pnpm examples` | 用真实令牌和签名验证文档、控制台里的示例代码（Node、Python、Go），20 项 |
-| `pnpm release` | 打发布包到 `apps/api/release/`：sdk → assets → build → 打包 |
-| `pnpm --filter @mshield/api exec node scripts/release-smoke.mjs` | 把发布包在本地跑起来检查，16 项 |
-| `pnpm --filter @mshield/api exec node scripts/live-check.mjs` | 对线上做 20 项检查。用 `MESHIELD_LIVE_URL` 指定地址 |
+| `pnpm release` | 打发布包到 `apps/api/release/`：sdk → build → 打包（素材用 `pnpm assets` 单独生成） |
+| `pnpm --filter @mshield/api exec node scripts/release-smoke.mjs` | 把发布包在本地跑起来检查（18 项，会真连配置里的数据库） |
+| `pnpm --filter @mshield/api exec node scripts/live-check.mjs` | 对线上做 28 项检查。用 `MESHIELD_LIVE_URL` 指定地址；设 `LIVE_TEST_EMAIL=1` 时会从线上真发一封验证码邮件 |
 | `pnpm --filter @mshield/api exec tsx scripts/screenshots.ts` | 给挑战页、组件截图，供人工看观感 |
 
 界面冒烟测试每跑一次，会新建并删除一个叫「冒烟测试站」的站点，并给「商城 API」保存一次新策略版本。它只适合对着本地开发库跑。

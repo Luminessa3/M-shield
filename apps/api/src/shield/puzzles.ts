@@ -2,10 +2,12 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { CaptchaChallenge } from '@mshield/protocol';
 import { layoutClickGlyphs, randomId, seal, unseal, type ClickGlyphBox } from '@mshield/shield-core';
+import { cutCell, decodeAlpha, maskDataUrl, warpGlyph, type AlphaImage } from './glyphwarp';
 
 /**
- * 交互题的素材包。图片是离线做好、跟着部署包一起发布的，服务端在出题时不做任何图像处理：
- * 滑块题从现成的背景和拼块里挑一组，点字题从现成的字形里挑几个摆一摆。
+ * 交互题的素材包。图片是离线做好、跟着部署包一起发布的：
+ * 滑块题从现成的背景和拼块里挑一组，服务端在出题时不做任何图像处理；
+ * 点字题从现成的字形里挑几个摆一摆，但每个字在出题时会做一次随机变形（见 glyphwarp.ts），客户端每次拿到的都是不一样的图。
  *
  * 题目的答案封在 challengeId 里（AES-GCM），客户端拿不到；一个 challengeId 只能提交一次。
  */
@@ -78,6 +80,11 @@ export class AssetPack {
   /** 每个图片文件的原始尺寸。 */
   readonly sheets: ReadonlyMap<string, SheetSize>;
   private readonly glyphsByChar = new Map<string, GlyphItem[]>();
+  /**
+   * 每个字形从图集里切出来的像素（透明度图），按字形编号。加载素材时解码一次，之后出题只从这里取。
+   * 解码不了的字形不在这里：出题时不会选中它，免得发出没法变形的固定图。
+   */
+  private readonly glyphCells = new Map<string, AlphaImage>();
 
   constructor(version: string, backgrounds: PuzzleBackground[], glyphs: GlyphItem[], sheets: Record<string, { w: number; h: number }> = {}) {
     this.version = version;
@@ -91,13 +98,38 @@ export class AssetPack {
     }
   }
 
-  /** 从目录读素材索引。目录结构：<dir>/puzzles/index.json、<dir>/glyphs/index.json，图片在各自的子目录里。 */
+  /** 从目录读素材索引，并把字形图集解码、按格子切好。目录结构：<dir>/puzzles/index.json、<dir>/glyphs/index.json，图片在各自的子目录里。 */
   static async load(dir: string): Promise<AssetPack> {
     const [puzzlesRaw, glyphsRaw] = await Promise.all([readFile(join(dir, 'puzzles', 'index.json'), 'utf8'), readFile(join(dir, 'glyphs', 'index.json'), 'utf8')]);
     const puzzles = JSON.parse(puzzlesRaw) as PuzzlesIndex;
     const glyphs = JSON.parse(glyphsRaw) as GlyphsIndex;
     const backgrounds = (Array.isArray(puzzles.backgrounds) ? puzzles.backgrounds : []).filter((b) => b && Array.isArray(b.pieces) && b.pieces.length > 0);
-    return new AssetPack(`${puzzles.version ?? '0'}/${glyphs.version ?? '0'}`, backgrounds, Array.isArray(glyphs.glyphs) ? glyphs.glyphs : [], { ...puzzles.sheets, ...glyphs.sheets });
+    const pack = new AssetPack(`${puzzles.version ?? '0'}/${glyphs.version ?? '0'}`, backgrounds, Array.isArray(glyphs.glyphs) ? glyphs.glyphs : [], { ...puzzles.sheets, ...glyphs.sheets });
+    await pack.loadGlyphCells(join(dir, 'glyphs'));
+    return pack;
+  }
+
+  /**
+   * 解码字形图集，把每个字从图集里切出来留着。出题时的变形是同步的纯计算，所以像素要事先备好。
+   * 一张图集解码失败只影响它上面的字（这些字不出题），别的素材照常用。
+   */
+  private async loadGlyphCells(dir: string): Promise<void> {
+    const files = [...new Set(this.glyphs.map((g) => g.file))];
+    await Promise.all(
+      files.map(async (file) => {
+        let sheet: AlphaImage;
+        try {
+          sheet = decodeAlpha(await readFile(join(dir, file)));
+        } catch (err) {
+          console.warn(JSON.stringify({ level: 'warn', msg: 'glyph sheet not decoded, its glyphs are skipped from click-text puzzles', file, err: err instanceof Error ? err.message : String(err) }));
+          return;
+        }
+        for (const g of this.glyphs) {
+          if (g.file !== file) continue;
+          this.glyphCells.set(g.id, cutCell(sheet, g.sx ?? 0, g.sy ?? 0, g.w ?? sheet.width, g.h ?? sheet.height));
+        }
+      }),
+    );
   }
 
   /** 没有素材时的空包。出题会返回「暂时不可用」，但服务不会崩。 */
@@ -115,8 +147,10 @@ export class AssetPack {
   }
 
   get clickTextReady(): boolean {
-    // 点字题要有字，也要有当背景的壁纸。
-    return this.glyphsByChar.size >= 6 && this.backgrounds.some((b) => b.pieces.length > 0);
+    // 点字题要有字（能变形的），也要有当背景的壁纸。
+    let chars = 0;
+    for (const list of this.glyphsByChar.values()) if (list.some((g) => this.glyphCells.has(g.id))) chars += 1;
+    return chars >= 6 && this.backgrounds.some((b) => b.pieces.length > 0);
   }
 
   get ready(): boolean {
@@ -130,7 +164,7 @@ export class AssetPack {
 
   /** 随机取若干个互不相同的字。exclude 里的字不会被取到（比如已经当过目标字的）。 */
   randomChars(count: number, exclude: readonly string[] = []): string[] {
-    const chars = [...this.glyphsByChar.keys()].filter((c) => !exclude.includes(c));
+    const chars = [...this.glyphsByChar.keys()].filter((c) => !exclude.includes(c) && (this.glyphsByChar.get(c) ?? []).some((g) => this.glyphCells.has(g.id)));
     const out: string[] = [];
     while (out.length < count && chars.length > 0) {
       const c = chars.splice(Math.floor(Math.random() * chars.length), 1)[0];
@@ -140,8 +174,14 @@ export class AssetPack {
   }
 
   randomGlyph(char: string): GlyphItem | null {
-    const list = this.glyphsByChar.get(char);
-    return list?.[Math.floor(Math.random() * list.length)] ?? null;
+    // 只在切得出像素的字形里挑：发不出去的字形选了也白选。
+    const list = (this.glyphsByChar.get(char) ?? []).filter((g) => this.glyphCells.has(g.id));
+    return list[Math.floor(Math.random() * list.length)] ?? null;
+  }
+
+  /** 一个字形从图集里切出来的像素。没有（图集解码失败）时为 null。 */
+  glyphPixels(glyph: GlyphItem): AlphaImage | null {
+    return this.glyphCells.get(glyph.id) ?? null;
   }
 }
 
@@ -238,7 +278,7 @@ const CLICK_DECOYS = 3;
 /** 字的颜色。字形图是纯白的遮罩，出题时随机指定一个，客户端染色。都是亮色，压在照片上配描边才看得清。 */
 const CLICK_COLORS = ['#ffd23f', '#ff6b6b', '#4fd1ff', '#7dfc9b', '#ffa94d', '#c79bff', '#ff8fce', '#b3f461', '#ffffff'] as const;
 
-/** 出一道点字题：几个目标字加几个干扰字，摆放在一张壁纸背景上。客户端只拿到每个字的位置和颜色，答案封在 sealed 里。 */
+/** 出一道点字题：几个目标字加几个干扰字，摆放在一张壁纸背景上。客户端只拿到每个字的位置、颜色和变形后的字形图，答案封在 sealed 里。 */
 export function issueClickText(pack: AssetPack, puzzleKey: Buffer, binding: string, now: Date): { challenge: CaptchaChallenge; sealed: SealedClickText } | null {
   const targets = pack.randomChars(CLICK_TARGETS);
   if (targets.length < Math.min(2, CLICK_TARGETS)) return null;
@@ -262,22 +302,25 @@ export function issueClickText(pack: AssetPack, puzzleKey: Buffer, binding: stri
     const j = Math.floor(Math.random() * (i + 1));
     [order[i], order[j]] = [order[j]!, order[i]!];
   }
-  const glyphs = order.map((i, n) => {
+  // 每个字都现场做一次随机变形，图片直接放进题目。不再发图集地址和格子坐标：那样同一个字每次都是同一张图，按图查表就能解。
+  // 变形只动像素，不动字的位置和大小（x、y、w、h、r）：判分用的是封存的字框，和题面上画的位置必须一致。
+  const images = new Map<GlyphItem, string>();
+  for (const g of picked) {
+    const cell = pack.glyphPixels(g);
+    if (!cell) return null;
+    images.set(g, maskDataUrl(warpGlyph(cell, Math.random)));
+  }
+  const glyphs = order.map((i) => {
     const g = picked[i]!;
     const box = boxes[i]!;
-    const glyphW = g.w ?? box.w;
-    const glyphH = g.h ?? box.h;
-    const sheet = pack.sheetOf(g.file, glyphW, glyphH);
     return {
-      img: `${PUZZLE_ASSET_PATH}/glyphs/${g.file}`,
+      img: images.get(g)!,
       x: box.x,
       y: box.y,
       w: box.w,
       h: box.h,
       r: box.r,
       color: CLICK_COLORS[Math.floor(Math.random() * CLICK_COLORS.length)]!,
-      // 字形在图片（或图集）里的位置和尺寸也告诉客户端，客户端按它裁出来、染色后画到背景上。
-      ...(g.w && g.h ? { ox: g.sx ?? 0, oy: g.sy ?? 0, ow: glyphW, oh: glyphH, sw: sheet.w, sh: sheet.h } : {}),
     };
   });
   const sealed: SealedClickText = {

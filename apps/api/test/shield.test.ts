@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { after, before, beforeEach, describe, it } from 'node:test';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { CaptchaChallenge, ClickTextPuzzle, CreateSiteResult, PolicyDocument, ShieldStep, SiteverifyResult } from '@mshield/protocol';
 import type { InjectOptions, LightMyRequestResponse } from 'fastify';
-import { solvePow, verifyToken, type ClickGlyphBox, type ClickPoint, type EnvReport } from '@mshield/shield-core';
-import { openPuzzle } from '../src/shield/puzzles';
+import { PNG } from 'pngjs';
+import { solvePow, verifyToken, type ClickGlyphBox, type ClickPoint, type ClickSample, type EnvReport } from '@mshield/shield-core';
+import { openPuzzle, AssetPack, issueClickText } from '../src/shield/puzzles';
 import { BROWSER_HEADERS, visitorHeaders } from '../src/testkit';
 import { verifyOriginSignature } from '../src/lib/crypto';
 import { api, body, createSite, createTestContext, startFakeOrigin, type FakeOrigin, type TestContext } from './helpers';
@@ -16,6 +20,7 @@ import { api, body, createSite, createTestContext, startFakeOrigin, type FakeOri
 const IP = '203.0.113.7';
 const IP2 = '203.0.113.8';
 const OTHER_PREFIX = '198.51.100.9';
+const IPHONE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.5.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
 const BACKEND = { 'user-agent': 'backend/1.0', 'x-forwarded-for': '203.0.113.200, 150.139.140.77, 10.97.94.208' };
 const CURL = { 'user-agent': 'curl/8.5.0', accept: '*/*', 'x-forwarded-for': `${IP}, 150.139.140.77, 10.97.94.208`, 'x-bdssl-ja3': '00995777e42d4df1b4947e36ed59e03d' };
 
@@ -54,7 +59,60 @@ const trailTo = (x: number): [number, number, number][] => HUMAN_TRAIL.map(([t, 
 /** 程序合成的轨迹：匀速直线，纵向不动。 */
 const linearTrailTo = (x: number): [number, number, number][] => Array.from({ length: 30 }, (_, i) => [i * 16, Math.round((x * i) / 29), 0]);
 
-type Events = Array<{ kind: string; action: string; wouldAction: string | null; reasons: string[]; score: number; ip: string; path: string | null; mode: string; status: number | null; challenge: { type: string; outcome: string } | null; trace: { stages: { stage: string; verdict: string; summary?: string }[] } }>;
+/**
+ * 像人地点完一道点字题的记录：看到题面停一会儿，每到一个字先快后慢地移过去、带一点上下抖动，到了停一下再按。
+ * 指针每 16 毫秒左右留一个采样（和脚本一样），点击自己在轨迹里也留一个采样。测试拿它当「真人点的」。
+ */
+function humanClickTrail(targets: readonly ClickGlyphBox[]): { clicks: ClickSample[]; trail: [number, number, number][]; readyAt: number } {
+  let seed = 7;
+  const random = (): number => ((seed = (seed * 9301 + 49297) % 233280) / 233280);
+  const oneDecimal = (v: number): number => Math.round(v * 10) / 10;
+  const readyAt = 300;
+  const clicks: ClickSample[] = [];
+  const trail: [number, number, number][] = [];
+  let t = readyAt + 700 + random() * 600;
+  let from = { x: 30, y: 170 };
+  for (const box of targets) {
+    const to = { x: box.x + box.w / 2, y: box.y + box.h / 2 };
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const steps = 12 + Math.floor(random() * 8);
+    for (let i = 1; i <= steps; i += 1) {
+      const s = i / steps;
+      const e = 1 - (1 - s) ** 2.5;
+      const off = Math.sin(s * 9) * 1.5 + (random() - 0.5) * 1.2;
+      t += 16 + random() * 2;
+      trail.push([Math.round(t), oneDecimal(from.x + dx * e - (dy / len) * off), oneDecimal(from.y + dy * e + (dx / len) * off)]);
+    }
+    t += 150 + random() * 300;
+    const click = { t: Math.round(t), x: oneDecimal(to.x), y: oneDecimal(to.y) };
+    clicks.push(click);
+    trail.push([click.t, click.x, click.y]);
+    from = to;
+  }
+  return { clicks, trail, readyAt };
+}
+
+/**
+ * 程序瞬移点击的记录：指针直接出现在字框正中，点完等固定的一段时间再点下一个。测试拿它当「机器点的」。
+ */
+function teleportClickTrail(targets: readonly ClickGlyphBox[], opts: { reaction?: number; gap?: number } = {}): { clicks: ClickSample[]; trail: [number, number, number][]; readyAt: number } {
+  const readyAt = 300;
+  const clicks: ClickSample[] = [];
+  const trail: [number, number, number][] = [];
+  let t = readyAt + (opts.reaction ?? 300);
+  for (const box of targets) {
+    const click = { t: t, x: box.x + box.w / 2, y: box.y + box.h / 2 };
+    trail.push([t - 1, click.x, click.y]);
+    clicks.push(click);
+    trail.push([click.t, click.x, click.y]);
+    t += opts.gap ?? 800;
+  }
+  return { clicks, trail, readyAt };
+}
+
+type Events = Array<{ kind: string; action: string; wouldAction: string | null; reasons: string[]; score: number; ip: string; path: string | null; mode: string; status: number | null; challenge: { type: string; outcome: string } | null; trace: { stages: { stage: string; verdict: string; summary?: string }[]; signals: Array<{ key: string; hit: boolean; detail: string | null }> } }>;
 
 describe('防护盾', () => {
   let ctx: TestContext;
@@ -651,6 +709,30 @@ describe('防护盾', () => {
     assert.equal((await get('/shield/assets/../build.json')).statusCode, 404);
   });
 
+  it('脚本的「稳定版」地址始终是最新版本、缓存 5 分钟；接入信息默认给这个地址；字形图集不对外提供', async () => {
+    const stable = await get('/shield/cdn/stable/shield-page.js');
+    assert.equal(stable.statusCode, 200);
+    assert.equal(stable.headers['content-type'], 'application/javascript; charset=utf-8');
+    assert.match(String(stable.headers['cache-control']), /max-age=300/, '缓存 5 分钟：脚本更新后自动生效');
+    assert.doesNotMatch(String(stable.headers['cache-control']), /immutable/);
+    // 和不带前缀的「最新」地址是同一份文件；也支持协商缓存。
+    const latest = await get('/shield/cdn/shield-page.js');
+    assert.equal(stable.body, latest.body);
+    assert.equal((await get('/shield/cdn/stable/shield-page.js', { 'if-none-match': String(stable.headers.etag) })).statusCode, 304);
+    for (const bad of ['/shield/cdn/stable/build.json', '/shield/cdn/stable/v/x/shield-page.js', '/shield/cdn/stable/', '/shield/cdn/stable/shield-page.js%00.txt', '/shield/cdn/stable/sub/shield-page.js']) {
+      assert.equal((await get(bad)).statusCode, 404, `${bad} 不应可访问`);
+    }
+    // 接入信息给的是稳定版地址，不是带版本号的：带版本号的缓存一年，脚本更新后别人网页里的旧脚本不会换。
+    const info = body<{ captchaScript: string; shieldScript: string; build: string }>(await api(ctx, ctx.a, 'GET', '/api/v1/integration'));
+    assert.match(info.captchaScript, /\/shield\/cdn\/stable\/captcha\.js$/);
+    assert.match(info.shieldScript, /\/shield\/cdn\/stable\/shield\.js$/);
+    assert.equal(info.build, 'testbuild', '版本号仍然给出来，想固定版本的人可以自己拼');
+    // 字形图集只剩服务端用（出题时逐题变形后放进题目里）；滑块的背景照常可取。
+    assert.equal((await get('/shield/assets/glyphs/g0.png')).statusCode, 404);
+    assert.equal((await get('/shield/assets/Glyphs/g0.png')).statusCode, 404);
+    assert.equal((await get('/shield/assets/puzzles/bg0.png')).statusCode, 200);
+  });
+
   it('托管的挑战页：回跳地址必须是站点登记的主机名', async () => {
     const evil = await get(`/shield/challenge?sitekey=${siteKey()}&return=https://evil.example.net/x`);
     assert.equal(evil.statusCode, 200);
@@ -726,9 +808,11 @@ describe('防护盾', () => {
     };
     /** 点在每个要点的字的正中。 */
     const centers = (challengeId: string): ClickPoint[] => targets(challengeId).map((t) => [t.x + t.w / 2, t.y + t.h / 2]);
-    const verify = async (challengeId: string, answer: unknown, headers: Record<string, string> = visitorHeaders(IP)) =>
+    /** 像人地点完这道题要带上的记录。 */
+    const human = (challengeId: string) => humanClickTrail(targets(challengeId));
+    const verify = async (challengeId: string, answer: unknown, extra: Record<string, unknown> = {}, headers: Record<string, string> = visitorHeaders(IP)) =>
       body<{ success: boolean; error?: string; retry?: unknown; retryAfterSec?: number }>(
-        await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId, answer, env: CLEAN_ENV, behavior: BEHAVIOR }, headers),
+        await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId, answer, env: CLEAN_ENV, behavior: BEHAVIOR, ...extra }, headers),
       );
     // 连出 25 道题（单 IP 每分钟最多取 30 道），检查题面本身。
     const colors = new Set<string>();
@@ -736,7 +820,6 @@ describe('防护盾', () => {
       const c = await take();
       const { glyphs, prompt, background, width, height } = c.clickText;
       assert.equal(c.kind, 'click-text');
-      assert.equal(new Set(glyphs.map((g) => `${g.img}#${g.ox},${g.oy}`)).size, glyphs.length, '字不重复');
       for (const g of glyphs) assert.equal('id' in g, false, '不告诉客户端字形的编号（编号能查表知道是哪个字）');
       assert.equal(prompt.length, 3);
       assert.ok(glyphs.length >= 5, '目标字之外还有干扰字');
@@ -744,7 +827,9 @@ describe('防护盾', () => {
       for (const g of glyphs) {
         assert.ok(g.x >= 0 && g.y >= 0 && g.x + g.w <= width && g.y + g.h <= height, `字要在题面内：${JSON.stringify(g)}`);
         assert.match(g.color, /^#[0-9a-f]{6}$/i, '颜色是 #rrggbb');
-        assert.ok(g.img.includes('/shield/assets/glyphs/'), JSON.stringify(g));
+        // 字形是出题时变形后直接放进题目的图片，不再是图集地址加格子坐标。
+        assert.match(g.img, /^data:image\/png;base64,[A-Za-z0-9+/]+=*$/, JSON.stringify(g));
+        assert.equal(g.ox, undefined, '不再发图集坐标');
         colors.add(g.color);
       }
       // 要点的字的范围必须和题面上画的某个字完全一致，否则照着题面点对了也会被判错。
@@ -753,7 +838,7 @@ describe('防护盾', () => {
     assert.ok(colors.size >= 3, `字不止一种颜色：${[...colors].join(', ')}`);
 
     const c = await take();
-    const wrong = await verify(c.challengeId, { points: [...centers(c.challengeId)].reverse() });
+    const wrong = await verify(c.challengeId, { points: [...centers(c.challengeId)].reverse() }, human(c.challengeId));
     assert.equal(wrong.success, false);
     assert.equal(wrong.error, 'wrong-answer', '顺序反了');
     assert.ok(wrong.retry, '还剩机会时给下一道题');
@@ -761,18 +846,110 @@ describe('防护盾', () => {
     assert.equal((wrong.retry as { clickText?: ClickTextPuzzle }).clickText?.prompt.length, 3, '下一道题是完整的一道题');
     const c2 = await take();
     const second = centers(c2.challengeId);
-    assert.equal((await verify(c2.challengeId, { points: [second[0]!, [0, 0], second[2]!] })).error, 'wrong-answer', '第二个点点到了空白处');
+    assert.equal((await verify(c2.challengeId, { points: [second[0]!, [0, 0], second[2]!] }, human(c2.challengeId))).error, 'wrong-answer', '第二个点点到了空白处');
     const c3 = await take();
-    assert.equal((await verify(c3.challengeId, { points: centers(c3.challengeId) })).success, true, '点在要点的字的正中');
+    assert.equal((await verify(c3.challengeId, { points: centers(c3.challengeId) }, human(c3.challengeId))).success, true, '点在要点的字的正中，点得像人');
     const c4 = await take();
     const edge = centers(c4.challengeId).map(([x, y], i): ClickPoint => (i === 2 ? [x + 200, y] : [x, y]));
-    assert.equal((await verify(c4.challengeId, { points: edge })).success, false, '第三个点偏到了别的地方');
+    assert.equal((await verify(c4.challengeId, { points: edge }, human(c4.challengeId))).success, false, '第三个点偏到了别的地方');
     assert.equal((await verify(c4.challengeId, { points: [[Number.NaN, 1], ...centers(c4.challengeId).slice(1)] })).success, false, '坐标不是数');
-    // 旧版脚本上报的是格子的编号，照样认。
     const c5 = await take();
     const sealed = openPuzzle(c5.challengeId, rt.puzzleKey);
     if (!sealed || sealed.k !== 'click') throw new Error('应为点字题');
-    assert.equal((await verify(c5.challengeId, sealed.order)).success, true, '旧格式的答案');
+    assert.equal((await verify(c5.challengeId, sealed.order, human(c5.challengeId))).success, true, '旧格式的答案，带着像人的点击记录照样认');
+  });
+
+  it('点字题：答案对但点得不像人的不通过，事件里记下原因', async () => {
+    const headers = visitorHeaders('203.0.113.195');
+    const rt = await ctx.app.shield.store.bySiteKey(siteKey());
+    if (!rt) throw new Error('站点没了');
+    const take = async (): Promise<{ challengeId: string; clickText: ClickTextPuzzle }> => body(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'click-text', env: CLEAN_ENV }, headers));
+    const targets = (challengeId: string): ClickGlyphBox[] => {
+      const sealed = openPuzzle(challengeId, rt.puzzleKey);
+      if (!sealed || sealed.k !== 'click' || !Array.isArray(sealed.targets)) throw new Error('应为点字题');
+      return sealed.targets;
+    };
+    const centers = (challengeId: string): ClickPoint[] => targets(challengeId).map((t) => [t.x + t.w / 2, t.y + t.h / 2]);
+    const verify = async (challengeId: string, extra: Record<string, unknown> = {}, behavior = BEHAVIOR) =>
+      body<{ success: boolean; error?: string; retry?: unknown; attemptsLeft?: number }>(await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId, answer: { points: centers(challengeId) }, env: CLEAN_ENV, behavior, ...extra }, headers));
+    /** 最近一次验证结果事件里命中的信号。事件列表是新的在前。 */
+    const hits = async (): Promise<Array<{ key: string; detail: string | null }>> => {
+      await ctx.app.shield.recorder.flush();
+      const list = await events('?ip=203.0.113.195');
+      return list.find((e) => e.kind === 'challenge')?.trace.signals.filter((s) => s.hit).map((s) => ({ key: s.key, detail: s.detail })) ?? [];
+    };
+
+    // 没带点击记录（旧版脚本、或者故意不带）：按不像人处理。少发一个字段就能绕过的话，这项检查等于没有。
+    const legacy = await take();
+    const none = await verify(legacy.challengeId);
+    assert.equal(none.success, false);
+    assert.equal(none.error, 'unhuman');
+    assert.equal(none.attemptsLeft, 2, '算一次失败');
+    assert.deepEqual((await hits()).filter((s) => s.key === 'click.trail').map((s) => s.detail), ['没有上报点击记录']);
+
+    // 指针瞬移到字框正中就点、间隔固定、题目一出来就点：答案全对，照样不过。
+    const robot = await take();
+    const teleport = await verify(robot.challengeId, teleportClickTrail(targets(robot.challengeId)));
+    assert.equal(teleport.success, false);
+    assert.equal(teleport.error, 'unhuman', '答案对但点得像程序');
+    const robotHits = (await hits()).find((s) => s.key === 'click.trail')?.detail ?? '';
+    assert.match(robotHits, /题目出来 300 毫秒就点了第一次/);
+    assert.match(robotHits, /第 2 次点击之前指针几乎没有移动（1 个采样）/);
+    assert.match(robotHits, /点击间隔几乎一样（800、800 毫秒）/);
+    assert.equal((await hits()).some((s) => s.key === 'click.wrong'), false, '位置都点对了，不记「点错」');
+
+    // 匀速直线挪过去、间隔固定、反应时间够长：靠「笔直」「匀速」拦下。（先把前面的失败计数清掉，免得这里正好连错到上限。）
+    await clearRates('fail:%');
+    const linear = await take();
+    const boxes = targets(linear.challengeId);
+    const linearTrail = teleportClickTrail(boxes, { reaction: 700, gap: 900 });
+    const straight: [number, number, number][] = [];
+    for (let i = 0; i < boxes.length; i += 1) {
+      const from = i === 0 ? { x: 160, y: 100 } : { x: linearTrail.clicks[i - 1]!.x, y: linearTrail.clicks[i - 1]!.y };
+      const to = linearTrail.clicks[i]!;
+      for (let k = 1; k <= 16; k += 1) straight.push([to.t - 10 - (16 - k) * 20, Math.round((from.x + ((to.x - from.x) * k) / 16) * 10) / 10, Math.round((from.y + ((to.y - from.y) * k) / 16) * 10) / 10]);
+    }
+    const uniform = await verify(linear.challengeId, { ...linearTrail, trail: [...straight, ...linearTrail.clicks.map((c) => [c.t, c.x, c.y] as [number, number, number])] });
+    assert.equal(uniform.success, false);
+    assert.equal(uniform.error, 'unhuman');
+    const uniformHits = (await hits()).find((s) => s.key === 'click.trail')?.detail ?? '';
+    assert.match(uniformHits, /笔直的线/);
+    assert.match(uniformHits, /匀速挪过去/);
+    assert.match(uniformHits, /点击间隔几乎一样/);
+    assert.doesNotMatch(uniformHits, /就点了第一次/, '反应时间够长，这一项不命中');
+
+    // 点得像人：通过，事件里不记「点击方式不像人」。
+    const person = await take();
+    const ok = await verify(person.challengeId, humanClickTrail(targets(person.challengeId)));
+    assert.equal(ok.success, true, JSON.stringify(ok));
+    assert.equal((await hits()).some((s) => s.key === 'click.trail'), false);
+
+    // 说自己是触屏就不查移动。这个说法要有佐证：桌面浏览器、上报的触摸点数是 0，不认。
+    const fakeTouch = await take();
+    const touchy = await verify(fakeTouch.challengeId, { ...teleportClickTrail(targets(fakeTouch.challengeId), { reaction: 700, gap: 500 + Math.random() * 400 }), touch: true });
+    assert.equal(touchy.success, false, '桌面访客说自己是触屏，不认');
+    assert.equal(touchy.error, 'unhuman');
+    // 手机访客（UA 是手机）说自己是触屏：认。手指点按之间没有移动采样是正常的。
+    const phoneHeaders = visitorHeaders('203.0.113.196', { 'user-agent': IPHONE_UA });
+    const phoneEnv: EnvReport = { ...CLEAN_ENV, ua: IPHONE_UA, platform: 'iPhone', touch: 5, uaData: null };
+    const phone = body<{ challengeId: string }>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'click-text', env: phoneEnv }, phoneHeaders));
+    const phoneTaps = teleportClickTrail(targets(phone.challengeId), { reaction: 700, gap: 600 });
+    const phoneOk = body<{ success: boolean; error: string }>(await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId: phone.challengeId, answer: { points: centers(phone.challengeId) }, env: phoneEnv, behavior: BEHAVIOR, ...phoneTaps, touch: true }, phoneHeaders));
+    assert.equal(phoneOk.success, true, JSON.stringify(phoneOk));
+    // 但触屏照样查反应时间。
+    const quick = await take();
+    const quickTaps = await verify(quick.challengeId, { ...teleportClickTrail(targets(quick.challengeId), { reaction: 200, gap: 500 }), touch: true, env: { ...CLEAN_ENV, touch: 5 } });
+    assert.equal(quickTaps.success, false, '手指也得有个反应时间');
+    assert.match((await hits()).find((s) => s.key === 'click.trail')?.detail ?? '', /就点了第一次/);
+
+    // 说自己是用键盘点的会跳过轨迹检查。同样要有佐证：验证期间一个按键都没有，不认。
+    await clearRates('fail:%');
+    const fakeKeyboard = await take();
+    const keyboard = await verify(fakeKeyboard.challengeId, { keyboard: true }, { ...BEHAVIOR, key: 0 });
+    assert.equal(keyboard.success, false, '没有按键记录，「用键盘点的」不成立');
+    assert.equal((await hits()).find((s) => s.key === 'click.trail')?.detail, '没有上报点击记录');
+    const realKeyboard = await take();
+    assert.equal((await verify(realKeyboard.challengeId, { keyboard: true }, { ...BEHAVIOR, key: 6 })).success, true, '真用键盘点的：没有轨迹可查，照旧通过');
   });
 
   it('自动出题两种都有', async () => {
@@ -783,9 +960,16 @@ describe('防护盾', () => {
 
   it('连错三次后不再给题，这个访客被拦 10 分钟，别的访客不受影响', async () => {
     const headers = visitorHeaders('203.0.113.190');
+    const rt = await ctx.app.shield.store.bySiteKey(siteKey());
+    if (!rt) throw new Error('站点没了');
     for (let i = 0; i < 3; i += 1) {
       const c = body<{ challengeId: string }>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'click-text' }, headers));
-      const r = body<{ success: boolean; error?: string; retryAfterSec?: number }>(await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId: c.challengeId, answer: ['nope'], env: CLEAN_ENV, behavior: BEHAVIOR }, headers));
+      const sealed = openPuzzle(c.challengeId, rt.puzzleKey);
+      if (!sealed || sealed.k !== 'click') throw new Error('应为点字题');
+      // 真人手滑点错了：顺序反了，但点法是像人的。三次都错才拦。
+      const r = body<{ success: boolean; error?: string; retryAfterSec?: number }>(
+        await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId: c.challengeId, answer: { points: sealed.targets.map((t) => [t.x + t.w / 2, t.y + t.h / 2]).reverse() }, env: CLEAN_ENV, behavior: BEHAVIOR, ...humanClickTrail(sealed.targets) }, headers),
+      );
       assert.equal(r.success, false);
       if (i < 2) {
         assert.equal(r.error, 'wrong-answer', '还没到上限时只是这一题没过');
@@ -814,18 +998,19 @@ describe('防护盾', () => {
     const rt = await ctx.app.shield.store.bySiteKey(siteKey());
     if (!rt) throw new Error('站点没了');
     const take = async (): Promise<string> => body<{ challengeId: string }>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'click-text' }, headers)).challengeId;
-    const verify = async (challengeId: string, answer: unknown): Promise<boolean> =>
-      body<{ success: boolean }>(await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId, answer, env: CLEAN_ENV, behavior: BEHAVIOR }, headers)).success;
-    const centers = (challengeId: string): ClickPoint[] => {
+    const verify = async (challengeId: string, answer: unknown, extra: Record<string, unknown> = {}): Promise<boolean> =>
+      body<{ success: boolean }>(await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId, answer, env: CLEAN_ENV, behavior: BEHAVIOR, ...extra }, headers)).success;
+    const targets = (challengeId: string): ClickGlyphBox[] => {
       const sealed = openPuzzle(challengeId, rt.puzzleKey);
       if (!sealed || sealed.k !== 'click' || !Array.isArray(sealed.targets)) throw new Error('应为点字题');
-      return sealed.targets.map((t) => [t.x + t.w / 2, t.y + t.h / 2]);
+      return sealed.targets;
     };
+    const centers = (challengeId: string): ClickPoint[] => targets(challengeId).map((t) => [t.x + t.w / 2, t.y + t.h / 2]);
     // 两轮「错两次、对一次」：一共错了 4 次，但从来没有连错到 3 次。
     for (let round = 0; round < 2; round += 1) {
       for (let i = 0; i < 2; i += 1) assert.equal(await verify(await take(), { points: [[1, 1], [2, 2], [3, 3]] }), false);
       const good = await take();
-      assert.equal(await verify(good, { points: centers(good) }), true, '点对了');
+      assert.equal(await verify(good, { points: centers(good) }, humanClickTrail(targets(good))), true, '点对了');
     }
     assert.equal((await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey() }, headers)).statusCode, 200, '没有被拦');
   });
@@ -890,5 +1075,108 @@ describe('防护盾', () => {
     const keys = body<{ keyId: string }>(await api(ctx, ctx.a, 'GET', `/api/v1/sites/${site.site.id}/keys`));
     assert.equal(keys.keyId, rotated.keyId);
     assert.equal(JSON.stringify(keys).includes(secret), false);
+  });
+});
+
+/**
+ * 字形的逐题变形。上面的用例用的是测试夹具里的占位图片（1×1 像素，只够走通流程），
+ * 这里直接用仓库里带着的真实素材（apps/api/assets，pnpm assets 生成的），不起服务，看出题本身。
+ */
+const REAL_ASSETS = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'assets');
+
+describe('点字题的字形变形（真实素材）', { skip: !existsSync(resolve(REAL_ASSETS, 'glyphs', 'index.json')) }, () => {
+  const KEY = Buffer.alloc(32, 9);
+  let pack: AssetPack;
+
+  before(async () => {
+    pack = await AssetPack.load(REAL_ASSETS);
+  });
+
+  /** 出一道题，把每个目标和它在题面上的图片对上：封存的字框（x、y、w、h、r）和题面上一致。 */
+  const issue = (): { images: Map<string, string>; glyphs: ClickTextPuzzle['glyphs']; bodyBytes: number; ms: number } => {
+    const t0 = process.hrtime.bigint();
+    const made = issueClickText(pack, KEY, 'bind', new Date());
+    const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+    if (!made || made.sealed.k !== 'click') throw new Error('应能出点字题');
+    const images = new Map<string, string>();
+    made.sealed.targets.forEach((box, i) => {
+      const g = made.challenge.clickText!.glyphs.find((x) => x.x === box.x && x.y === box.y && x.w === box.w && x.h === box.h && x.r === box.r);
+      images.set(made.sealed.order[i]!, g?.img ?? '');
+    });
+    return { images, glyphs: made.challenge.clickText!.glyphs, bodyBytes: Buffer.byteLength(JSON.stringify(made.challenge)), ms };
+  };
+  const decode = (img: string): { png: PNG; bytes: number } => {
+    const bytes = Buffer.from(img.slice(img.indexOf(',') + 1), 'base64');
+    return { png: PNG.sync.read(bytes), bytes: bytes.length };
+  };
+
+  it('每个字都是能解码的 PNG data URL，尺寸合理、字迹没有丢；不再发图集地址和格子坐标', () => {
+    assert.ok(pack.glyphs.length >= 100, `素材包里应有上百个字形，实际 ${pack.glyphs.length}`);
+    const seen = new Set<string>();
+    /** 一张图里不透明（alpha 大于 0）的像素数。 */
+    const inkOf = (data: Uint8Array, stride: number, offset: number): number => {
+      let n = 0;
+      for (let p = offset; p < data.length; p += stride) if (data[p]! > 0) n += 1;
+      return n;
+    };
+    let compared = 0;
+    for (let i = 0; i < 10; i += 1) {
+      const made = issue();
+      for (const g of made.glyphs) {
+        assert.match(g.img, /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/);
+        assert.equal(g.ox, undefined);
+        assert.equal(g.sw, undefined);
+        const { png } = decode(g.img);
+        // 原图 112×112，四周各留 8 像素的透明边。
+        assert.ok(png.width >= 112 && png.width <= 160 && png.height >= 112 && png.height <= 160, `尺寸 ${png.width}×${png.height}`);
+        assert.ok(inkOf(png.data, 4, 3) > 0, '字迹全没了');
+        seen.add(g.img);
+      }
+      // 目标字的原图是知道的（封存的答案里有字形编号）：变形后字迹的面积不能和原来差太多，差太多就是认不出来了。
+      for (const [id, img] of made.images) {
+        const source = pack.glyphPixels(pack.glyphs.find((g) => g.id === id)!);
+        assert.ok(source, `字形 ${id} 应该切得出来`);
+        const ratio = inkOf(decode(img).png.data, 4, 3) / inkOf(source!.data, 1, 0);
+        assert.ok(ratio > 0.5 && ratio < 2, `字形 ${id} 变形后的字迹面积是原来的 ${ratio.toFixed(2)} 倍`);
+        compared += 1;
+      }
+    }
+    assert.equal(seen.size, 60, '60 个字的图片没有一张相同');
+    assert.equal(compared, 30);
+  });
+
+  it('同一个字在两道题里的字节不同：按图查表查不出是哪个字', () => {
+    // 出 60 道题，按封存答案里的字形编号归档每个目标的图片。60×3 = 180 次抽取落在 192 个字上，同一个字一定会出现多次。
+    const byGlyph = new Map<string, Set<string>>();
+    const times = new Map<string, number>();
+    for (let i = 0; i < 60; i += 1) {
+      for (const [id, img] of issue().images) {
+        const set = byGlyph.get(id) ?? new Set<string>();
+        set.add(img);
+        byGlyph.set(id, set);
+        times.set(id, (times.get(id) ?? 0) + 1);
+      }
+    }
+    const repeated = [...times].filter(([, n]) => n >= 2);
+    console.log(`      出了 60 道题：${byGlyph.size} 个不同的字被抽中，其中 ${repeated.length} 个出现了两次以上`);
+    assert.ok(repeated.length >= 5, `重复出现的字太少（${repeated.length}），这道检查等于没查`);
+    for (const [id] of repeated) assert.equal(byGlyph.get(id)!.size, times.get(id), `字形 ${id} 每次出的图应该都不一样`);
+  });
+
+  it('连出 200 道题：单题出题耗时的 p95 在 40 毫秒以内；响应体的大小', () => {
+    for (let i = 0; i < 20; i += 1) issue(); // 先热身， JIT 和内存分配稳定下来再计时。
+    const times: number[] = [];
+    const sizes: number[] = [];
+    const glyphBytes: number[] = [];
+    for (let i = 0; i < 200; i += 1) {
+      const made = issue();
+      times.push(made.ms);
+      sizes.push(made.bodyBytes);
+      for (const g of made.glyphs) glyphBytes.push(decode(g.img).bytes);
+    }
+    const q = (xs: number[], p: number): number => [...xs].sort((a, b) => a - b)[Math.min(xs.length - 1, Math.floor(p * xs.length))]!;
+    const mean = (xs: number[]): number => Math.round(xs.reduce((s, v) => s + v, 0) / xs.length);
+    console.log(`      出题耗时（毫秒）：p50 ${q(times, 0.5).toFixed(1)}，p95 ${q(times, 0.95).toFixed(1)}，最大 ${q(times, 1).toFixed(1)}，平均 ${mean(times)}；响应体（字节）：最小 ${q(sizes, 0)}，平均 ${mean(sizes)}，最大 ${q(sizes, 1)}；单个字形的 PNG 平均 ${mean(glyphBytes)} 字节`);
+    assert.ok(q(times, 0.95) < 40, `p95 出题耗时 ${q(times, 0.95).toFixed(1)} 毫秒，超过 40 毫秒`);
   });
 });

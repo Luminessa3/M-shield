@@ -1,7 +1,8 @@
 import { Alert, Button, Card, Form, Input, Radio, Result, Space, Steps, Switch, Tag, Typography } from 'antd';
+import { CodeOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router';
 import { useMemo, useState } from 'react';
-import type { CreateSiteResult, SiteMode } from '@mshield/protocol';
+import type { CreateSiteResult, OriginDto, SiteMode } from '@mshield/protocol';
 import { SITE_MODE_HINTS, SITE_MODE_LABELS } from '@mshield/protocol';
 import { ApiError, errorDetailText, errorMessage } from '../../api/client';
 import { useCreateSite } from '../../api/queries';
@@ -18,6 +19,13 @@ interface FormValues {
 const MODES: SiteMode[] = ['observe', 'protect', 'off'];
 const HOSTNAME_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?([.][a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
 
+/** 完成页里「整站代理」那一步怎么说，取决于建站时有没有配源站、有没有要求校验签名。 */
+function proxyStep(origin: OriginDto | null): string {
+  if (!origin) return '还没有配置源站地址，暂时用不了。以后想用的话，到「源站」页填上网站真正的地址，访客就能通过一个访问地址进入，请求在到达你的服务器之前就被验证和过滤。';
+  const how = '访客通过「接入指引」里的访问地址进入，请求在到达你的服务器之前就被验证和过滤。';
+  return origin.requireSignature ? `${how}下一步在源站装上签名校验，防止有人绕过防护盾直连源站。` : `${how}建议到「源站」页打开「校验网关签名」，防止有人绕过防护盾直连源站。`;
+}
+
 /** 解析主机名输入：每行一个，也接受逗号和空格分隔。统一转小写并去重。 */
 export function parseHostnames(text: string): string[] {
   const out: string[] = [];
@@ -29,8 +37,9 @@ export function parseHostnames(text: string): string[] {
 }
 
 /**
- * 新建站点的向导：基本信息 → 源站 → 初始策略 → 完成。
- * 最后一步把接入要做的事、和只显示一次的源站密钥交代清楚。
+ * 新建站点的向导：基本信息 → 源站（可以跳过）→ 初始策略 → 完成。
+ * 最后一步按「嵌入式防护盾 → 人机验证组件 → 整站代理」的顺序交代接入要做的事，并显示只出现一次的源站密钥。
+ * 整站代理排在最后，因为它对源站有要求；前两种只要把代码放进自己的网页就能用。
  */
 export function CreateSiteWizard({ onDone }: { onDone: () => void }) {
   const navigate = useNavigate();
@@ -67,6 +76,7 @@ export function CreateSiteWizard({ onDone }: { onDone: () => void }) {
     const all = form.getFieldsValue(true) as FormValues;
     const originUrl = (all.originUrl ?? '').trim();
     try {
+      // 没填源站就传 null：接口允许不带源站建站，嵌入式防护盾和人机验证组件都用不到它。
       const created = await create.mutateAsync({
         name: all.name.trim(),
         hostnames: parseHostnames(all.hostnamesText ?? ''),
@@ -86,6 +96,12 @@ export function CreateSiteWizard({ onDone }: { onDone: () => void }) {
         setFailure(errorMessage(err));
       }
     }
+  };
+
+  /** 跳过源站：清掉可能已经填了一半的地址，直接去选初始策略。 */
+  const skipOrigin = () => {
+    form.setFieldsValue({ originUrl: '' });
+    void next(['originUrl']);
   };
 
   return (
@@ -148,6 +164,16 @@ export function CreateSiteWizard({ onDone }: { onDone: () => void }) {
               <Form.Item name="requireSignature" label="源站校验网关签名" valuePropName="checked" extra="推荐开启。开启后要在源站装一小段校验代码，绕过网关直连源站的请求会被拒绝。创建后在「源站」页能拿到代码。" initialValue={true}>
                 <Switch />
               </Form.Item>
+              {/* 很多人没有自己的源站服务器，或者只想在网页里嵌组件。以前只能靠「下一步」留空来跳过，没人看得出来，所以单独给一个明说的入口。 */}
+              <div style={{ marginTop: 4, padding: '14px 16px', borderRadius: 10, border: '1px dashed #3b6cf6', background: 'rgba(59, 108, 246, 0.06)' }}>
+                <div style={{ fontWeight: 600, marginBottom: 4 }}>没有源站服务器，或者只想在自己写的网页里加防护？</div>
+                <Typography.Text type="secondary" style={{ display: 'block', fontSize: 13, marginBottom: 12 }}>
+                  不配源站也能用嵌入式防护盾和人机验证组件，以后在「源站」页随时可以配。
+                </Typography.Text>
+                <Button size="large" icon={<CodeOutlined />} onClick={skipOrigin}>
+                  先跳过，我把代码嵌进自己的网页
+                </Button>
+              </div>
             </>
           ) : null}
 
@@ -184,13 +210,22 @@ export function CreateSiteWizard({ onDone }: { onDone: () => void }) {
               extra={
                 <Space direction="vertical" size={12} style={{ width: '100%' }} styles={{ item: { width: '100%' } }}>
                   <ol style={{ paddingInlineStart: 20, lineHeight: 1.9, textAlign: 'left', marginBottom: 0 }}>
-                    <li>到「接入指引」页拿到访问地址和代码片段。整站代理、嵌入式防护盾、人机验证组件三种方式都在那里。</li>
-                    <li>{result.site.origin?.requireSignature ? '在源站装上签名校验，防止有人绕过防护盾直连源站。' : '到「源站」页配置源站地址。'}</li>
                     <li>
-                      站点现在是「{SITE_MODE_LABELS[result.site.mode]}」模式
-                      {result.site.mode === 'observe' ? '。跑几天，到「策略」页看影响预览，再决定是否开启防护。' : '。'}
+                      <strong>嵌入式防护盾</strong>：在自己的网页里放一段脚本，访客在后台完成验证，网站后端认 Cookie 里的通行令牌。适合放在自己服务器上、又不方便让流量先经过防护盾的网站。
+                    </li>
+                    <li>
+                      <strong>人机验证组件</strong>：登录、注册、下单这类表单里放一个组件，后端校验令牌。可以和另外两种同时用。
+                    </li>
+                    <li>
+                      <strong>整站代理</strong>：{proxyStep(result.site.origin)}
                     </li>
                   </ol>
+                  <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
+                    三种方式的地址和代码都在「接入指引」页；自己不会做的话，那一页顶部有「把提示词发给 AI」。
+                    <br />
+                    站点现在是「{SITE_MODE_LABELS[result.site.mode]}」模式
+                    {result.site.mode === 'observe' ? '。建议先跑几天，到「策略」页看影响预览，再决定是否开启防护。' : '。'}
+                  </Typography.Paragraph>
                   {result.secret ? (
                     <Alert
                       type="warning"

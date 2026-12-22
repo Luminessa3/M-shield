@@ -4,8 +4,9 @@ import { defaultPolicyDocument } from '@mshield/protocol';
 import type { Db, Queryable } from '../db/db';
 import type { Config } from '../config';
 import { audit, isUniqueViolation } from '../lib/audit';
-import { conflict, invalid, notFound } from '../lib/errors';
+import { AppError, conflict, invalid, notFound } from '../lib/errors';
 import { newId } from '../lib/ids';
+import { getPlatformSettings } from './platform';
 import { getOrigin, insertOrigin, prepareOrigin, toOriginDto, updateOriginRow, type OriginRow, type PreparedOrigin } from './origins';
 import { createSiteSecrets, newKeyId } from './secrets';
 
@@ -20,6 +21,8 @@ export interface SiteRow {
   created_at: Date;
   updated_at: Date;
   deleted_at: Date | null;
+  /** 被系统管理员暂停的时间。暂停期间防护盾把它当作「没有开启防护」。null 表示正常。 */
+  paused_at: Date | null;
 }
 
 export interface SiteWithState extends SiteRow {
@@ -29,8 +32,13 @@ export interface SiteWithState extends SiteRow {
   revert_to_version: number | null;
 }
 
+/** 这个站点现在是不是被系统管理员暂停着。 */
+export function isSitePaused(site: Pick<SiteRow, 'paused_at'>): boolean {
+  return site.paused_at !== null;
+}
+
 const SITE_SELECT = `
-  SELECT s.id, s.account_id, s.name, s.slug, s.site_key, s.created_at, s.updated_at, s.deleted_at,
+  SELECT s.id, s.account_id, s.name, s.slug, s.site_key, s.created_at, s.updated_at, s.deleted_at, s.paused_at,
          ARRAY(SELECT h.hostname FROM site_hostnames h WHERE h.site_id = s.id ORDER BY h.hostname)::text[] AS hostnames,
          ps.active_version, ps.expires_at, ps.revert_to_version
   FROM sites s
@@ -69,9 +77,30 @@ export async function getSiteBySlug(db: Queryable, slug: string): Promise<SiteWi
   return rows[0] ?? null;
 }
 
-export async function listAllSites(db: Queryable): Promise<SiteWithState[]> {
-  const { rows } = await db.query<SiteWithState>(`${SITE_SELECT} WHERE s.deleted_at IS NULL ORDER BY s.id`);
+export async function listAllSites(db: Queryable, opts: { includePaused?: boolean } = {}): Promise<SiteWithState[]> {
+  const { rows } = await db.query<SiteWithState>(`${SITE_SELECT} WHERE s.deleted_at IS NULL${opts.includePaused ? '' : ' AND s.paused_at IS NULL'} ORDER BY s.id`);
   return rows;
+}
+
+// ---------- 站点数量上限 ----------
+
+/** 这个用户最多能建几个站点：自己身上设了的值优先，没设就用平台默认。 */
+export async function effectiveSiteLimit(db: Queryable, userId: string): Promise<number> {
+  const { rows } = await db.query<{ site_limit: number | null }>('SELECT site_limit FROM users WHERE id = $1', [userId]);
+  const own = rows[0]?.site_limit ?? null;
+  return own ?? (await getPlatformSettings(db)).defaultSiteLimit;
+}
+
+export async function countAccountSites(db: Queryable, accountId: string): Promise<number> {
+  const { rows } = await db.query<{ n: string }>('SELECT COUNT(*) AS n FROM sites WHERE account_id = $1 AND deleted_at IS NULL', [accountId]);
+  return Number(rows[0]?.n ?? 0);
+}
+
+/** 账号下还没删除的站点数到了上限就抛 403。删掉的站点不占名额。 */
+export async function assertSiteLimit(db: Queryable, accountId: string, userId: string): Promise<void> {
+  const limit = await effectiveSiteLimit(db, userId);
+  const count = await countAccountSites(db, accountId);
+  if (count >= limit) throw new AppError(403, 'SITE_LIMIT_REACHED', `站点数量已达上限（${limit} 个）。如需更多站点，请联系管理员。`, { limit, count });
 }
 
 export function toSiteDto(site: SiteWithState, origin: OriginDto | null, mode: SiteMode): SiteDto {
@@ -85,6 +114,7 @@ export function toSiteDto(site: SiteWithState, origin: OriginDto | null, mode: S
     slug: site.slug,
     policyVersion: site.active_version,
     policyExpiresAt: site.expires_at ? site.expires_at.toISOString() : null,
+    paused: site.paused_at != null,
     createdAt: site.created_at.toISOString(),
     updatedAt: site.updated_at.toISOString(),
   };
@@ -140,10 +170,15 @@ export async function createSite(deps: CreateSiteDeps): Promise<CreateSiteResult
   const name = deps.body.name.trim();
   const hostnames = normalizeHostnames(deps.body.hostnames);
   if (!hostnames.length) throw invalid('至少要填一个主机名');
+  // 名额不够就别往下走了：解析源站域名要走网络，不让超额的请求白占。
+  await assertSiteLimit(db, accountId, userId);
   // 域名解析在事务外做，不占着连接。
   const origin: PreparedOrigin | null = deps.body.origin ? await prepareOrigin(deps.body.origin, config) : null;
 
   return db.transaction(async (tx) => {
+    // 锁住账号行，让同一个账号的建站串行执行：名额的检查和写入之间不能被另一个建站请求插进来。
+    await tx.query('SELECT id FROM accounts WHERE id = $1 FOR UPDATE', [accountId]);
+    await assertSiteLimit(tx, accountId, userId);
     await assertNameFree(tx, accountId, name);
     const siteId = newId('site');
     const siteKey = `sk_${randomBytes(10).toString('hex')}`;
@@ -174,6 +209,7 @@ export async function createSite(deps: CreateSiteDeps): Promise<CreateSiteResult
       created_at: new Date(),
       updated_at: new Date(),
       deleted_at: null,
+      paused_at: null,
       hostnames,
       active_version: 1,
       expires_at: null,

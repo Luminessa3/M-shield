@@ -10,6 +10,8 @@ import { CodeBlock } from '../../components/CodeBlock';
 import { CenteredLoading, ErrorState } from '../../components/Page';
 import { sitePath } from '../../sites/siteNav';
 import type { SiteOutletContext } from './SiteLayout';
+import { AiPromptCard } from './setup/AiPromptCard';
+import type { PromptFacts } from './setup/aiPrompts';
 import {
   SETUP_FAQ,
   captchaHtml,
@@ -27,7 +29,8 @@ import {
 
 /**
  * 接入指引：把三种接入方式的地址和代码片段直接给出来，能复制的都做成可复制的。
- * 密钥只显示一次：建站或轮换时返回的那一次。
+ * 页签按「嵌入式防护盾 → 人机验证组件 → 整站代理 → 亲自试一试」排：前两种只要把代码放进自己的网页就能用，
+ * 整站代理对源站有要求，排在最后。密钥只显示一次：建站或轮换时返回的那一次。
  */
 export function SetupPage() {
   const { site } = useOutletContext<SiteOutletContext>();
@@ -40,6 +43,17 @@ export function SetupPage() {
   const info = integration.data!;
   const keyInfo = keys.data!;
   const proxied = proxyUrl(info.baseUrl, site.slug);
+  // 给「把提示词发给 AI」用的站点信息。只有公开信息，密钥从来不进这里。
+  const promptFacts: PromptFacts = {
+    siteKey: site.siteKey,
+    slug: site.slug,
+    baseUrl: info.baseUrl,
+    build: info.build,
+    cookieName: info.cookieName,
+    shieldScript: info.shieldScript,
+    captchaScript: info.captchaScript,
+    originKeyId: site.origin?.keyId ?? null,
+  };
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
@@ -51,6 +65,8 @@ export function SetupPage() {
           description="关闭时不做任何识别和拦截，防护盾会给任何请求直接发令牌。接入后记得到「策略」页把模式改成「观察」或「防护」。"
         />
       ) : null}
+
+      <AiPromptCard facts={promptFacts} />
 
       <Descriptions size="small" column={{ xs: 1, md: 2 }} bordered styles={{ label: { width: 140 } }}>
         <Descriptions.Item label="站点标识 siteKey">
@@ -69,12 +85,6 @@ export function SetupPage() {
       <Tabs
         items={[
           {
-            key: 'proxy',
-            label: '整站代理',
-            forceRender: true,
-            children: <ProxyTab site={site} baseUrl={info.baseUrl} proxied={proxied} scriptUrl={info.shieldScript} />,
-          },
-          {
             key: 'shield',
             label: '嵌入式防护盾',
             forceRender: true,
@@ -85,6 +95,12 @@ export function SetupPage() {
             label: '人机验证组件',
             forceRender: true,
             children: <CaptchaTab site={site} info={info} />,
+          },
+          {
+            key: 'proxy',
+            label: '整站代理',
+            forceRender: true,
+            children: <ProxyTab site={site} baseUrl={info.baseUrl} proxied={proxied} scriptUrl={info.shieldScript} />,
           },
           {
             key: 'try',
@@ -112,20 +128,35 @@ function ProxyTab({ site, baseUrl, proxied, scriptUrl }: { site: SiteDto; baseUr
   const navigate = useNavigate();
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      <Card size="small" title="访问地址">
-        <Typography.Paragraph type="secondary" style={{ marginBottom: 8 }}>
-          让访客通过下面的地址访问你的网站。防护盾先验证访客，通过的请求才会转到源站。
-        </Typography.Paragraph>
-        <Typography.Text copyable code className="mshield-mono" style={{ fontSize: 14 }}>
-          {proxied}
-        </Typography.Text>
-        <Space wrap style={{ marginTop: 12 }}>
-          <Button type="primary" href={proxied} target="_blank" rel="noopener noreferrer" disabled={!site.origin}>
-            打开受保护的站点
-          </Button>
-          <Button onClick={() => navigate(sitePath(site.id, 'origin'))}>{site.origin ? '源站设置' : '先配置源站'}</Button>
-        </Space>
-      </Card>
+      {site.origin ? (
+        <Card size="small" title="访问地址">
+          <Typography.Paragraph type="secondary" style={{ marginBottom: 8 }}>
+            让访客通过下面的地址访问你的网站。防护盾先验证访客，通过的请求才会转到源站。
+          </Typography.Paragraph>
+          <Typography.Text copyable code className="mshield-mono" style={{ fontSize: 14 }}>
+            {proxied}
+          </Typography.Text>
+          <Space wrap style={{ marginTop: 12 }}>
+            <Button type="primary" href={proxied} target="_blank" rel="noopener noreferrer">
+              打开受保护的站点
+            </Button>
+            <Button onClick={() => navigate(sitePath(site.id, 'origin'))}>源站设置</Button>
+          </Space>
+        </Card>
+      ) : (
+        // 没配源站时访问地址指向不了任何地方，给出来只会让人点开一个错误页。直接说清楚缺什么、去哪儿配。
+        <Alert
+          type="info"
+          showIcon
+          message="还没有配置源站地址"
+          description="整站代理需要先告诉防护盾你的网站在哪里。配好之后这里会给出访问地址。嵌入式防护盾和人机验证组件不需要源站，现在就能用。"
+          action={
+            <Button size="small" type="primary" onClick={() => navigate(sitePath(site.id, 'origin'))}>
+              去「源站」页配置
+            </Button>
+          }
+        />
+      )}
 
       <Card size="small" title="接入步骤">
         <ol style={{ paddingInlineStart: 20, margin: 0, lineHeight: 1.9 }}>
@@ -135,8 +166,9 @@ function ProxyTab({ site, baseUrl, proxied, scriptUrl }: { site: SiteDto; baseUr
           <li>
             在源站装上签名校验（「源站」页有现成代码）。这样有人绕过防护盾直连源站时，会被源站拒绝。
           </li>
-          <li>把上面的访问地址发给访客，或者把它配到你的转发层后面。</li>
-          <li>用自己的域名时：把域名解析到你的转发层，转发层把请求转到上面的地址，并把原始主机名放在 Host 头里传过来。</li>
+          {/* 没配源站时上面没有「访问地址」卡片，不能让人去找一个不存在的东西。 */}
+          <li>{site.origin ? '把上面的访问地址发给访客，或者把它配到你的转发层后面。' : '配好之后这一页最上面会给出访问地址。把它发给访客，或者把它配到你的转发层后面。'}</li>
+          <li>用自己的域名时：把域名解析到你的转发层，转发层把请求转到访问地址，并把原始主机名放在 Host 头里传过来。</li>
         </ol>
       </Card>
 
@@ -238,7 +270,8 @@ function ShieldTab({ site, info }: { site: SiteDto; info: NonNullable<ReturnType
       <Card size="small" title="第一步：把脚本放进每个页面">
         <CodeBlock code={shieldHtml(site.siteKey, info.shieldScript)} />
         <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 8, marginBottom: 0 }}>
-          脚本地址里带着版本号，内容不会变，可以让浏览器长期缓存。
+          这个脚本地址是「稳定版」（<span className="mshield-mono">/shield/cdn/stable/…</span>）：始终是最新脚本，浏览器只缓存 5 分钟，脚本更新后不用改网页里的代码。当前脚本版本{' '}
+          <span className="mshield-mono">{info.build}</span>。
         </Typography.Paragraph>
       </Card>
 
@@ -335,6 +368,7 @@ function CaptchaTab({ site, info }: { site: SiteDto; info: NonNullable<ReturnTyp
 // ---------- 亲自试一试 ----------
 
 function TryTab({ site, info, proxied }: { site: SiteDto; info: NonNullable<ReturnType<typeof useIntegration>['data']>; proxied: string }) {
+  const navigate = useNavigate();
   const backUrl = site.hostnames[0] ? `https://${site.hostnames[0]}/` : null;
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
@@ -354,7 +388,7 @@ function TryTab({ site, info, proxied }: { site: SiteDto; info: NonNullable<Retu
               </Button>
             ) : null}
           </Space>
-          {!site.origin ? <Typography.Text type="secondary">还没有配置源站，先到「源站」页配置。</Typography.Text> : null}
+          {!site.origin ? <Button onClick={() => navigate(sitePath(site.id, 'origin'))}>还没有配置源站，去「源站」页配置</Button> : null}
         </Space>
       </Card>
     </Space>

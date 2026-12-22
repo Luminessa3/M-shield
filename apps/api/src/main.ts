@@ -1,6 +1,7 @@
 import { loadConfig } from './config';
 import { buildServer } from './server';
 import { cleanupEvents, cleanupRollups } from './modules/events';
+import { cleanupEmailCodes } from './modules/emailCodes';
 import { cleanupChallenges, cleanupRates } from './shield/rate';
 
 async function main(): Promise<void> {
@@ -32,6 +33,7 @@ async function main(): Promise<void> {
       bootstrap,
       assets: shield.deps.pack.ready ? `${shield.deps.pack.backgrounds.length} 张背景，${shield.deps.pack.glyphs.length} 个字形` : '无',
       clientBuild: shield.settings.build,
+      email: app.email.configured ? '已配置' : '未配置（注册不需要邮箱验证码，找回密码不可用）',
     },
     'M-Shield 已启动（控制面 + 防护盾）',
   );
@@ -50,6 +52,8 @@ async function main(): Promise<void> {
         try {
           await cleanupRates(app.db);
           await cleanupChallenges(app.db);
+          // 过期的邮箱验证码也顺手清掉。
+          await cleanupEmailCodes(app.db);
           // 原始事件按保留期和每个站点的上限清理，分钟聚合按保留期清理。删了东西就记一笔，方便对照存储用量。
           const events = await cleanupEvents(app.db, { retentionDays: config.events.retentionDays, maxPerSite: config.events.maxPerSite });
           const rollups = await cleanupRollups(app.db, config.events.rollupRetentionDays);

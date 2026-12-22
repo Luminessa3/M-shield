@@ -135,6 +135,12 @@ export class EventRecorder {
     this.head = 0;
   }
 
+  /** 站点被删掉之后调用：还攒在内存里没落库的事件直接丢弃，不然下一次落库会把它写成一个没有站点的孤儿。 */
+  forget(siteId: string): void {
+    this.pending.delete(siteId);
+    this.sampling.delete(siteId);
+  }
+
   get pendingCount(): number {
     let n = 0;
     for (const list of this.pending.values()) n += list.length;

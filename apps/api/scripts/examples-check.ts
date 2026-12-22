@@ -40,6 +40,44 @@ function has(cmd: string, versionFlag = '--version'): boolean {
   return r.status === 0;
 }
 
+/**
+ * 像人一样把鼠标移到每个字上点一下：指针轨迹带加减速和抖动，点击之间有找下一个字的停顿，远的字花的时间更长。
+ * 抗自动化检查会看这些（反应时间、轨迹密度、笔直、匀速、节奏），所以示例里交的卷也要是「真人」的形状——
+ * 它同时在说明脚本和组件实际发给服务的到底是什么。
+ */
+function humanClickSubmission(targets: Array<{ x: number; y: number; w: number; h: number }>): {
+  answer: { points: Array<[number, number]> };
+  readyAt: number;
+  clicks: Array<{ t: number; x: number; y: number }>;
+  trail: Array<[number, number, number]>;
+} {
+  const trail: Array<[number, number, number]> = [];
+  const clicks: Array<{ t: number; x: number; y: number }> = [];
+  const round = (v: number): number => Math.round(v * 10) / 10;
+  const readyAt = 700;
+  let t = readyAt;
+  let from = { x: 160, y: 100 };
+  for (const [i, target] of targets.entries()) {
+    const to = { x: target.x + target.w / 2, y: target.y + target.h / 2 };
+    const distance = Math.hypot(to.x - from.x, to.y - from.y);
+    // 找字、把鼠标移过去：远的要更久（接近费茨定律）。
+    t += 600 + (i % 3) * 170;
+    const steps = 14 + (i % 5) * 3;
+    const duration = 260 + (i % 4) * 70 + distance * 1.6;
+    for (let k = 1; k <= steps; k += 1) {
+      const p = k / steps;
+      const eased = p < 0.5 ? 2 * p * p : 1 - (-2 * p + 2) ** 2 / 2; // 先加速后减速
+      const wobble = Math.sin(p * Math.PI * (2 + (i % 3))) * (1.2 + (i % 2));
+      trail.push([Math.round(t + p * duration), round(from.x + (to.x - from.x) * eased + wobble), round(from.y + (to.y - from.y) * eased - wobble * 0.7)]);
+    }
+    t += duration;
+    clicks.push({ t: Math.round(t), x: round(to.x), y: round(to.y) });
+    trail.push([Math.round(t), round(to.x), round(to.y)]);
+    from = to;
+  }
+  return { answer: { points: clicks.map(({ x, y }) => [x, y] as [number, number]) }, readyAt, clicks, trail };
+}
+
 async function main() {
   const ctx = await createTestContext();
   try {
@@ -60,7 +98,7 @@ async function main() {
     const rt = await ctx.app.shield.store.bySiteKey(siteKey);
     const sealed = openPuzzle(issued.challengeId, rt!.puzzleKey);
     assert.ok(sealed && sealed.k === 'click');
-    const verified = JSON.parse((await ctx.app.inject({ method: 'POST', url: '/shield/api/v1/captcha/verify', payload: { sitekey: siteKey, challengeId: issued.challengeId, answer: sealed.order, env: ENV, behavior: BEHAVIOR }, headers })).body);
+    const verified = JSON.parse((await ctx.app.inject({ method: 'POST', url: '/shield/api/v1/captcha/verify', payload: { sitekey: siteKey, challengeId: issued.challengeId, ...humanClickSubmission(sealed.targets), env: ENV, behavior: BEHAVIOR }, headers })).body);
     assert.equal(verified.success, true, '拿到表单凭证');
     const captcha: string = verified.token;
     const tampered = `${captcha.slice(0, -3)}abc`;

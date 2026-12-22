@@ -78,6 +78,8 @@ export const SiteDto = Type.Object({
   slug: Slug,
   policyVersion: Type.Integer(),
   policyExpiresAt: Type.Union([IsoDateTime, Type.Null()]),
+  /** 被系统管理员暂停了。暂停期间防护盾把这个站点当作「没有开启防护」处理；站长在控制台里能看到并知道原因。 */
+  paused: Type.Boolean(),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
 });

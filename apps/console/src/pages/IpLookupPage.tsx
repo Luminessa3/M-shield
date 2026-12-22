@@ -1,5 +1,5 @@
 import { Button, Card, Col, Descriptions, Input, Progress, Row, Space, Table, Tag, Typography } from 'antd';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
 import { SearchOutlined } from '@ant-design/icons';
 import { ApiError, errorMessage } from '../api/client';
@@ -10,7 +10,7 @@ import { fmtInt } from '../components/fmt';
 
 /**
  * IP 查询：一个访客在当前账号所有站点里的信誉和最近 24 小时的行为。
- * 从安全事件里点 IP 也可以带着参数进来（?ip=…）。
+ * 从安全事件、实时页的来源排行里点 IP，都是带着参数进来（?ip=…），落地就自动查询。
  */
 export function IpLookupPage() {
   const [params, setParams] = useSearchParams();
@@ -20,6 +20,14 @@ export function IpLookupPage() {
   const lookup = useIpLookup(target);
   const sites = useSites();
   const navigate = useNavigate();
+
+  // 地址栏里的 ?ip= 变了就跟着查（比如在别的页面时用浏览器的前进后退切换）。
+  // 只在挂载时读一次的话，这种情况下页面会停在旧结果上。
+  useEffect(() => {
+    const value = params.get('ip') ?? '';
+    setInput(value);
+    setTarget(value);
+  }, [params]);
 
   const search = (): void => {
     const value = input.trim();

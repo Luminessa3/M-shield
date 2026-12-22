@@ -1,7 +1,7 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { FastifyPluginAsyncTypebox } from '@fastify/type-provider-typebox';
 import { Type } from '@sinclair/typebox';
-import { CLEARANCE_COOKIE, CaptchaChallengeBody, CaptchaVerifyBody, SiteKey, SiteverifyBody, ShieldStartBody, ShieldVerifyBody } from '@mshield/protocol';
+import { CLEARANCE_COOKIE, CaptchaChallengeBody, CaptchaVerifyBody, SiteKey, SiteverifyBody, type SiteverifyResult, ShieldStartBody, ShieldVerifyBody } from '@mshield/protocol';
 import { beginCaptcha, beginShield, siteverify, verifyCaptcha, verifyShield } from './engine';
 import { pageHeaders, renderChallengePage, renderInfoPage, type PageConfig } from './page';
 import type { ShieldServices } from './services';
@@ -45,6 +45,57 @@ async function loadSite(svc: ShieldServices, siteKey: string): Promise<SiteRunti
 
 export const CHALLENGE_REQUIRED = 'challenge_required';
 
+/** 站点被系统管理员暂停时给访客看的一句话。 */
+export const SITE_PAUSED_MESSAGE = '站点已被暂停，请联系管理员。';
+
+/** 没验签的凭证里声称的站点标识。读不到就当没有。只用来查「这个站点是不是被暂停了」。 */
+export function claimedSiteKey(token: string): string | null {
+  try {
+    const payload = JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8')) as { sub?: unknown };
+    return typeof payload.sub === 'string' && payload.sub.length <= 64 ? payload.sub : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 被暂停的站点一律按「没有开启防护」处理：在接口入口处直接回 site-disabled，不取题、不判分、不发令牌。
+ * 返回 true 表示响应已经发了，调用方直接 return。三种形态和各自原来的「被拒绝」保持一致：
+ *   captcha  人机验证组件取题：和站点关闭防护时一样，429 + { error: { code } }
+ *   result   人机验证组件交卷：回的是结果本身，429 + { success: false, error }
+ *   step     嵌入式防护盾的开始和交卷：403 + { error: { code } }，脚本拿得到一句能显示的话
+ */
+export function rejectPausedSite(reply: FastifyReply, rt: SiteRuntime, shape: 'captcha' | 'result' | 'step'): boolean {
+  if (!rt.paused) return false;
+  if (shape === 'result') reply.code(429).send({ success: false, error: 'site-disabled', attemptsLeft: 0 });
+  else reply.code(shape === 'captcha' ? 429 : 403).send({ error: { code: 'site-disabled', message: SITE_PAUSED_MESSAGE } });
+  return true;
+}
+
+/** siteverify 那条路由用的站点缓存：被暂停的站点当作不存在。这样引擎不会去消费凭证，也不会发通过的结果。 */
+function unpausedStore(svc: ShieldServices): { bySiteKey(siteKey: string): Promise<SiteRuntime | null> } {
+  return {
+    async bySiteKey(siteKey: string) {
+      const rt = await svc.store.bySiteKey(siteKey);
+      return rt?.paused ? null : rt;
+    },
+  };
+}
+
+/** 暂停的站点的 siteverify 结果。error 是约定给客户后端看的；error_codes 是这个接口原本就有的错误码数组，两个都给，读哪个都行。 */
+type SiteverifyPaused = { success: false; error: 'site-disabled'; error_codes: string[] };
+
+/** siteverify：暂停的站点一律回 site-disabled。 */
+async function siteverifyRoute(svc: ShieldServices, secret: string, response: string, remoteip?: string): Promise<SiteverifyResult | SiteverifyPaused> {
+  const result = await siteverify({ db: svc.db, store: unpausedStore(svc) }, secret, response, remoteip);
+  if (result.success || !result.error_codes?.includes('invalid-input-secret')) return result;
+  // 引擎分不清「密钥错了」和「站点被暂停了」，两种都回 invalid-input-secret。按凭证里声称的站点再查一次。
+  const claimed = claimedSiteKey(response);
+  const rt = claimed ? await svc.store.bySiteKey(claimed) : null;
+  if (rt?.paused) return { success: false, error: 'site-disabled', error_codes: ['site-disabled'] };
+  return result;
+}
+
 /** 给接口类请求（fetch、XHR、脚本）的 403 响应体：告诉客户端要做什么级别的验证、去哪个接口做。 */
 export function challengeRequiredBody(rt: SiteRuntime, level: string | null, message = '需要先通过人机验证。'): Record<string, unknown> {
   return { error: { code: CHALLENGE_REQUIRED, message, sitekey: rt.site.site_key, level, api: '/shield/api/v1/shield/start' } };
@@ -82,6 +133,7 @@ export const publicApiRoutes: FastifyPluginAsyncTypebox = async (app) => {
   app.post('/shield/api/v1/shield/start', { schema: { body: ShieldStartBody } }, async (req, reply) => {
     const rt = await loadSite(svc, req.body.sitekey);
     if (!rt) return reply.code(404).send({ error: { code: 'SITE_NOT_FOUND', message: '站点不存在' } });
+    if (rejectPausedSite(reply, rt, 'step')) return reply;
     const visitor = visitorOf(svc, req);
     const out = await beginShield(svc.deps, rt, visitor, req.body);
     if (out.event) svc.recorder.record(rt.site.id, visitor, out.event);
@@ -92,6 +144,7 @@ export const publicApiRoutes: FastifyPluginAsyncTypebox = async (app) => {
   app.post('/shield/api/v1/shield/verify', { schema: { body: ShieldVerifyBody } }, async (req, reply) => {
     const rt = await loadSite(svc, req.body.sitekey);
     if (!rt) return reply.code(404).send({ error: { code: 'SITE_NOT_FOUND', message: '站点不存在' } });
+    if (rejectPausedSite(reply, rt, 'step')) return reply;
     const visitor = visitorOf(svc, req);
     const out = await verifyShield(svc.deps, rt, visitor, req.body);
     if (out.event) svc.recorder.record(rt.site.id, visitor, out.event);
@@ -104,6 +157,7 @@ export const publicApiRoutes: FastifyPluginAsyncTypebox = async (app) => {
   app.post('/shield/api/v1/captcha/challenge', { schema: { body: CaptchaChallengeBody } }, async (req, reply) => {
     const rt = await loadSite(svc, req.body.sitekey);
     if (!rt) return reply.code(404).send({ error: { code: 'SITE_NOT_FOUND', message: '站点不存在' } });
+    if (rejectPausedSite(reply, rt, 'captcha')) return reply;
     const visitor = visitorOf(svc, req);
     const out = await beginCaptcha(svc.deps, rt, visitor, { kind: req.body.kind, env: req.body.env });
     if (out.event) svc.recorder.record(rt.site.id, visitor, out.event);
@@ -119,6 +173,7 @@ export const publicApiRoutes: FastifyPluginAsyncTypebox = async (app) => {
   app.post('/shield/api/v1/captcha/verify', { schema: { body: CaptchaVerifyBody } }, async (req, reply) => {
     const rt = await loadSite(svc, req.body.sitekey);
     if (!rt) return reply.code(404).send({ error: { code: 'SITE_NOT_FOUND', message: '站点不存在' } });
+    if (rejectPausedSite(reply, rt, 'result')) return reply;
     const visitor = visitorOf(svc, req);
     const out = await verifyCaptcha(svc.deps, rt, visitor, req.body);
     if (out.event) svc.recorder.record(rt.site.id, visitor, out.event);
@@ -130,7 +185,7 @@ export const publicApiRoutes: FastifyPluginAsyncTypebox = async (app) => {
   app.post(
     '/shield/api/v1/captcha/siteverify',
     { schema: { body: SiteverifyBody }, config: { rateLimit: { max: 1200, timeWindow: '1 minute' } } },
-    async (req) => siteverify({ db: svc.db, store: svc.store }, req.body.secret, req.body.response, req.body.remoteip),
+    async (req) => siteverifyRoute(svc, req.body.secret, req.body.response, req.body.remoteip),
   );
 };
 
@@ -178,6 +233,8 @@ export const hostedRoutes: FastifyPluginAsyncTypebox = async (app) => {
     const rt = await loadSite(svc, req.query.sitekey);
     reply.headers(pageHeaders()).type('text/html; charset=utf-8');
     if (!rt) return renderMessagePage('站点不存在', '这个验证链接对应的站点不存在或已经下线。');
+    // 暂停的站点不给验证页：只显示一句说明，不带脚本。
+    if (rt.paused) return reply.code(403).send(renderMessagePage('站点已被暂停', SITE_PAUSED_MESSAGE));
     const hostnames = rt.site.hostnames;
     const back = safeReturnUrl(req.query.return, hostnames);
     if (!back) return renderMessagePage('回跳地址无效', `验证完成后的跳转地址必须是这个站点登记的主机名之一（${hostnames.slice(0, 3).join('、')}${hostnames.length > 3 ? ' 等' : ''}）。`);

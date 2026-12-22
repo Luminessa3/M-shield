@@ -120,7 +120,7 @@ export function NewSitePage() {
   const navigate = useNavigate();
   return (
     <div className="mshield-page" style={{ maxWidth: 860 }}>
-      <PageHeader title="新建站点" desc="四步：基本信息、源站、初始策略、完成。" />
+      <PageHeader title="新建站点" desc="四步：基本信息、源站（可以跳过）、初始策略、完成。" />
       <CreateSiteWizard onDone={() => navigate('/sites')} />
     </div>
   );

@@ -4,15 +4,32 @@ import { h, injectStyles } from '../common/dom';
  * 两道交互题：滑块拼图和点字。
  *
  * 滑块：背景图上缺了一块，把下面的拼块拖到缺口里。服务端只认拼块左边缘在背景图坐标系里的位置和拖动的轨迹。
- * 点字：一张壁纸背景上散着几个彩色的字（或符号），按提示的顺序点。客户端只上报「点在了哪里」（题面坐标），
- *       每次点击是否落在要点的字上，由服务端拿封存的字的位置来判。点过的位置画一个带序号的圆圈（1、2、3…）。
+ * 点字：一张壁纸背景上散着几个彩色的字（或符号），按提示的顺序点。客户端上报「点在了哪里」（题面坐标）、每次点击的时刻、
+ *       题目画好的时刻和指针的移动采样；每次点击是否落在要点的字上、点得像不像人，由服务端拿封存的字的位置和这些记录来判。
+ *       点过的位置画一个带序号的圆圈（1、2、3…）。
  */
 
 export type Trail = [number, number, number][];
 
+/**
+ * 一次点击：题目开始渲染之后的毫秒数，以及点击的位置（题面逻辑坐标）。
+ * 和服务端 shield-core 里的 ClickSample 同形；这里不直接引它：那个包带着 Node 的类型，浏览器端用不了。
+ */
+export interface ClickSample {
+  t: number;
+  x: number;
+  y: number;
+}
+
 export interface PuzzleAnswer {
   answer: unknown;
   trail?: Trail;
+  /** 点字题：每次点击的时刻（题目开始渲染后的毫秒数）和位置（题面逻辑坐标），按点击顺序。 */
+  clicks?: ClickSample[];
+  /** 点字题：题目画好的时刻（题目开始渲染后的毫秒数）。 */
+  readyAt?: number;
+  /** 是用手指（或触控笔）点的。 */
+  touch?: boolean;
   /** 用键盘完成的。轨迹检查对键盘不适用，服务端会跳过。 */
   keyboard?: boolean;
 }
@@ -34,8 +51,9 @@ export class PuzzleCancelled extends Error {
 
 export const isPuzzleCancelled = (err: unknown): boolean => err instanceof PuzzleCancelled;
 
-/** 素材地址是相对防护盾域名的；嵌在别的网站上时要补上协议和域名。 */
+/** 素材地址是相对防护盾域名的；嵌在别的网站上时要补上协议和域名。字形现在是 data URL，本身就带着协议，原样返回。 */
 export function assetUrl(path: string, base: string): string {
+  if (path.startsWith('data:')) return path;
   try {
     return new URL(path, base).toString();
   } catch {
@@ -188,15 +206,24 @@ const OUTLINE = '#0f1115';
 
 const imageCache = new Map<string, Promise<HTMLImageElement>>();
 
+function loadOnce(url: string): Promise<HTMLImageElement> {
+  return new Promise<HTMLImageElement>((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('题目图片没有加载出来'));
+    img.src = url;
+  });
+}
+
+/**
+ * 加载一张图片。按地址缓存的只有网络图片（背景、旧式的字形图集）：它们每道题都一样，换题时不用再取。
+ * 字形现在是 data URL，每道题都不一样，缓存起来只会越积越多，直接加载、用完就丢。
+ */
 function loadImage(url: string): Promise<HTMLImageElement> {
+  if (url.startsWith('data:')) return loadOnce(url);
   let pending = imageCache.get(url);
   if (!pending) {
-    pending = new Promise<HTMLImageElement>((resolve, reject) => {
-      const img = new Image();
-      img.onload = () => resolve(img);
-      img.onerror = () => reject(new Error('题目图片没有加载出来'));
-      img.src = url;
-    });
+    pending = loadOnce(url);
     // 加载失败不留在缓存里，换一题时可以重新加载。
     pending.catch(() => imageCache.delete(url));
     imageCache.set(url, pending);
@@ -209,6 +236,7 @@ const stampCache = new Map<string, HTMLCanvasElement>();
 /**
  * 从图片（或图集里的一块）裁出一个字，染成指定的颜色。字形图是纯白的遮罩：
  * 先按原样画一遍，再用 source-in 铺一层颜色，形状不变、颜色换成要的。
+ * 只看透明度，所以字形图是完整的 RGBA 还是只有透明度通道都行。
  */
 function tintedStamp(img: HTMLImageElement, glyph: ClickGlyph, color: string): HTMLCanvasElement {
   const sx = glyph.ox ?? 0;
@@ -216,18 +244,20 @@ function tintedStamp(img: HTMLImageElement, glyph: ClickGlyph, color: string): H
   const sw = glyph.ow ?? img.naturalWidth;
   const sh = glyph.oh ?? img.naturalHeight;
   const key = `${img.src}|${sx},${sy},${sw},${sh}|${color}`;
-  let stamp = stampCache.get(key);
-  if (!stamp) {
-    stamp = document.createElement('canvas');
-    stamp.width = Math.max(1, sw);
-    stamp.height = Math.max(1, sh);
-    const c = stamp.getContext('2d');
-    if (c) {
-      c.drawImage(img, sx, sy, sw, sh, 0, 0, stamp.width, stamp.height);
-      c.globalCompositeOperation = 'source-in';
-      c.fillStyle = color;
-      c.fillRect(0, 0, stamp.width, stamp.height);
-    }
+  // 只有图集里的字形值得缓存（同一块在不同题目、不同颜色下会反复裁）；data URL 的字形每道题都不一样，没有可复用的。
+  const cached = img.src.startsWith('data:') ? undefined : stampCache.get(key);
+  if (cached) return cached;
+  const stamp = document.createElement('canvas');
+  stamp.width = Math.max(1, sw);
+  stamp.height = Math.max(1, sh);
+  const c = stamp.getContext('2d');
+  if (c) {
+    c.drawImage(img, sx, sy, sw, sh, 0, 0, stamp.width, stamp.height);
+    c.globalCompositeOperation = 'source-in';
+    c.fillStyle = color;
+    c.fillRect(0, 0, stamp.width, stamp.height);
+  }
+  if (!img.src.startsWith('data:')) {
     if (stampCache.size > 400) stampCache.clear();
     stampCache.set(key, stamp);
   }
@@ -327,12 +357,20 @@ export function renderClickText(container: HTMLElement, puzzle: ClickTextPuzzle,
     const wanted = puzzle.prompt.length;
     const points: ClickPoint[] = [];
     const trail: Trail = [];
+    /** 每次点击的时刻和位置，和 points 一一对应。服务端拿它看点击的节奏像不像人。 */
+    const clicks: ClickSample[] = [];
+    /** 题目画好的时刻（图片加载完、字画出来）。从它到第一次点击是访客的反应时间。 */
+    let readyAt: number | undefined;
+    let usedTouch = false;
+    let usedKeyboard = false;
     const startedAt = performance.now();
     let lastSample = 0;
     let finished = false;
     let images: { bg: HTMLImageElement; glyphs: Array<{ glyph: ClickGlyph; img: HTMLImageElement }> } | null = null;
     // 键盘模式的十字光标（逻辑坐标）。没用过键盘时是 null，不画。
     let cursor: ClickPoint | null = null;
+    // 上报的坐标留一位小数。取整的话，沿斜线匀速挪过去的指针在记录里每一步长短不一，服务端就认不出「匀速」。
+    const round1 = (v: number): number => Math.round(v * 10) / 10;
 
     const toLogical = (clientX: number, clientY: number): ClickPoint => {
       const rect = canvas.getBoundingClientRect();
@@ -367,20 +405,26 @@ export function renderClickText(container: HTMLElement, puzzle: ClickTextPuzzle,
       undo.disabled = finished || points.length === 0;
     };
 
-    /** 在某个位置落一个点。点在已有的圆圈上：去掉那个圆圈。 */
-    const place = (raw: ClickPoint): void => {
+    /** 在某个位置落一个点。点在已有的圆圈上：去掉那个圆圈。via 说明是点的还是按键盘落的。 */
+    const place = (raw: ClickPoint, via: 'pointer' | 'keyboard'): void => {
       if (finished || !images) return;
+      if (via === 'keyboard') usedKeyboard = true;
       const p = clamp(raw);
       const hit = points.findIndex((q) => Math.hypot((q[0] - p[0]) * scale, (q[1] - p[1]) * scale) <= MARKER_RADIUS * scale);
       if (hit >= 0) {
         points.splice(hit, 1);
+        clicks.splice(hit, 1);
         draw();
         updateHint();
         return;
       }
       if (points.length >= wanted) return;
-      points.push([Math.round(p[0] * 10) / 10, Math.round(p[1] * 10) / 10]);
-      trail.push([Math.round(performance.now() - startedAt), Math.round(p[0]), Math.round(p[1])]);
+      const at: ClickPoint = [round1(p[0]), round1(p[1])];
+      const now = Math.round(performance.now() - startedAt);
+      points.push(at);
+      clicks.push({ t: now, x: at[0], y: at[1] });
+      // 点击也留一个轨迹采样：服务端按时刻把它和移动采样分开。
+      trail.push([now, at[0], at[1]]);
       draw();
       updateHint();
       if (points.length === wanted) {
@@ -389,7 +433,14 @@ export function renderClickText(container: HTMLElement, puzzle: ClickTextPuzzle,
         // 让最后一个圆圈先画出来。
         setTimeout(() => {
           cleanup();
-          resolve({ answer: { points: points.map((q) => [q[0], q[1]] as ClickPoint) }, ...(trail.length > 1 ? { trail } : {}) });
+          resolve({
+            answer: { points: points.map((q) => [q[0], q[1]] as ClickPoint) },
+            ...(trail.length > 1 ? { trail } : {}),
+            clicks: clicks.map((c) => ({ t: c.t, x: c.x, y: c.y })),
+            readyAt,
+            touch: usedTouch,
+            keyboard: usedKeyboard,
+          });
         }, 200);
       }
     };
@@ -398,7 +449,9 @@ export function renderClickText(container: HTMLElement, puzzle: ClickTextPuzzle,
       if (ev.pointerType === 'mouse' && ev.button !== 0) return;
       ev.preventDefault();
       cursor = null;
-      place(toLogical(ev.clientX, ev.clientY));
+      // 手指、触控笔点按之间没有移动采样，服务端对触屏少查几项。
+      if (ev.pointerType !== 'mouse') usedTouch = true;
+      place(toLogical(ev.clientX, ev.clientY), 'pointer');
     };
     const onMove = (ev: PointerEvent): void => {
       // 指针轨迹：每 16 毫秒最多记一个点。服务端用它看操作像不像人。
@@ -407,7 +460,7 @@ export function renderClickText(container: HTMLElement, puzzle: ClickTextPuzzle,
       lastSample = now;
       const p = toLogical(ev.clientX, ev.clientY);
       if (p[0] < 0 || p[1] < 0 || p[0] > puzzle.width || p[1] > puzzle.height) return;
-      trail.push([Math.round(now), Math.round(p[0]), Math.round(p[1])]);
+      trail.push([Math.round(now), round1(p[0]), round1(p[1])]);
     };
     const onKey = (ev: KeyboardEvent): void => {
       if (!images) return;
@@ -428,11 +481,14 @@ export function renderClickText(container: HTMLElement, puzzle: ClickTextPuzzle,
           break;
         case 'Enter':
         case ' ':
-          place(cursor);
+          place(cursor, 'keyboard');
           break;
         case 'Backspace':
         case 'Delete':
-          if (points.length > 0) points.pop();
+          if (points.length > 0) {
+            points.pop();
+            clicks.pop();
+          }
           updateHint();
           break;
         default:
@@ -444,6 +500,7 @@ export function renderClickText(container: HTMLElement, puzzle: ClickTextPuzzle,
     const onUndo = (): void => {
       if (finished) return;
       points.pop();
+      clicks.pop();
       draw();
       updateHint();
     };
@@ -474,6 +531,8 @@ export function renderClickText(container: HTMLElement, puzzle: ClickTextPuzzle,
         images = { bg, glyphs: puzzle.glyphs.map((glyph) => ({ glyph, img: byUrl.get(assetUrl(glyph.img, assetBase))! })) };
         draw();
         updateHint();
+        // 字画出来了，题目才算准备好。反应时间从这里开始算。
+        readyAt = Math.round(performance.now() - startedAt);
       })
       .catch((err: unknown) => {
         if (finished) return;

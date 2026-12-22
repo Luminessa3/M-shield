@@ -1,10 +1,28 @@
 import { App as AntdApp, Button, Popconfirm, Space, Spin, Typography } from 'antd';
 import { useNavigate } from 'react-router';
 import { SITE_MODE_LABELS, type SiteMode } from '@mshield/protocol';
-import { errorMessage } from '../../../api/client';
+import { ApiError, errorDetailText, errorMessage } from '../../../api/client';
 import { useImpact, usePolicy, useSavePolicy } from '../../../api/queries';
 import { fmtCompact, fmtInt } from '../../../components/fmt';
 import { sitePath } from '../../../sites/siteNav';
+
+/**
+ * 保存策略失败时给人看的一句话。服务端自己带了中文说明的照它说；下面这两种它说不清楚（或者请求根本到不了它），在这里说。
+ * 策略页、挑战外观页、切换处置模式都走这里，提示口径一致。
+ */
+const SAVE_ERROR_TEXT: Record<string, string> = {
+  // 请求里的 base64 解不开。正常使用走不到这里，走到了说明页面状态不对，刷新一下就好。
+  INVALID_DOCUMENT_BASE64: '策略文档的编码不对，没有保存成功。请刷新页面后再试。',
+  // 没有响应体的 403：多半是平台边缘的防火墙把请求当成攻击拦掉了。请求体现在是 base64 的，按理不会再触发；
+  // 真出现了要让人知道往哪儿查，而不是只看到一个 403。
+  HTTP_403: '请求被拦下了（HTTP 403，服务端没有说明原因）。请刷新页面后再试；一直这样请联系平台管理员。',
+};
+
+export function policySaveErrorText(err: unknown): string {
+  const own = err instanceof ApiError ? SAVE_ERROR_TEXT[err.code] : undefined;
+  if (own) return own;
+  return [errorMessage(err), err instanceof ApiError ? errorDetailText(err) : ''].filter(Boolean).join('：');
+}
 
 export interface SwitchModeOptions {
   /** 传了就是临时切换，这么多小时后自动回到切换前的模式。 */
@@ -37,7 +55,7 @@ export function useSwitchMode(siteId: string) {
           message.success(`已切换到「${SITE_MODE_LABELS[mode]}」模式${temporary ? `，${options?.temporaryHours} 小时后自动恢复` : ''}`);
           options?.onDone?.();
         },
-        onError: (err) => message.error(errorMessage(err)),
+        onError: (err) => message.error(policySaveErrorText(err)),
       },
     );
   };
