@@ -86,8 +86,8 @@ function unpausedStore(svc: ShieldServices): { bySiteKey(siteKey: string): Promi
 type SiteverifyPaused = { success: false; error: 'site-disabled'; error_codes: string[] };
 
 /** siteverify：暂停的站点一律回 site-disabled。 */
-async function siteverifyRoute(svc: ShieldServices, secret: string, response: string, remoteip?: string): Promise<SiteverifyResult | SiteverifyPaused> {
-  const result = await siteverify({ db: svc.db, store: unpausedStore(svc) }, secret, response, remoteip);
+async function siteverifyRoute(svc: ShieldServices, secret: string, response: string, remoteip?: string, action?: string): Promise<SiteverifyResult | SiteverifyPaused> {
+  const result = await siteverify({ db: svc.db, store: unpausedStore(svc) }, secret, response, remoteip, action);
   if (result.success || !result.error_codes?.includes('invalid-input-secret')) return result;
   // 引擎分不清「密钥错了」和「站点被暂停了」，两种都回 invalid-input-secret。按凭证里声称的站点再查一次。
   const claimed = claimedSiteKey(response);
@@ -159,7 +159,7 @@ export const publicApiRoutes: FastifyPluginAsyncTypebox = async (app) => {
     if (!rt) return reply.code(404).send({ error: { code: 'SITE_NOT_FOUND', message: '站点不存在' } });
     if (rejectPausedSite(reply, rt, 'captcha')) return reply;
     const visitor = visitorOf(svc, req);
-    const out = await beginCaptcha(svc.deps, rt, visitor, { kind: req.body.kind, env: req.body.env });
+    const out = await beginCaptcha(svc.deps, rt, visitor, { kind: req.body.kind, env: req.body.env, action: req.body.action });
     if (out.event) svc.recorder.record(rt.site.id, visitor, out.event);
     if (!out.issued) {
       const error = out.error ?? 'invalid';
@@ -195,7 +195,7 @@ export const publicApiRoutes: FastifyPluginAsyncTypebox = async (app) => {
   app.post(
     '/shield/api/v1/captcha/siteverify',
     { schema: { body: SiteverifyBody }, config: { rateLimit: { max: 1200, timeWindow: '1 minute' } } },
-    async (req) => siteverifyRoute(svc, req.body.secret, req.body.response, req.body.remoteip),
+    async (req) => siteverifyRoute(svc, req.body.secret, req.body.response, req.body.remoteip, req.body.action),
   );
 };
 

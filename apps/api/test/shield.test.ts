@@ -1726,6 +1726,31 @@ describe('防护盾', () => {
     assert.equal(clear1.level, 'silent');
   });
 
+  it('动作绑定：取题时带的 action 只能用在同一个动作上；对不上不消耗凭证', async () => {
+    const headers = visitorHeaders('203.0.113.77');
+    const rt = await ctx.app.shield.store.bySiteKey(siteKey());
+    if (!rt) throw new Error('站点没了');
+    const solve = async (action?: string): Promise<string> => {
+      const c = body<{ challengeId: string }>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'slider', ...(action ? { action } : {}) }, headers));
+      const sealed = openPuzzle(c.challengeId, rt.puzzleKey);
+      if (!sealed || sealed.k !== 'slider') throw new Error('应为滑块题');
+      const v = body<{ token: string; success: boolean }>(await postVerify({ sitekey: siteKey(), challengeId: c.challengeId, answer: sealed.x, trail: trailTo(sealed.x), env: CLEAN_ENV, behavior: BEHAVIOR, touch: false }, headers));
+      assert.equal(v.success, true);
+      return v.token;
+    };
+    const check = async (payload: Record<string, unknown>) => body<SiteverifyResult>(await post('/shield/api/v1/captcha/siteverify', { secret, ...payload }, BACKEND));
+
+    const loginToken = await solve('login');
+    assert.deepEqual((await check({ response: loginToken, action: 'order' })).error_codes, ['action-mismatch'], '换一个动作要拒');
+    assert.deepEqual((await check({ response: loginToken })).error_codes, ['action-mismatch'], '绑了动作的凭证，后端不传 action 也要拒');
+    const good = await check({ response: loginToken, action: 'login' });
+    assert.equal(good.success, true, '对上了就让过；上面两次被拒没有把凭证消耗掉');
+
+    // 老客户端（取题时不带 action）的凭证里没有 act：后端传什么 action 都不影响，保持兼容。
+    const plain = await solve();
+    assert.equal((await check({ response: plain, action: 'whatever' })).success, true, '没绑动作的凭证不看 action');
+  });
+
   it('轮换站点密钥后旧密钥立刻失效，旧令牌也验不过', async () => {
     const t = await token();
     const rotated = body<{ siteKey: string; keyId: string; secret: string }>(await api(ctx, ctx.a, 'POST', `/api/v1/sites/${site.site.id}/keys/rotate`));

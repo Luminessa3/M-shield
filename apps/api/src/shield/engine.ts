@@ -46,7 +46,7 @@ import {
 import type { Db } from '../db/db';
 import { recordClickTrailSample } from '../modules/clickTrailStats';
 import { blockUntil, blockedFor, bumpRates, clearRates, consumeChallenge, readRates, usedChallenges } from './rate';
-import { armHold, issueChain, issueClickText, issueFlash, issueHold, issueSlider, nextChainStep, nextHoldRound, openPuzzle, type AssetPack, type SealedChain, type SealedFlash, type SealedPuzzle } from './puzzles';
+import { armHold, issueChain, issueClickText, issueFlash, issueHold, issueSlider, nextChainStep, nextHoldRound, openPuzzle, withAction, type AssetPack, type SealedChain, type SealedFlash, type SealedPuzzle } from './puzzles';
 import type { SiteRuntime } from './store';
 import type { Visitor } from './visitor';
 
@@ -481,7 +481,7 @@ function weightedOrder(shares: Record<CaptchaKind, number>, random: () => number
 }
 
 /** 出一道交互题。想出的那种题素材不够、或者站点关掉了那种题时，换另一种。都没有就返回 null。 */
-export function issueInteractive(rt: SiteRuntime, deps: EngineDeps, visitor: Visitor, now: Date, requested?: ChallengeKindParam): IssuedPuzzle | null {
+export function issueInteractive(rt: SiteRuntime, deps: EngineDeps, visitor: Visitor, now: Date, requested?: ChallengeKindParam, action?: string): IssuedPuzzle | null {
   const binding = powBinding(rt.powKey, visitor.prefix, visitor.uaHash);
   // 蓄力、接力、闪现都不需要素材；滑块和点字素材不够时会返回 null，走 fallback。
   const makers: Record<CaptchaKind, () => IssuedPuzzle | null> = {
@@ -501,7 +501,7 @@ export function issueInteractive(rt: SiteRuntime, deps: EngineDeps, visitor: Vis
   for (const kind of order) {
     if (!allowed(kind)) continue;
     const made = makers[kind]();
-    if (made) return made;
+    if (made) return withAction(made, action, rt.puzzleKey);
   }
   return null;
 }
@@ -1205,7 +1205,7 @@ async function verifyPuzzle(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor,
     await forgive();
     const attempts = priorFails;
     if (captcha) {
-      const issued = issueToken({ secret: rt.secret, type: 'captcha', siteKey: rt.site.site_key, level: 'interactive', ipPrefix: visitor.prefix, uaHash: visitor.uaHash, ttlSec: CAPTCHA_TTL_SEC, now: nowSec, kind: sealed.k });
+      const issued = issueToken({ secret: rt.secret, type: 'captcha', siteKey: rt.site.site_key, level: 'interactive', ipPrefix: visitor.prefix, uaHash: visitor.uaHash, ttlSec: CAPTCHA_TTL_SEC, now: nowSec, kind: sealed.k, ...(sealed.a ? { act: sealed.a } : {}) });
       return { step: { status: 'pass', token: issued.token, expiresAt: issued.expiresAt, level: 'interactive' }, event: eventOf('passed', reasonsFor(client), score, attempts, stages, signals) };
     }
     const issued = issueClearance(rt, visitor, 'interactive', nowSec);
@@ -1322,7 +1322,7 @@ export function captchaResult(out: Outcome, maxAttempts: number): CaptchaVerifyR
 
 // ---------- 人机验证组件 ----------
 
-export async function beginCaptcha(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor, body: { kind?: ChallengeKindParam; env?: unknown }, now = new Date()): Promise<{ issued: IssuedPuzzle | null; error?: CaptchaVerifyResult['error']; retryAfterSec?: number; message?: string; event?: EventInput }> {
+export async function beginCaptcha(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor, body: { kind?: ChallengeKindParam; env?: unknown; action?: string }, now = new Date()): Promise<{ issued: IssuedPuzzle | null; error?: CaptchaVerifyResult['error']; retryAfterSec?: number; message?: string; event?: EventInput }> {
   const page = '/captcha';
   if (rt.policy.mode === 'off') return { issued: null, error: 'site-disabled', event: { mode: 'off', kind: 'request', action: 'block', reasons: ['R_OBSERVE'], score: 0, path: page, hasToken: false } };
   const pre = await precheck(deps, rt, visitor, now, { issue: true });
@@ -1343,7 +1343,7 @@ export async function beginCaptcha(deps: EngineDeps, rt: SiteRuntime, visitor: V
   if (score >= rt.policy.thresholds.block) {
     return { issued: null, error: 'blocked', event: { mode: rt.policy.mode, kind: 'request', action: 'block', reasons: reasonsFor(env, ['R_SCORE_BLOCK']), score, path: page, hasToken: false, trace: makeTrace([{ stage: 'scoring', verdict: 'block', summary: '取题请求的环境里有明显的自动化痕迹' }], env) } };
   }
-  const issued = issueInteractive(rt, deps, visitor, now, body.kind);
+  const issued = issueInteractive(rt, deps, visitor, now, body.kind, body.action);
   return { issued, error: issued ? undefined : 'invalid' };
 }
 
@@ -1369,7 +1369,7 @@ export type SiteverifyDeps = { db: Db; store: { bySiteKey(siteKey: string): Prom
  * 验过了再确认这把 secret 就是这个站点现在用的那把（密钥轮换后旧密钥立刻作废）。
  * 失败时为了分清「密钥错了」还是「凭证错了」，按凭证里声称的站点去查一次真正的密钥。
  */
-export async function siteverify(deps: SiteverifyDeps, secret: string, response: string, remoteip?: string): Promise<SiteverifyResult> {
+export async function siteverify(deps: SiteverifyDeps, secret: string, response: string, remoteip?: string, action?: string): Promise<SiteverifyResult> {
   const fail = (code: SiteverifyError): SiteverifyResult => ({ success: false, error_codes: [code] });
   if (!secret) return fail('missing-input-secret');
   if (!response) return fail('missing-input-response');
@@ -1402,6 +1402,8 @@ export async function siteverify(deps: SiteverifyDeps, secret: string, response:
   const site = await deps.store.bySiteKey(c.sub);
   if (!site || site.secret !== secret) return fail('invalid-input-secret');
   // 表单凭证只能用一次。通行令牌在一次通行里会被后端反复校验，不做一次性。
+  // 动作绑定先查：取题时带了 action 的凭证，只能用在同一个动作上；对不上不消耗它，免得一次调用错误把凭证烧掉。
+  if (c.typ === 'captcha' && c.act && c.act !== action) return fail('action-mismatch');
   if (c.typ === 'captcha' && !(await consumeChallenge(deps.db, `cap:${c.jti}`, c.sub, new Date(c.exp * 1000)))) return fail('timeout-or-duplicate');
   return { success: true, challenge_ts: new Date(c.iat * 1000).toISOString(), sitekey: c.sub, level: c.lvl, ...(c.kind ? { kind: c.kind } : {}) };
 }

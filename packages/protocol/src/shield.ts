@@ -243,6 +243,11 @@ export const CaptchaChallengeBody = Type.Object(
     sitekey: SiteKey,
     /** auto：按站点策略；也可以指定 slider、click-text、hold、chain 或 flash。 */
     kind: Type.Optional(ChallengeKindParam),
+    /**
+     * 这次验证是为哪个动作做的（登录、注册、下单、发帖……）。会写进凭证的 act，
+     * 网站后端校验时传同一个值。这样「在 A 表单上解的题」不能拿去当 B 表单的凭证。
+     */
+    action: Type.Optional(Type.String({ minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$' })),
     env: Type.Optional(Type.Unknown()),
   },
   { additionalProperties: false },
@@ -354,6 +359,11 @@ export const SiteverifyBody = Type.Object(
     response: Type.String({ maxLength: 4096 }),
     /** 访客 IP，可选。传了就核对网段。 */
     remoteip: Type.Optional(Type.String({ maxLength: 64 })),
+    /**
+     * 这次校验对应哪个动作。取题时带了 action 的凭证必须传同一个值，否则回 action-mismatch。
+     * 建议每个会改数据的接口用自己的动作名（login、order-create……）。
+     */
+    action: Type.Optional(Type.String({ minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$' })),
   },
   { additionalProperties: false },
 );
@@ -367,6 +377,7 @@ export const SITEVERIFY_ERRORS = [
   'expired-input-response',
   'timeout-or-duplicate',
   'ip-mismatch',
+  'action-mismatch',
   'bad-request',
 ] as const;
 export type SiteverifyError = (typeof SITEVERIFY_ERRORS)[number];

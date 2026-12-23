@@ -13,7 +13,9 @@ export function hostedChallengeUrl(baseUrl: string, siteKey: string, backUrl: st
 export function captchaHtml(siteKey: string, scriptUrl: string): string {
   return [
     '<!-- 放在表单里。验证通过后，令牌会自动写进名字为 mshield-captcha-response 的隐藏字段。 -->',
-    `<div class="mshield-captcha" data-sitekey="${siteKey}"></div>`,
+    '<!-- data-action 写这个表单是干什么的（登录、注册、下单……）。后端校验时传同一个值，',
+    '     这一题就不能被拿到别的表单上去用。 -->',
+    `<div class="mshield-captcha" data-sitekey="${siteKey}" data-action="login"></div>`,
     '',
     '<!-- 放在页面末尾，或者带 async defer 放在 head 里。 -->',
     `<script src="${scriptUrl}" async defer><\/script>`,
@@ -27,6 +29,7 @@ export function captchaJsRender(siteKey: string, scriptUrl: string): string {
     "  // 脚本加载完成后会自动渲染页面上所有 .mshield-captcha。也可以自己指定位置：",
     '  window.mshieldCaptcha.render("#my-widget", {',
     `    sitekey: "${siteKey}",`,
+    '    action: "login", // 这个验证是给哪个动作做的，和下面的后端校验对上',
     '    callback: (token) => {',
     '      // 验证通过。把 token 随表单提交，或者放进请求头。',
     '    },',
@@ -39,11 +42,14 @@ export function captchaJsRender(siteKey: string, scriptUrl: string): string {
   ].join('\n');
 }
 
-/** 网站后端校验凭证：调防护盾的接口。 */
+/**
+ * 网站后端校验凭证：调防护盾的接口。
+ * 会改数据的接口都建议走这里：只有这个接口会拒「同一个凭证用第二次」，也能核对 action。
+ */
 export function siteverifyNode(baseUrl: string): string {
   return [
     '// 表单处理里，拿到用户提交的令牌后校验。密钥放在环境变量 MSHIELD_SECRET。',
-    'async function verifyCaptcha(token, remoteIp) {',
+    'async function verifyCaptcha(token, remoteIp, action = "login") {',
     `  const res = await fetch('${baseUrl}/shield/api/v1/captcha/siteverify', {`,
     "    method: 'POST',",
     "    headers: { 'content-type': 'application/json' },",
@@ -51,6 +57,7 @@ export function siteverifyNode(baseUrl: string): string {
     '      secret: process.env.MSHIELD_SECRET,',
     '      response: token,',
     '      remoteip: remoteIp, // 可选。传了会核对访客网段。',
+    '      action, // 和页面上 data-action 一致；对不上会回 action-mismatch',
     '    }),',
     '    signal: AbortSignal.timeout(5000),',
     '  });',
@@ -60,7 +67,11 @@ export function siteverifyNode(baseUrl: string): string {
   ].join('\n');
 }
 
-/** 网站后端校验凭证：不调接口，拿密钥离线校验（HS256 的 JWT）。没有网络开销，凭证过期或密钥不对都验不过。 */
+/**
+ * 网站后端校验凭证：不调接口，拿密钥离线校验（HS256 的 JWT）。没有网络开销，过期或密钥不对都验不过。
+ * 注意：离线校验**不检查「这个凭证用没用过」**，也没有动作核对。会改数据的接口请用上面的 siteverify，
+ * 这里适合 GET、页面加载这类幂等检查。
+ */
 export function offlineVerifyNode(): string {
   return [
     "// npm install jsonwebtoken    密钥放在环境变量 MSHIELD_SECRET",
@@ -72,6 +83,7 @@ export function offlineVerifyNode(): string {
     '/**',
     ' * 返回解析后的凭证内容；无效返回 null。',
     ' * expectType：表单凭证传 "captcha"，嵌入式防护盾的通行令牌传 "clearance"。',
+    ' * 只做幂等检查：它不拦「同一个凭证用两次」，也不核对 action。',
     ' */',
     'function verifyOffline(token, expectType) {',
     '  try {',

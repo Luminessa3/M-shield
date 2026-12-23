@@ -28,13 +28,19 @@ export interface TokenClaims {
   /** 用了哪种交互题型，只做记录。 */
   kind?: string;
   /**
+   * 这次验证是为哪个动作做的（登录、下单、发帖……），由取题时的 action 带下来。
+   * 网站后端校验时要求传同一个值，这样「在 A 表单上解的题」不能拿去当 B 表单的凭证——
+   * 打码平台提前批量攒的凭证也没法跨动作转卖。
+   */
+  act?: string;
+  /**
    * 这一轮通行的起点：第一次通过验证的时间。滑动续期时 iat 会前移，orig 不变，
    * 配合策略里的「最长有效小时数」限制一次验证最多能用多久。
    */
   orig?: number;
 }
 
-export function issueToken(input: { secret: string; type: TokenType; siteKey: string; level: ClearanceLevel; ipPrefix: string | null; uaHash: string; ttlSec: number; now?: number; kind?: string; jti?: string; orig?: number }): { token: string; expiresAt: number } {
+export function issueToken(input: { secret: string; type: TokenType; siteKey: string; level: ClearanceLevel; ipPrefix: string | null; uaHash: string; ttlSec: number; now?: number; kind?: string; act?: string; jti?: string; orig?: number }): { token: string; expiresAt: number } {
   const iat = input.now ?? Math.floor(Date.now() / 1000);
   const exp = iat + input.ttlSec;
   const claims: TokenClaims = {
@@ -48,6 +54,7 @@ export function issueToken(input: { secret: string; type: TokenType; siteKey: st
     exp,
     jti: input.jti ?? `${iat.toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
     ...(input.kind ? { kind: input.kind } : {}),
+    ...(input.act ? { act: input.act } : {}),
     ...(input.orig !== undefined ? { orig: input.orig } : {}),
   };
   return { token: signJwt(claims, input.secret, { now: iat }), expiresAt: exp };

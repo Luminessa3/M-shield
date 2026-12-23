@@ -45,6 +45,8 @@ export interface WidgetOptions {
   sitekey?: string;
   responseName?: string;
   kind?: 'auto' | 'slider' | 'click-text' | 'hold' | 'chain' | 'flash';
+  /** 这次验证是为哪个动作做的（登录、下单……）。后端 siteverify 要传同一个值。也可以用 data-action 属性。 */
+  action?: string;
   callback?: (token: string) => void;
   'expired-callback'?: () => void;
   'error-callback'?: (error: string) => void;

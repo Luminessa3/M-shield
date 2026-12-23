@@ -208,7 +208,7 @@ function build(el: HTMLElement, options: WidgetOptions & { sitekey: string }): W
 
 async function fetchChallenge(widget: Widget, kind?: CaptchaKind): Promise<CaptchaChallenge> {
   const env = await collectEnv();
-  return apiPost<CaptchaChallenge>(`${api}/captcha/challenge`, { sitekey: widget.options.sitekey, kind: kind ?? widget.options.kind, env });
+  return apiPost<CaptchaChallenge>(`${api}/captcha/challenge`, { sitekey: widget.options.sitekey, kind: kind ?? widget.options.kind, action: widget.options.action, env });
 }
 
 /**
@@ -463,6 +463,7 @@ function autoload(): void {
       sitekey,
       responseName: el.getAttribute('data-response-name') ?? undefined,
       kind: (el.getAttribute('data-kind') as WidgetOptions['kind']) ?? 'auto',
+      action: el.getAttribute('data-action') ?? undefined,
       callback: callbackName && typeof g[callbackName] === 'function' ? (g[callbackName] as (t: string) => void) : undefined,
       'error-callback': errorName && typeof g[errorName] === 'function' ? (g[errorName] as () => void) : undefined,
       'expired-callback': expiredName && typeof g[expiredName] === 'function' ? (g[expiredName] as () => void) : undefined,

@@ -175,6 +175,9 @@ export function RegisterPage() {
                     {countdown.left > 0 ? `${countdown.left} 秒后重发` : codeSent ? '重新发送' : '发送验证码'}
                   </Button>
                 </Space.Compact>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  收不到邮件？联系房东：<a href="mailto:admin@sam03.org">admin@sam03.org</a>
+                </Typography.Text>
               </Form.Item>
             ) : null}
             {selfCaptcha ? (

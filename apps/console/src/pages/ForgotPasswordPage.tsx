@@ -132,7 +132,7 @@ export function ForgotPasswordPage() {
           ) : null}
           {step === 'reset' ? (
             // 不管邮箱有没有注册都显示这句。服务端对这两种情况的响应是一样的，见 requestCode。
-            <Alert type="success" showIcon message="如果邮箱已注册，验证码已发送" description={`请查收发送到 ${sentTo} 的邮件（也看一下垃圾邮件）。`} style={{ marginBottom: 16 }} />
+            <Alert type="success" showIcon message="如果邮箱已注册，验证码已发送" description={`请查收发送到 ${sentTo} 的邮件（也看一下垃圾邮件）。一直收不到就联系房东：admin@sam03.org。`} style={{ marginBottom: 16 }} />
           ) : null}
 
           <Form<ResetForm> form={form} layout="vertical" requiredMark={false} onFinish={(values) => (step === 'email' ? void send() : submit(values))}>
@@ -144,6 +144,9 @@ export function ForgotPasswordPage() {
                 <Button type="primary" htmlType="submit" block loading={forgot.isPending}>
                   发送验证码
                 </Button>
+                <Typography.Text type="secondary" style={{ display: 'block', marginTop: 10, fontSize: 12 }}>
+                  收不到邮件？联系房东：<a href="mailto:admin@sam03.org">admin@sam03.org</a>
+                </Typography.Text>
               </>
             ) : (
               <>

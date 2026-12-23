@@ -233,6 +233,11 @@ interface SealedCommon {
   iat: number;
   /** 绑定值，和管理工作量证明的绑定值一样：换了网段或 UA 就对不上。 */
   bind: string;
+  /**
+   * 这次验证是为哪个动作做的（登录、下单……）。客户端取题时带上，封在这里、下发不到客户端，
+   * 验证通过时写进凭证的 act，后端校验时要求传同一个值。
+   */
+  a?: string;
 }
 
 export interface SealedSlider extends SealedCommon {
@@ -536,7 +541,7 @@ function chainStep(
   pack: AssetPack,
   puzzleKey: Buffer,
   binding: string,
-  chain: { rid: string; step: number; cstart: number; deadline: number },
+  chain: { rid: string; step: number; cstart: number; deadline: number; a?: string },
   now: Date,
   avoid: { x: number; y: number } | null = null,
 ): { challenge: CaptchaChallenge; sealed: SealedChain } | null {
@@ -569,6 +574,7 @@ function chainStep(
     height: CLICK_HEIGHT,
     targets: layout.targetBoxes,
     order: layout.targets.map((g) => g.id),
+    ...(chain.a ? { a: chain.a } : {}),
   };
   return {
     sealed,
@@ -602,7 +608,7 @@ export function issueChain(pack: AssetPack, puzzleKey: Buffer, binding: string, 
 export function nextChainStep(sealed: SealedChain, pack: AssetPack, puzzleKey: Buffer, now: Date): { challenge: CaptchaChallenge; sealed: SealedChain } | null {
   const previous = sealed.targets[0];
   const avoid = previous ? { x: previous.x + previous.w / 2, y: previous.y + previous.h / 2 } : null;
-  return chainStep(pack, puzzleKey, sealed.bind, { rid: sealed.rid, step: sealed.step + 1, cstart: sealed.cstart, deadline: sealed.deadline }, now, avoid);
+  return chainStep(pack, puzzleKey, sealed.bind, { rid: sealed.rid, step: sealed.step + 1, cstart: sealed.cstart, deadline: sealed.deadline, ...(sealed.a ? { a: sealed.a } : {}) }, now, avoid);
 }
 
 export function openChain(token: string, puzzleKey: Buffer): SealedChain | null {
@@ -704,7 +710,7 @@ export function issueHold(puzzleKey: Buffer, binding: string, now: Date): { chal
 }
 
 /** 出其中一轮（新一轮或重来的一道题）。每轮换一套指针参数，高亮区的位置也跟着变。 */
-export function issueHoldRound(puzzleKey: Buffer, binding: string, round: { rid: string; step: number; rounds: number; cstart: number; exp: number }, now: Date): { challenge: CaptchaChallenge; sealed: SealedHold } {
+export function issueHoldRound(puzzleKey: Buffer, binding: string, round: { rid: string; step: number; rounds: number; cstart: number; exp: number; a?: string }, now: Date): { challenge: CaptchaChallenge; sealed: SealedHold } {
   const sealed: SealedHold = {
     k: 'hold',
     n: randomId(12),
@@ -717,6 +723,7 @@ export function issueHoldRound(puzzleKey: Buffer, binding: string, round: { rid:
     phase: 'ready',
     seq: 1,
     cstart: round.cstart,
+    ...(round.a ? { a: round.a } : {}),
     track: newHoldTrack(now.getTime()),
   };
   return { sealed, challenge: holdChallenge(sealed, puzzleKey) };
@@ -733,7 +740,7 @@ export function armHold(sealed: SealedHold, puzzleKey: Buffer, at: Date, clientD
 
 /** 通过之后再给下一轮：同一套链参数，新的指针参数和高亮区。 */
 export function nextHoldRound(sealed: SealedHold, puzzleKey: Buffer, now: Date): { challenge: CaptchaChallenge; sealed: SealedHold } {
-  return issueHoldRound(puzzleKey, sealed.bind, { rid: randomId(9), step: sealed.step + 1, rounds: sealed.rounds, cstart: sealed.cstart, exp: sealed.exp }, now);
+  return issueHoldRound(puzzleKey, sealed.bind, { rid: randomId(9), step: sealed.step + 1, rounds: sealed.rounds, cstart: sealed.cstart, exp: sealed.exp, ...(sealed.a ? { a: sealed.a } : {}) }, now);
 }
 
 export function openHold(token: string, puzzleKey: Buffer): SealedHold | null {
@@ -744,6 +751,16 @@ export function openHold(token: string, puzzleKey: Buffer): SealedHold | null {
 /** 解开一道题。各题型都试。 */
 export function openPuzzle(token: string, puzzleKey: Buffer): SealedPuzzle | null {
   return openSlider(token, puzzleKey) ?? openClickText(token, puzzleKey) ?? openHold(token, puzzleKey) ?? openChain(token, puzzleKey) ?? openFlash(token, puzzleKey);
+}
+
+/**
+ * 把「这次验证是为哪个动作做的」（登录、下单……）写进封印，并重新签一次 challengeId。
+ * 放在出题之后统一处理：五种题型不用各自加这个参数。接力/蓄力的后续步骤从上一份封印里继承。
+ */
+export function withAction<T extends SealedPuzzle>(issued: { challenge: CaptchaChallenge; sealed: T }, action: string | undefined, puzzleKey: Buffer): { challenge: CaptchaChallenge; sealed: T } {
+  if (!action) return issued;
+  const sealed = { ...issued.sealed, a: action } as T;
+  return { sealed, challenge: { ...issued.challenge, challengeId: seal(sealed, puzzleKey) } };
 }
 
 /** 供离线素材脚本生成稳定的文件名。 */
