@@ -12,3 +12,4 @@ export * from './clicktrail';
 export * from './puzzle';
 export * from './hold';
 export * from './decide';
+export * from './rules';

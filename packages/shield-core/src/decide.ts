@@ -41,6 +41,8 @@ export const SIGNAL_REASON: Record<string, string> = {
   'list.block': 'R_IP_BLOCKLIST',
   'list.asn': 'R_ASN_BLOCKLIST',
   path: 'R_PATH_RULE_BLOCK',
+  rule: 'R_RULE_MATCH',
+  'rate.path': 'R_RATE_PATH',
   'min.level': 'R_SENSITIVE_PATH',
   emergency: 'R_EMERGENCY_MODE',
   'score.block': 'R_SCORE_BLOCK',

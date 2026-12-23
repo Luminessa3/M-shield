@@ -45,7 +45,29 @@ function has(cmd: string, versionFlag = '--version'): boolean {
  * 抗自动化检查会看这些（反应时间、轨迹密度、笔直、匀速、节奏），所以示例里交的卷也要是「真人」的形状——
  * 它同时在说明脚本和组件实际发给服务的到底是什么。
  */
-function humanClickSubmission(targets: Array<{ x: number; y: number; w: number; h: number }>): {
+/** 笔画重心（题面坐标）：判分要求点在笔画所在的那一片，点字框正中不一定在笔画上。 */
+function inkCenter(t: { x: number; y: number; w: number; h: number; r?: number; ink?: string }): { x: number; y: number } {
+  if (!t.ink) return { x: t.x + t.w / 2, y: t.y + t.h / 2 };
+  const bits = Buffer.from(t.ink, 'base64');
+  let minX = 32, minY = 32, maxX = -1, maxY = -1;
+  for (let gy = 0; gy < 32; gy += 1) for (let gx = 0; gx < 32; gx += 1) {
+    const i = gy * 32 + gx;
+    if ((bits[i >> 3]! & (1 << (i & 7))) === 0) continue;
+    if (gx < minX) minX = gx;
+    if (gx > maxX) maxX = gx;
+    if (gy < minY) minY = gy;
+    if (gy > maxY) maxY = gy;
+  }
+  if (maxX < 0) return { x: t.x + t.w / 2, y: t.y + t.h / 2 };
+  const nx = (minX + maxX + 1) / 2 / 32;
+  const ny = (minY + maxY + 1) / 2 / 32;
+  const dx = (nx - 0.5) * t.w;
+  const dy = (ny - 0.5) * t.h;
+  const a = ((t.r ?? 0) * Math.PI) / 180;
+  return { x: t.x + t.w / 2 + dx * Math.cos(a) - dy * Math.sin(a), y: t.y + t.h / 2 + dx * Math.sin(a) + dy * Math.cos(a) };
+}
+
+function humanClickSubmission(targets: Array<{ x: number; y: number; w: number; h: number; r?: number; ink?: string }>): {
   answer: { points: Array<[number, number]> };
   readyAt: number;
   clicks: Array<{ t: number; x: number; y: number }>;
@@ -58,7 +80,7 @@ function humanClickSubmission(targets: Array<{ x: number; y: number; w: number; 
   let t = readyAt;
   let from = { x: 160, y: 100 };
   for (const [i, target] of targets.entries()) {
-    const to = { x: target.x + target.w / 2, y: target.y + target.h / 2 };
+    const to = inkCenter(target);
     const distance = Math.hypot(to.x - from.x, to.y - from.y);
     // 找字、把鼠标移过去：远的要更久（接近费茨定律）。
     t += 600 + (i % 3) * 170;
@@ -94,13 +116,13 @@ async function main() {
     }
     assert.equal(s.status, 'pass', '拿到通行令牌');
     const clearance: string = s.token;
-    const issued = JSON.parse((await ctx.app.inject({ method: 'POST', url: '/shield/api/v1/captcha/challenge', payload: { sitekey: siteKey, kind: 'click-text', env: ENV }, headers })).body);
+    const issued = JSON.parse((await ctx.app.inject({ method: 'POST', url: '/shield/api/v1/captcha/challenge', payload: { sitekey: siteKey, kind: 'slider', env: ENV }, headers })).body);
     const rt = await ctx.app.shield.store.bySiteKey(siteKey);
     const sealed = openPuzzle(issued.challengeId, rt!.puzzleKey);
-    assert.ok(sealed && sealed.k === 'click');
+    assert.ok(sealed && sealed.k === 'slider');
     // 出题后 150 毫秒内就交卷会被当成「没有渲染直接答」拒掉（S7 的到达过早检查）：模拟真人看题的时间。
     await new Promise((r) => setTimeout(r, 900));
-    const verified = JSON.parse((await ctx.app.inject({ method: 'POST', url: '/shield/api/v1/captcha/verify', payload: { sitekey: siteKey, challengeId: issued.challengeId, ...humanClickSubmission(sealed.targets), env: ENV, behavior: BEHAVIOR }, headers })).body);
+    const verified = JSON.parse((await ctx.app.inject({ method: 'POST', url: '/shield/api/v1/captcha/verify', payload: { sitekey: siteKey, challengeId: issued.challengeId, answer: sealed.x, keyboard: true, env: ENV, behavior: { ...BEHAVIOR, key: 5 } }, headers })).body);
     assert.equal(verified.success, true, '拿到表单凭证');
     const captcha: string = verified.token;
     const tampered = `${captcha.slice(0, -3)}abc`;

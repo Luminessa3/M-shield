@@ -29,7 +29,7 @@ export function parseHostnames(text: string): string[] {
 }
 
 /**
- * 新建站点的向导：基本信息 → 源站（可以跳过）→ 初始策略 → 完成。
+ * 新建站点的向导：基本信息 → 初始策略 → 完成。
  * 最后一步按「嵌入式防护盾 → 人机验证组件」的顺序交代接入要做的事。密钥只显示这一次。
  */
 export function CreateSiteWizard({ onDone }: { onDone: () => void }) {
@@ -66,7 +66,7 @@ export function CreateSiteWizard({ onDone }: { onDone: () => void }) {
     // 参数必须是 true：前两步的表单项到这一步已经卸载，不带参数只会拿到当前挂载的字段（也就是只有 initialMode）。
     const all = form.getFieldsValue(true) as FormValues;
     try {
-      // 没填源站就传 null：接口允许不带源站建站，嵌入式防护盾和人机验证组件都用不到它。
+      // 不带源站建站：接口允许，嵌入式防护盾和人机验证组件都用不到它。
       const created = await create.mutateAsync({
         name: all.name.trim(),
         hostnames: parseHostnames(all.hostnamesText ?? ''),
@@ -75,11 +75,10 @@ export function CreateSiteWizard({ onDone }: { onDone: () => void }) {
       setResult(created);
       setStep(2);
     } catch (err) {
-      // 站名或主机名的冲突（409）、格式问题（400）出在第一步；源站地址的规则（422）出在第二步。退回去改，并把原因说清楚。
+      // 站名或主机名的冲突（409）、格式问题（400、422）都出在第一步，退回去改，并把原因说清楚。
       if (err instanceof ApiError) {
         setFailure([err.message, errorDetailText(err)].filter(Boolean).join('：'));
-        if (err.status === 409 || err.status === 400) setStep(0);
-        else if (err.status === 422) setStep(1);
+        if (err.status === 409 || err.status === 400 || err.status === 422) setStep(0);
       } else {
         // 不是接口报的错也要让人看见，不能悄悄吞掉。
         setFailure(errorMessage(err));
@@ -129,7 +128,7 @@ export function CreateSiteWizard({ onDone }: { onDone: () => void }) {
                 <Input.TextArea rows={4} placeholder={'www.example.com\napi.example.com'} />
               </Form.Item>
               {traesite ? (
-                <Alert type="info" showIcon style={{ marginBottom: 16 }} message="检测到 trae-deploy 上的应用" description="以 .traesite.cn 结尾的主机名，源站地址请填同一个应用的 traesite 地址。" />
+                <Alert type="info" showIcon style={{ marginBottom: 16 }} message="检测到 trae-deploy 上的应用" description="主机名以 .traesite.cn 结尾。防护盾按这个主机名识别站点，接入时脚本里的 siteKey 用这个站点自己的。" />
               ) : null}
             </>
           ) : null}
@@ -171,13 +170,11 @@ export function CreateSiteWizard({ onDone }: { onDone: () => void }) {
                       <strong>嵌入式防护盾</strong>：在自己的网页里放一段脚本，访客在后台完成验证，网站后端认 Cookie 里的通行令牌。适合放在自己服务器上、又不方便让流量先经过防护盾的网站。
                     </li>
                     <li>
-                      <strong>人机验证组件</strong>：登录、注册、下单这类表单里放一个组件，后端校验令牌。可以和另外两种同时用。
-                    </li>
-                    <li>
+                      <strong>人机验证组件</strong>：登录、注册、下单这类表单里放一个组件，后端校验令牌。可以和嵌入式防护盾同时用。
                     </li>
                   </ol>
                   <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
-                    三种方式的地址和代码都在「接入指引」页；自己不会做的话，那一页顶部有「把提示词发给 AI」。
+                    两种方式的地址和代码都在「接入指引」页；自己不会做的话，那一页顶部有「把提示词发给 AI」。
                     <br />
                     站点现在是「{SITE_MODE_LABELS[result.site.mode]}」模式
                     {result.site.mode === 'observe' ? '。建议先跑几天，到「策略」页看影响预览，再决定是否开启防护。' : '。'}

@@ -1,7 +1,23 @@
-import { Button, Input, Popconfirm, Select, Space, Table, Tag, Tooltip } from 'antd';
+import { Button, Input, InputNumber, Popconfirm, Select, Space, Table, Tag, Tooltip } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons';
 import type { PathMatch, PathRule, PathRuleAction } from '@mshield/protocol';
+
+/** 这条规则的「每分钟每 IP 上限」。留空（rate 不存在）表示不限。 */
+export function pathRuleLimit(rule: PathRule): number | undefined {
+  const limit = rule.rate?.limit;
+  return typeof limit === 'number' && Number.isFinite(limit) ? limit : undefined;
+}
+
+/** 设置上限：留空时把整个 rate 去掉，别留下一个没有 limit 的空对象。 */
+function withLimit(rule: PathRule, limit: number | undefined): PathRule {
+  if (limit === undefined) {
+    const { rate: _drop, ...rest } = rule;
+    return rest;
+  }
+  // rate 里还有可选的 action（超出后按什么处置，界面没做），改上限时保留它。
+  return { ...rule, rate: { ...rule.rate, limit } };
+}
 
 const MATCH_TYPES: { value: PathMatch['type']; label: string; placeholder: string }[] = [
   { value: 'prefix', label: '前缀', placeholder: '/api/' },
@@ -70,6 +86,23 @@ export function PathRulesEditor({ rules, onChange }: { rules: readonly PathRule[
       ),
     },
     {
+      title: '每分钟每 IP 上限',
+      key: 'rate',
+      width: 156,
+      render: (_, r, index) => (
+        <InputNumber
+          size="small"
+          min={1}
+          max={10000}
+          value={pathRuleLimit(r) ?? null}
+          onChange={(value) => onChange(rules.map((rule, i) => (i === index ? withLimit(rule, typeof value === 'number' ? value : undefined) : rule)))}
+          placeholder="不限"
+          style={{ width: '100%' }}
+          aria-label="每分钟每 IP 上限"
+        />
+      ),
+    },
+    {
       title: '备注',
       dataIndex: 'note',
       width: 200,
@@ -89,7 +122,7 @@ export function PathRulesEditor({ rules, onChange }: { rules: readonly PathRule[
 
   return (
     <>
-      <Table<PathRule> rowKey="id" size="small" columns={columns} dataSource={[...rules]} pagination={false} scroll={{ x: 620 }} locale={{ emptyText: '没有路径规则。所有路径按阈值统一处置。' }} />
+      <Table<PathRule> rowKey="id" size="small" columns={columns} dataSource={[...rules]} pagination={false} scroll={{ x: 780 }} locale={{ emptyText: '没有路径规则。所有路径按阈值统一处置。' }} />
       <Space style={{ marginTop: 12 }} wrap>
         <Button
           size="small"

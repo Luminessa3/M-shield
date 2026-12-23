@@ -1,4 +1,4 @@
-import type { CaptchaChallenge, CaptchaKind, CaptchaVerifyResult, ChallengeKindParam, ListEntryDto, PathRule, ShieldStep, ShieldStartBody, ShieldVerifyBody, SiteMode, SiteverifyError, SiteverifyResult } from '@mshield/protocol';
+import type { CaptchaChallenge, CaptchaKind, CaptchaVerifyResult, ChallengeKindParam, ListEntryDto, PathRule, PathRuleAction, ShieldStep, ShieldStartBody, ShieldVerifyBody, SiteMode, SiteverifyError, SiteverifyResult } from '@mshield/protocol';
 import {
   analyzeClickTrail,
   analyzeSliderTrail,
@@ -12,6 +12,7 @@ import {
   evaluateEnvSignals,
   evaluateServerSignals,
   firstClickMiss,
+  firstMatchingRule,
   HOLD_MIN_HOLD_MS,
   holdWindowMs,
   ipInCidr,
@@ -31,6 +32,8 @@ import {
   type Action,
   type ClearanceLevel,
   type ClickPoint,
+  type RuleMatch,
+  type RuleRequest,
   type Signal,
   type TokenVerifyResult,
 } from '@mshield/shield-core';
@@ -117,6 +120,8 @@ export const SIGNAL_LABELS: Record<string, string> = {
   'hold.miss': '松手时指针没进过高亮区',
   'list.block': '命中封禁名单',
   path: '路径规则',
+  rule: '自定义规则',
+  'rate.path': '路径限速',
   'min.level': '需要更高级别验证',
   emergency: '紧急模式',
   'score.block': '风险分过高',
@@ -240,22 +245,76 @@ function safeRegexTest(pattern: string, value: string): boolean {
   }
 }
 
+/** 命中的路径规则和它在 policy.pathRules 里的下标。下标用来给分时限速分桶。 */
+export interface PathRuleHit {
+  rule: PathRule;
+  index: number;
+}
+
 /**
  * 路径规则匹配。原始路径和解码后的路径都试一遍，免得用 %61dmin 这种写法绕过 /admin 的规则。
- * 返回第一条命中的规则。
+ * 返回第一条命中的规则。pathOverride 给嵌入式防护盾用：那里要按「页面地址」判，而不是按接口地址。
  */
-export function matchPathRule(rt: SiteRuntime, visitor: Visitor): PathRule | null {
+export function matchPathRule(rt: SiteRuntime, visitor: Visitor, pathOverride?: string): PathRuleHit | null {
   const rules = rt.policy.pathRules;
   if (rules.length === 0) return null;
-  const candidates = visitor.path === visitor.rawPath ? [visitor.rawPath] : [visitor.rawPath, visitor.path];
-  for (const rule of rules) {
+  const path = pathOverride ?? visitor.path;
+  const rawPath = pathOverride ?? visitor.rawPath;
+  const candidates = path === rawPath ? [rawPath] : [rawPath, path];
+  for (const [index, rule] of rules.entries()) {
     const { type, value } = rule.match;
     if (type === 'regex' && regexIsRisky(value)) continue;
     for (const p of candidates) {
-      if (type === 'prefix' ? p.startsWith(value) : type === 'exact' ? p === value : safeRegexTest(value, p)) return rule;
+      if (type === 'prefix' ? p.startsWith(value) : type === 'exact' ? p === value : safeRegexTest(value, p)) return { rule, index };
     }
   }
   return null;
+}
+
+/**
+ * 路径规则自带的「每分钟每个 IP 上限」。计数键是 path:<规则下标>:<ip>，和别的限速分开。
+ * 返回 null 表示这条规则没带上限。超过之后按它自己的动作处置，没写动作就当拒绝。
+ */
+export async function checkPathRuleRate(db: Db, siteId: string, visitor: Visitor, hit: PathRuleHit, now: Date): Promise<{ key: string; count: number; limit: number; exceeded: boolean; action: PathRuleAction } | null> {
+  const rate = hit.rule.rate;
+  if (!rate) return null;
+  const key = `path:${hit.index}:${visitor.ip ?? visitor.prefix ?? 'unknown'}`.slice(0, 200);
+  const count = (await bumpRates(db, siteId, [key], now))[key] ?? 0;
+  return { key, count, limit: rate.limit, exceeded: count > rate.limit, action: rate.action ?? 'block' };
+}
+
+/**
+ * 把访客整理成自定义规则的输入。path 只在嵌入式防护盾里传：那边要按页面地址判。
+ * 注意 method 用请求本身的方法，UA 用完整的 UA。
+ */
+export function ruleRequestOf(visitor: Visitor, path?: string): RuleRequest {
+  return {
+    path: path ?? visitor.path,
+    rawPath: path ?? visitor.rawPath,
+    method: visitor.method,
+    ua: visitor.ua,
+    ip: visitor.ip,
+    country: visitor.country,
+    asn: visitor.asn,
+  };
+}
+
+/** 这个（页面）地址命中了哪条自定义规则。命中第一条就停。 */
+export function matchSiteRules(rt: SiteRuntime, visitor: Visitor, path?: string): RuleMatch | null {
+  return firstMatchingRule(rt.policy.rules, ruleRequestOf(visitor, path));
+}
+
+/** 自定义规则动作的中文说明，写进事件。 */
+const RULE_ACTION_LABEL: Record<RuleMatch['action'], string> = {
+  block: '拒绝',
+  challenge: '至少交互验证',
+  pass: '直接放行（不再看后续规则和阈值）',
+  skip: '完全跳过（不要求令牌）',
+};
+
+/** 事件里怎么描述一次规则命中：规则 id + 命中的条件。 */
+export function describeRuleHit(hit: RuleMatch): string {
+  return `规则 ${hit.id}：${hit.details.length > 0 ? hit.details.join('、') : '无条件'}`;
 }
 
 // ---------- 令牌 ----------
@@ -418,7 +477,9 @@ export function issueInteractive(rt: SiteRuntime, deps: EngineDeps, visitor: Vis
   };
   const allowed = (kind: CaptchaKind): boolean => (kind === 'hold' ? rt.policy.challenge.allowHold : true);
   const want = requested && requested !== 'auto' ? requested : rt.policy.challenge.interactiveType;
-  const order = want === 'auto' ? weightedOrder(AUTO_SHARE) : [want, ...weightedOrder(AUTO_SHARE)];
+  // 站点关掉蓄力题时，就算客户端点名要蓄力也回到自动分配（别让它变成一个绕开关的入口）。
+  const effective = want === 'hold' && !allowed('hold') ? 'auto' : want;
+  const order = effective === 'auto' ? weightedOrder(AUTO_SHARE) : [effective, ...weightedOrder(AUTO_SHARE)];
   for (const kind of order) {
     if (!allowed(kind)) continue;
     const made = makers[kind]();
@@ -462,8 +523,8 @@ function interactiveStep(issued: IssuedPuzzle | null, now: Date): ShieldStep {
 }
 
 function blockMessage(reasons: string[]): string {
-  if (reasons.includes('R_IP_BLOCKLIST') || reasons.includes('R_ASN_BLOCKLIST')) return MESSAGES.blocklisted;
-  if (reasons.includes('R_RATE_IP') || reasons.includes('R_RATE_PREFIX')) return MESSAGES.rateLimited;
+  if (reasons.includes('R_IP_BLOCKLIST') || reasons.includes('R_ASN_BLOCKLIST') || reasons.includes('R_RULE_MATCH')) return MESSAGES.blocklisted;
+  if (reasons.includes('R_RATE_IP') || reasons.includes('R_RATE_PREFIX') || reasons.includes('R_RATE_PATH')) return MESSAGES.rateLimited;
   if (reasons.includes('R_CHALLENGE_EXHAUSTED')) return MESSAGES.exhausted;
   if (reasons.includes('R_POW_REPLAY')) return MESSAGES.replay;
   if (reasons.includes('R_SCORE_BLOCK')) return MESSAGES.automation;
@@ -495,6 +556,8 @@ export interface Judgment {
   stages: Stage[];
   listHit: ListEntryDto | null;
   rule: PathRule | null;
+  /** 命中的自定义规则（没有就是 null）。命中哪条、命中哪些条件都记在事件里。 */
+  customRule: RuleMatch | null;
   token: TokenCheck | null;
   tokenClaims: ClearanceClaims | null;
   searchBotVerified: boolean;
@@ -505,21 +568,24 @@ export interface JudgeOptions {
   rate?: { ip: number; prefix: number; token: number | null };
   token?: TokenCheck | null;
   rule?: PathRule | null;
+  /** 调用方已经匹配好的自定义规则（嵌入式防护盾按页面地址判，和接口地址不同）。不传就按访客路径现算。 */
+  customRule?: RuleMatch | null;
   mode: SiteMode;
   /** 调用方已经算好的其它信号（比如客户端上报的环境信息），一起折算进风险分。 */
   extraSignals?: Signal[];
 }
 
 /**
- * 给一个请求下结论。顺序：名单 → 路径规则 → 令牌 → 请求头与速率的信号 → 折算成处置。
- * 名单和路径规则的「拒绝」是硬性结论，不看评分；「放行」也是。
+ * 给一个请求下结论。顺序：名单 → 自定义规则 → 路径规则 → 令牌 → 请求头与速率的信号 → 折算成处置。
+ * 名单和规则的「拒绝」是硬性结论，不看评分；「放行」也是。
+ * 自定义规则命中第一条就定下来，后面的规则不看；pass/skip 直接放行，challenge 至少交互验证。
  */
 export async function judge(rt: SiteRuntime, visitor: Visitor, opts: JudgeOptions, deps: Pick<EngineDeps, 'searchBotVerified'>): Promise<Judgment> {
   const stages: Stage[] = [];
   const signals: Signal[] = [...(opts.extraSignals ?? [])];
-  const hardBlock = (reason: string, stage: Stage, extra: Signal[], listHit: ListEntryDto | null, rule: PathRule | null): Judgment => {
+  const hardBlock = (reason: string, stage: Stage, extra: Signal[], listHit: ListEntryDto | null, rule: PathRule | null, customRule: RuleMatch | null = null): Judgment => {
     stages.push(stage);
-    return { action: 'block', score: 100, reasons: [reason], level: null, signals: [...signals, ...extra], stages, listHit, rule, token: null, tokenClaims: null, searchBotVerified: false };
+    return { action: 'block', score: 100, reasons: [reason], level: null, signals: [...signals, ...extra], stages, listHit, rule, customRule, token: null, tokenClaims: null, searchBotVerified: false };
   };
 
   stages.push({ stage: 'identity', verdict: 'pass', summary: [visitor.ip ?? '认不出访客 IP', visitor.ja3 ? `TLS 指纹 ${visitor.ja3.slice(0, 12)}` : '没有 TLS 指纹'].join(' · ') });
@@ -531,12 +597,27 @@ export async function judge(rt: SiteRuntime, visitor: Visitor, opts: JudgeOption
   }
   stages.push({ stage: 'lists', verdict: list ? 'pass' : 'skip', summary: list ? `命中白名单：${list.selectorType} ${list.selectorValue}` : undefined });
 
+  // 自定义规则：排在名单之后（名单的封禁优先）、阈值评分之前。命中第一条就不再往下看。
+  const customRule = opts.customRule !== undefined ? opts.customRule : matchSiteRules(rt, visitor);
+  if (customRule?.action === 'block') {
+    const detail = describeRuleHit(customRule);
+    return hardBlock('R_RULE_MATCH', { stage: 'rules', verdict: 'block', summary: `命中自定义规则：${detail}` }, [signal('rule', 100, true, detail)], list, null, customRule);
+  }
+  if (customRule) {
+    const detail = describeRuleHit(customRule);
+    // pass 和 skip 在这里都已经按「放行」处理：skip 的「连令牌都不要求」由入口直接回源/发令牌，判定层面同样是放行。
+    stages.push({ stage: 'rules', verdict: customRule.action === 'challenge' ? 'challenge' : 'pass', summary: `命中自定义规则：${detail}，处置：${RULE_ACTION_LABEL[customRule.action]}` });
+    signals.push(signal('rule', 0, false, detail));
+  } else {
+    stages.push({ stage: 'rules', verdict: 'skip', summary: '没有命中自定义规则' });
+  }
+
   const rule = opts.rule ?? null;
   if (rule?.action === 'block') {
     const detail = `${rule.match.type} ${rule.match.value}`;
-    return hardBlock('R_PATH_RULE_BLOCK', { stage: 'rules', verdict: 'block', summary: `命中拒绝规则：${detail}` }, [signal('path', 100, true, detail)], list, rule);
+    return hardBlock('R_PATH_RULE_BLOCK', { stage: 'rules', verdict: 'block', summary: `命中拒绝规则：${detail}` }, [signal('path', 100, true, detail)], list, rule, customRule);
   }
-  stages.push({ stage: 'rules', verdict: rule && rule.action !== 'allow' ? 'challenge' : rule ? 'pass' : 'skip', summary: rule ? `规则 ${rule.match.type} ${rule.match.value}：${rule.action === 'allow' ? '放行' : rule.action === 'light' || rule.action === 'interactive' ? `至少 ${LEVEL_LABEL[rule.action]}级验证` : rule.action}` : undefined });
+  stages.push({ stage: 'rules', verdict: rule && rule.action !== 'allow' ? 'challenge' : rule ? 'pass' : 'skip', summary: rule ? `路径规则 ${rule.match.type} ${rule.match.value}：${rule.action === 'allow' ? '放行' : rule.action === 'light' || rule.action === 'interactive' ? `至少 ${LEVEL_LABEL[rule.action]}级验证` : rule.action}` : undefined });
 
   let tokenClaims: ClearanceClaims | null = null;
   const token = opts.token ?? null;
@@ -574,17 +655,35 @@ export async function judge(rt: SiteRuntime, visitor: Visitor, opts: JudgeOption
     ),
   );
 
-  const minLevel: ClearanceLevel | null = opts.mode === 'emergency' ? 'interactive' : rule && (rule.action === 'light' || rule.action === 'interactive') ? rule.action : null;
+  // 自定义规则的 challenge 至少要求交互验证；pass / skip 直接放行，不再看阈值分。
+  const minLevel: ClearanceLevel | null =
+    opts.mode === 'emergency'
+      ? 'interactive'
+      : customRule?.action === 'challenge'
+        ? 'interactive'
+        : rule && (rule.action === 'light' || rule.action === 'interactive')
+          ? rule.action
+          : null;
   const d = decide({
     signals,
     thresholds: rt.policy.thresholds,
     minLevel,
     clearance: tokenClaims ? { level: tokenClaims.lvl } : null,
-    hard: list?.action === 'allow' ? { action: 'allow', reason: 'R_ALLOW_LISTED' } : rule?.action === 'allow' ? { action: 'allow', reason: 'R_PATH_RULE_ALLOW' } : null,
+    hard:
+      list?.action === 'allow'
+        ? { action: 'allow', reason: 'R_ALLOW_LISTED' }
+        : customRule && (customRule.action === 'pass' || customRule.action === 'skip')
+          ? { action: 'allow', reason: 'R_RULE_MATCH' }
+          : rule?.action === 'allow'
+            ? { action: 'allow', reason: 'R_PATH_RULE_ALLOW' }
+            : null,
   });
   let action = d.action;
   let reasons = d.reasons;
   let level = d.level;
+  // 命中自定义规则就要能从事件里看出来，不管是拒绝、要求验证还是放行：原因码统一是 R_RULE_MATCH，
+  // 具体是哪条规则、命中哪些条件在同一次判定详情的 rule 信号里。
+  if (customRule && !reasons.includes('R_RULE_MATCH')) reasons = ['R_RULE_MATCH', ...reasons];
   if (searchBotVerified && action !== 'block') {
     action = 'allow';
     reasons = ['R_SEARCH_BOT_VERIFIED'];
@@ -592,7 +691,7 @@ export async function judge(rt: SiteRuntime, visitor: Visitor, opts: JudgeOption
   }
   stages.push({ stage: 'scoring', verdict: action === 'block' ? 'block' : action === 'pass' || action === 'allow' ? 'pass' : 'challenge', summary: `风险分 ${d.score}，处置：${ACTION_LABEL[action]}` });
   if (level) stages.push({ stage: 'challenge', verdict: 'challenge', summary: `需要${LEVEL_LABEL[level]}验证` });
-  return { action, score: d.score, reasons, level, signals, stages, listHit: list, rule, token, tokenClaims, searchBotVerified };
+  return { action, score: d.score, reasons, level, signals, stages, listHit: list, rule, customRule, token, tokenClaims, searchBotVerified };
 }
 
 // ---------- 把处置变成下一步 ----------
@@ -694,8 +793,45 @@ export async function beginShield(deps: EngineDeps, rt: SiteRuntime, visitor: Vi
     return { step: { status: 'pass', token: issued.token, expiresAt: issued.expiresAt, level: 'silent' }, event: { mode: 'off', kind: 'request', action: 'allow', reasons: ['R_LOW_RISK'], score: 0, path: page, hasToken: false, trace: makeTrace([{ stage: 'bypass', verdict: 'skip', summary: '站点防护已关闭' }], []) } };
   }
 
+  // 自定义规则按「页面地址」判（接口地址对站长没有意义）。skip 直接放行：不验证、不记录、连令牌都不要求，
+  // 和整站代理里的 bypass 一致，所以这里也不写事件。
+  // 观察模式不套规则：那里只记录不处置，规则命中就没有意义（整站代理的观察模式会把「本来会怎样」记进事件）。
+  const enforcing = policy.mode === 'protect' || policy.mode === 'emergency';
+  const siteRule = enforcing ? matchSiteRules(rt, visitor, page) : null;
+  if (siteRule?.action === 'skip') {
+    const issued = issueClearance(rt, visitor, 'silent', nowSec);
+    return { step: { status: 'pass', token: issued.token, expiresAt: issued.expiresAt, level: 'silent' } };
+  }
+
   const pre = await precheck(deps, rt, visitor, now, { issue: true });
   if (pre) return { step: pre.step, why: 'blocked', event: { mode: policy.mode, kind: 'request', action: 'block', reasons: pre.reasons, score: 100, path: page, hasToken: false, trace: makeTrace(pre.stages, pre.signals) } };
+
+  // 路径规则（以及它自带的每分钟每 IP 上限）也按页面地址判。
+  const pathHit = enforcing ? matchPathRule(rt, visitor, page) : null;
+  if (pathHit?.rule.action === 'bypass') {
+    const issued = issueClearance(rt, visitor, 'silent', nowSec);
+    return { step: { status: 'pass', token: issued.token, expiresAt: issued.expiresAt, level: 'silent' } };
+  }
+  let pathRule = pathHit?.rule ?? null;
+  if (pathHit) {
+    const limited = await checkPathRuleRate(deps.db, rt.site.id, visitor, pathHit, now);
+    if (limited?.exceeded) {
+      if (limited.action === 'bypass') {
+        const issued = issueClearance(rt, visitor, 'silent', nowSec);
+        return { step: { status: 'pass', token: issued.token, expiresAt: issued.expiresAt, level: 'silent' } };
+      }
+      if (limited.action === 'block') {
+        const detail = `${pathHit.rule.match.type} ${pathHit.rule.match.value} 本分钟 ${limited.count} 次，上限 ${limited.limit}`;
+        return {
+          step: blockedStep(MESSAGES.rateLimited, now),
+          why: 'blocked',
+          event: { mode: policy.mode, kind: 'request', action: 'block', reasons: ['R_RATE_PATH'], score: 100, path: page, hasToken: false, trace: makeTrace([{ stage: 'rate', verdict: 'block', summary: detail }], [signal('rate.path', 100, true, detail)]) },
+        };
+      }
+      // 其余动作（light / interactive / allow）当作这条路径规则本身的动作来处理，后面照常判分。
+      pathRule = { ...pathHit.rule, action: limited.action };
+    }
+  }
 
   const token = checkClearance(rt, visitor, body.token, nowSec);
   let rate: JudgeOptions['rate'];
@@ -704,7 +840,7 @@ export async function beginShield(deps: EngineDeps, rt: SiteRuntime, visitor: Vi
     const count = (await bumpRates(deps.db, rt.site.id, [withToken.token!], now))[withToken.token!];
     rate = { ip: 0, prefix: 0, token: count ?? 0 };
   }
-  const j = await judge(rt, visitor, { rate, token, mode: policy.mode, extraSignals: clientSignals(visitor, { env: body.env }, false, { withBehavior: false }) }, deps);
+  const j = await judge(rt, visitor, { rate, token, rule: pathRule, customRule: siteRule, mode: policy.mode, extraSignals: clientSignals(visitor, { env: body.env }, false, { withBehavior: false }) }, deps);
   const { step } = stepFromAction(rt, deps, visitor, j, now);
   return {
     step,

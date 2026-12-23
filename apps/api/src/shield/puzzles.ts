@@ -338,6 +338,31 @@ const CLICK_DECOYS = 3;
 const CLICK_COLORS = ['#ffd23f', '#ff6b6b', '#4fd1ff', '#7dfc9b', '#ffa94d', '#c79bff', '#ff8fce', '#b3f461', '#ffffff'] as const;
 
 /** 出一道点字题：几个目标字加几个干扰字，摆放在一张壁纸背景上。客户端只拿到每个字的位置、颜色和变形后的字形图，答案封在 sealed 里。 */
+/**
+ * 把变形后的字迹缩成 32×32 的墨迹遮罩：一格一位，有足够多不透明像素的格子算「笔画」。
+ * 判分从「点在字框里」改成「点在笔画附近」——原来点在框的空角上也能过（2026-12-23 用户反馈）。
+ * 只封在答案里，不下发给客户端。
+ */
+function inkMaskBase64(img: AlphaImage): string {
+  const grid = 32;
+  const bits = new Uint8Array((grid * grid) / 8);
+  for (let gy = 0; gy < grid; gy += 1) {
+    for (let gx = 0; gx < grid; gx += 1) {
+      const x0 = Math.floor((gx * img.width) / grid);
+      const x1 = Math.max(x0 + 1, Math.floor(((gx + 1) * img.width) / grid));
+      const y0 = Math.floor((gy * img.height) / grid);
+      const y1 = Math.max(y0 + 1, Math.floor(((gy + 1) * img.height) / grid));
+      let hit = 0;
+      for (let y = y0; y < y1; y += 1) for (let x = x0; x < x1; x += 1) if (img.data[y * img.width + x]! > 128) hit += 1;
+      if (hit >= Math.max(1, Math.round((x1 - x0) * (y1 - y0) * 0.12))) {
+        const i = gy * grid + gx;
+        bits[i >> 3] = bits[i >> 3]! | (1 << (i & 7));
+      }
+    }
+  }
+  return Buffer.from(bits).toString('base64');
+}
+
 export function issueClickText(pack: AssetPack, puzzleKey: Buffer, binding: string, now: Date): { challenge: CaptchaChallenge; sealed: SealedClickText } | null {
   const targets = pack.randomChars(CLICK_TARGETS);
   if (targets.length < Math.min(2, CLICK_TARGETS)) return null;
@@ -364,10 +389,13 @@ export function issueClickText(pack: AssetPack, puzzleKey: Buffer, binding: stri
   // 每个字都现场做一次随机变形，图片直接放进题目。不再发图集地址和格子坐标：那样同一个字每次都是同一张图，按图查表就能解。
   // 变形只动像素，不动字的位置和大小（x、y、w、h、r）：判分用的是封存的字框，和题面上画的位置必须一致。
   const images = new Map<GlyphItem, string>();
+  const inks = new Map<GlyphItem, string>();
   for (const g of picked) {
     const cell = pack.glyphPixels(g);
     if (!cell) return null;
-    images.set(g, maskDataUrl(warpGlyph(cell, Math.random)));
+    const warped = warpGlyph(cell, Math.random);
+    images.set(g, maskDataUrl(warped));
+    inks.set(g, inkMaskBase64(warped));
   }
   const glyphs = order.map((i) => {
     const g = picked[i]!;
@@ -390,7 +418,8 @@ export function issueClickText(pack: AssetPack, puzzleKey: Buffer, binding: stri
     bind: binding,
     order: targetsPicked.map((g) => g.id),
     // 目标字的范围，按要点击的顺序。客户端上报的点击坐标逐个和它比。
-    targets: targetsPicked.map((_, i) => boxes[i]!),
+    // 每个要点的字：范围（旋转后的框）加上 32×32 的墨迹遮罩。交卷时点必须落在笔画附近，点在框的空角上不算。
+    targets: targetsPicked.map((g, i) => ({ ...boxes[i]!, ink: inks.get(g)! })),
     width: CLICK_WIDTH,
     height: CLICK_HEIGHT,
   };

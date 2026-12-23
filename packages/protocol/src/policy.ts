@@ -48,16 +48,111 @@ export const PathRuleAction = Type.Union([
 ]);
 export type PathRuleAction = Static<typeof PathRuleAction>;
 
+/**
+ * 路径规则自带的分时限速：每分钟每个 IP 最多 limit 次。超出之后按 action 处置，不写就按拒绝处理。
+ * 计数按「规则序号 + IP」分开，一条路径的限速不会影响另一条。
+ */
+export const PathRuleRate = Type.Object(
+  {
+    limit: Type.Integer({ minimum: 1, maximum: 100000 }),
+    action: Type.Optional(PathRuleAction),
+  },
+  { additionalProperties: false },
+);
+export type PathRuleRate = Static<typeof PathRuleRate>;
+
 export const PathRule = Type.Object(
   {
     id: Type.String({ minLength: 1, maxLength: 64 }),
     match: PathMatch,
     action: PathRuleAction,
+    /** 可选的每分钟每 IP 上限。只对命中这条规则的请求计数。 */
+    rate: Type.Optional(PathRuleRate),
     note: Type.Optional(Type.String({ maxLength: 200 })),
   },
   { additionalProperties: false },
 );
 export type PathRule = Static<typeof PathRule>;
+
+/**
+ * 自定义规则的动作：
+ *   block     直接拒绝（名单之后、评分之前就下结论）；
+ *   challenge 至少做交互验证，不做无感/轻量就放行；
+ *   pass      跳过后续规则和阈值评分，直接按「放行」处理（名单仍然生效，因为名单先判）；
+ *   skip      完全跳过：不要求令牌、不记录、不限速，直接当「没有开启防护」处理。
+ */
+export const RuleAction = Type.Union([
+  Type.Literal('block'),
+  Type.Literal('challenge'),
+  Type.Literal('pass'),
+  Type.Literal('skip'),
+]);
+export type RuleAction = Static<typeof RuleAction>;
+
+/** 自定义规则的路径条件：前缀和正则二选一。 */
+export const RulePathCondition = Type.Union([
+  Type.Object({ type: Type.Literal('prefix'), value: Type.String({ minLength: 1, maxLength: 512 }) }, { additionalProperties: false }),
+  Type.Object({ type: Type.Literal('regex'), value: Type.String({ minLength: 1, maxLength: 512 }) }, { additionalProperties: false }),
+]);
+export type RulePathCondition = Static<typeof RulePathCondition>;
+
+/** UA 条件：包含 / 不包含，子串比较，忽略大小写。 */
+export const RuleUaCondition = Type.Object(
+  {
+    mode: Type.Union([Type.Literal('include'), Type.Literal('exclude')]),
+    value: Type.String({ minLength: 1, maxLength: 256 }),
+  },
+  { additionalProperties: false },
+);
+export type RuleUaCondition = Static<typeof RuleUaCondition>;
+
+export const RuleMethods = Type.Union([
+  Type.Literal('GET'),
+  Type.Literal('HEAD'),
+  Type.Literal('POST'),
+  Type.Literal('PUT'),
+  Type.Literal('PATCH'),
+  Type.Literal('DELETE'),
+  Type.Literal('OPTIONS'),
+]);
+export type RuleMethods = Static<typeof RuleMethods>;
+
+/**
+ * 一条自定义规则的条件。同一规则里写的条件必须全部满足才算命中；
+ * 没写的条件不参与判断。country / asn 取不到访客的真实值时算不匹配（不知道就不命中）。
+ */
+export const RuleConditions = Type.Object(
+  {
+    path: Type.Optional(RulePathCondition),
+    /** 只在这些方法上命中。 */
+    methods: Type.Optional(Type.Array(RuleMethods, { minItems: 1, maxItems: 7 })),
+    ua: Type.Optional(RuleUaCondition),
+    /** 单个 IP 或 CIDR。 */
+    ip: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+    /** 两位国家码（大小写都收，存的时候统一大写）。 */
+    country: Type.Optional(Type.String({ minLength: 2, maxLength: 2 })),
+    /** 自治域号。纯数字，不带 AS 前缀。 */
+    asn: Type.Optional(Type.Integer({ minimum: 0, maximum: 4294967295 })),
+  },
+  { additionalProperties: false },
+);
+export type RuleConditions = Static<typeof RuleConditions>;
+
+/** 每个站点最多这么多条自定义规则。接口和编辑界面都用它。 */
+export const MAX_SITE_RULES = 50;
+
+export const SiteRule = Type.Object(
+  {
+    id: Type.String({ minLength: 1, maxLength: 64 }),
+    action: RuleAction,
+    /** false 表示暂时停用：配置留着但不参与匹配。 */
+    enabled: Type.Optional(Type.Boolean()),
+    conditions: RuleConditions,
+    note: Type.Optional(Type.String({ maxLength: 200 })),
+  },
+  { additionalProperties: false },
+);
+export type SiteRule = Static<typeof SiteRule>;
 
 /** 挑战页的外观。 */
 export const ChallengeAppearance = Type.Object(
@@ -140,6 +235,8 @@ export const PolicyDocument = Type.Object(
       { additionalProperties: false },
     ),
     pathRules: Type.Array(PathRule, { maxItems: 200, default: [] }),
+    /** 自定义规则。有序：命中第一条就不再往下看。 */
+    rules: Type.Array(SiteRule, { maxItems: MAX_SITE_RULES, default: [] }),
   },
   { additionalProperties: false },
 );
@@ -163,6 +260,7 @@ export function defaultPolicyDocument(mode: SiteMode = 'observe'): PolicyDocumen
     searchEngineBots: 'allow-verified',
     waf: { honeypotPaths: [...DEFAULT_HONEYPOT_PATHS] },
     pathRules: [],
+    rules: [],
   };
 }
 
@@ -194,6 +292,7 @@ export function normalizePolicyDocument(doc: Partial<PolicyDocument> | null | un
   }
   if (!['off', 'observe', 'protect', 'emergency'].includes(result.mode)) result.mode = 'observe';
   if (!Array.isArray(result.pathRules)) result.pathRules = [];
+  if (!Array.isArray(result.rules)) result.rules = [];
   if (!Array.isArray(result.waf.honeypotPaths)) result.waf.honeypotPaths = [...DEFAULT_HONEYPOT_PATHS];
   return result;
 }
@@ -220,10 +319,73 @@ export function validatePolicyDocument(doc: PolicyDocument): string[] {
         errors.push(`路径规则 ${rule.id} 的正则无法编译`);
       }
     }
+    if (rule.rate && (!Number.isInteger(rule.rate.limit) || rule.rate.limit < 1)) {
+      errors.push(`路径规则 ${rule.id} 的限速必须是正整数`);
+    }
   }
+  errors.push(...validateRules(doc.rules));
   for (const p of doc.waf.honeypotPaths) {
     if (!p.startsWith('/')) errors.push(`蜜罐路径要以 / 开头：${p}`);
     if (p.length < 3) errors.push(`蜜罐路径太短，会误伤正常请求：${p}`);
+  }
+  return errors;
+}
+
+const IPV4_SHAPE = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+
+/** 单个 IP 的形状检查。协议包给浏览器也用，所以不用 node:net；真正的匹配在 shield-core 里做。 */
+function looksLikeIp(value: string): boolean {
+  if (IPV4_SHAPE.test(value)) return true;
+  if (!value.includes(':')) return false;
+  if (!/^[0-9a-fA-F:.]+$/.test(value) || value.includes(':::')) return false;
+  // IPv4 映射的写法已在上面按点分处理；剩下的按「至少两段十六进制 + 冒号」算 IPv6。
+  return value.split(':').length >= 2 && value.length <= 45;
+}
+
+/** 单个 IP 或 CIDR。 */
+function looksLikeIpOrCidr(value: string): boolean {
+  const text = value.trim();
+  if (!text) return false;
+  const slash = text.lastIndexOf('/');
+  if (slash < 0) return looksLikeIp(text);
+  const base = text.slice(0, slash);
+  const len = Number(text.slice(slash + 1));
+  if (!looksLikeIp(base) || !Number.isInteger(len)) return false;
+  return len >= 0 && len <= (base.includes(':') ? 128 : 32);
+}
+
+const RULE_METHODS: readonly string[] = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'];
+
+/**
+ * 自定义规则的校验：数量上限、id 唯一、正则能编译、IP/CIDR 形状、国家码、方法名。
+ * 顺序也在这里提醒：规则是从上往下匹配的，重复的 id 会让「停用/编辑某一条」变得说不清。
+ */
+export function validateRules(rules: readonly SiteRule[]): string[] {
+  const errors: string[] = [];
+  if (rules.length > MAX_SITE_RULES) errors.push(`自定义规则最多 ${MAX_SITE_RULES} 条，现在有 ${rules.length} 条`);
+  const ids = new Set<string>();
+  for (const rule of rules) {
+    const label = rule.id || '(没有 id)';
+    if (ids.has(rule.id)) errors.push(`自定义规则 id 重复：${label}`);
+    ids.add(rule.id);
+    const c = rule.conditions;
+    if (!c.path && !c.methods?.length && !c.ua && c.ip === undefined && c.country === undefined && c.asn === undefined) {
+      // 空条件的规则会命中所有请求。写在最上面等于整站停摆，必须让站长明确知道。
+      errors.push(`自定义规则 ${label} 没有任何条件，会匹配所有请求`);
+    }
+    if (c.path?.type === 'regex') {
+      try {
+        new RegExp(c.path.value);
+      } catch {
+        errors.push(`自定义规则 ${label} 的正则无法编译`);
+      }
+    }
+    if (c.methods) {
+      for (const m of c.methods) if (!RULE_METHODS.includes(m)) errors.push(`自定义规则 ${label} 的方法不认识：${m}`);
+    }
+    if (c.ip !== undefined && !looksLikeIpOrCidr(c.ip)) errors.push(`自定义规则 ${label} 的 IP 不是合法的单个地址或网段：${c.ip}`);
+    if (c.country !== undefined && !/^[A-Za-z]{2}$/.test(c.country)) errors.push(`自定义规则 ${label} 的国家码应是两位字母：${c.country}`);
+    if (c.asn !== undefined && (!Number.isInteger(c.asn) || c.asn < 0)) errors.push(`自定义规则 ${label} 的 ASN 必须是数字：${c.asn}`);
   }
   return errors;
 }

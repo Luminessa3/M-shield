@@ -3,11 +3,6 @@
  * 这些片段是给站长复制粘贴的，改之前要确认和防护盾的实际行为一致。
  */
 
-/** 整站代理的访问地址。 */
-export function proxyUrl(baseUrl: string, slug: string): string {
-  return `${baseUrl}/s/${slug}/`;
-}
-
 /** 托管的挑战页地址。return 必须是站点登记过的主机名之一。 */
 export function hostedChallengeUrl(baseUrl: string, siteKey: string, backUrl: string): string {
   return `${baseUrl}/shield/challenge?sitekey=${encodeURIComponent(siteKey)}&return=${encodeURIComponent(backUrl)}`;
@@ -200,7 +195,7 @@ export function spaTokenJs(): string {
 
 export const SETUP_FAQ: { q: string; a: string }[] = [
   { q: 'siteKey 和密钥分别是什么？', a: 'siteKey 是站点的公开标识，写在网页里，谁都能看见。密钥（secret）用来校验令牌，只能放在网站后端，泄露了要到「接入指引」里轮换。' },
-  { q: '整站代理和嵌入式防护盾怎么选？', a: '能让流量先经过防护盾的，用整站代理：页面还没到访客手里就先验证，防 CC 的效果最好。网站必须用自己的域名、又不方便转发时，用嵌入式防护盾：验证通过后网站后端认 Cookie 里的通行令牌。' },
+  { q: '嵌入式防护盾和人机验证组件怎么选？', a: '整站都要挡（防 CC）：用嵌入式防护盾，每个页面放一段脚本，后端再认 Cookie 里的通行令牌。只想保护登录、注册、下单这几个表单：用人机验证组件。两个可以同时用，脚本互不影响。' },
   { q: '人机验证组件能单独用吗？', a: '能。它只管「这一步操作是不是真人」，适合登录、注册、下单、发帖这些表单。把组件放进表单，后端收到表单后校验令牌即可，和防护模式无关。' },
   { q: '密钥丢了怎么办？', a: '密钥只显示一次。丢了就在「人机验证组件」或「嵌入式防护盾」页签里轮换：旧密钥立刻作废，所有已签发的令牌也一并失效，记得把网站后端的密钥换成新的。' },
 ];

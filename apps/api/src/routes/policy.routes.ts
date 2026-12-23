@@ -35,16 +35,23 @@ export const policyRoutes: FastifyPluginAsyncTypebox = async (app) => {
         const raw = req.body;
         if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return;
         const body = raw as Record<string, unknown>;
-        if (body.document !== undefined || typeof body.documentBase64 !== 'string') return;
-        let document: unknown;
-        try {
-          document = JSON.parse(Buffer.from(body.documentBase64, 'base64').toString('utf8'));
-        } catch {
-          throw new AppError(400, 'INVALID_DOCUMENT_BASE64', '策略文档的编码不对，解不开。请刷新页面后重试');
+        if (body.document === undefined && typeof body.documentBase64 === 'string') {
+          let document: unknown;
+          try {
+            document = JSON.parse(Buffer.from(body.documentBase64, 'base64').toString('utf8'));
+          } catch {
+            throw new AppError(400, 'INVALID_DOCUMENT_BASE64', '策略文档的编码不对，解不开。请刷新页面后重试');
+          }
+          if (typeof document !== 'object' || document === null || Array.isArray(document)) throw new AppError(400, 'INVALID_DOCUMENT_BASE64', '策略文档的编码不对，解开后不是一个对象');
+          delete body.documentBase64;
+          body.document = document;
         }
-        if (typeof document !== 'object' || document === null || Array.isArray(document)) throw new AppError(400, 'INVALID_DOCUMENT_BASE64', '策略文档的编码不对，解开后不是一个对象');
-        delete body.documentBase64;
-        body.document = document;
+        // 旧版控制台（浏览器缓存里的构建）保存策略时不会带之后新增的字段。规则表是 2026-12 加的：
+        // 缺它就补成空数组，免得旧页面一点保存就 400；其它新增字段的默认值走 normalizePolicyDocument 那一套。
+        const doc = body.document;
+        if (typeof doc === 'object' && doc !== null && !Array.isArray(doc) && (doc as Record<string, unknown>).rules === undefined) {
+          (doc as Record<string, unknown>).rules = [];
+        }
       },
     },
     async (req) => {

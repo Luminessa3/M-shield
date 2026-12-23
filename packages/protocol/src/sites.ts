@@ -80,6 +80,8 @@ export const SiteDto = Type.Object({
   policyExpiresAt: Type.Union([IsoDateTime, Type.Null()]),
   /** 被系统管理员暂停了。暂停期间防护盾把这个站点当作「没有开启防护」处理；站长在控制台里能看到并知道原因。 */
   paused: Type.Boolean(),
+  /** 攻击告警的接收邮箱。null 表示不发告警。 */
+  alertEmail: Type.Union([Type.String(), Type.Null()]),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
 });
@@ -106,6 +108,11 @@ export const UpdateSiteBody = Type.Object({
   name: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
   hostnames: Type.Optional(Type.Array(Hostname, { minItems: 1, maxItems: 50 })),
   slug: Type.Optional(Slug),
+  /**
+   * 攻击告警的接收邮箱。传 null 或空串表示关闭告警；不传表示不改。
+   * 邮箱在这里只做形状校验，真正的发信失败只记日志（见 modules/alerts.ts）。
+   */
+  alertEmail: Type.Optional(Type.Union([Type.String({ maxLength: 254 }), Type.Null()])),
 });
 export type UpdateSiteBody = Static<typeof UpdateSiteBody>;
 

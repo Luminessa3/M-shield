@@ -34,6 +34,13 @@ export interface Visitor {
   subresource: boolean;
   /** UA 声称是手机或平板。 */
   mobile: boolean;
+  /**
+   * 访客所在国家（两位大写码）。来源是平台边缘透传的头，取不到就是 null。
+   * 自定义规则的 country 条件靠它；取不到时代码当作「不匹配」，不会误伤。
+   */
+  country: string | null;
+  /** 访客 IP 所属的自治域号。同样来自边缘透传的头，取不到是 null（不用 0 当缺省，0 是保留值）。 */
+  asn: number | null;
 }
 
 function one(headers: HeaderMap, name: string): string | undefined {
@@ -64,6 +71,35 @@ export function wantsHtml(accept: string | undefined): boolean {
 }
 
 const SUBRESOURCE_DEST = new Set(['image', 'style', 'script', 'font', 'track', 'video', 'audio', 'embed', 'object', 'manifest', 'worker']);
+
+/**
+ * 边缘透传国家码用的头。平台之间叫法不一样，按顺序取第一个有值的：
+ *   x-country        trae-deploy 之类的托管平台
+ *   cf-ipcountry     Cloudflare
+ *   x-vercel-ip-country / x-geo-country   别的托管平台和自建边缘
+ * 值统一成两位大写；XX、T1（Cloudflare 的「未知」「Tor」）当作取不到。
+ */
+const COUNTRY_HEADERS = ['x-country', 'cf-ipcountry', 'x-vercel-ip-country', 'x-geo-country'] as const;
+
+export function countryFromHeaders(headers: HeaderMap): string | null {
+  for (const name of COUNTRY_HEADERS) {
+    const raw = one(headers, name)?.trim().toUpperCase() ?? '';
+    if (!/^[A-Z]{2}$/.test(raw)) continue;
+    if (raw === 'XX' || raw === 'T1') continue;
+    return raw;
+  }
+  return null;
+}
+
+/** 边缘透传的自治域号，可能是 4134 或 AS4134。认不出就是 null。 */
+export function asnFromHeaders(headers: HeaderMap): number | null {
+  const raw = one(headers, 'x-asn')?.trim() ?? '';
+  const m = /^(?:AS)?(\d{1,10})$/i.exec(raw);
+  if (!m?.[1]) return null;
+  const value = Number(m[1]);
+  // 0 和超过 32 位无符号范围的值都不是真实的 ASN。
+  return Number.isInteger(value) && value > 0 && value <= 4_294_967_295 ? value : null;
+}
 
 /**
  * 像不像页面引用的子资源。看 Sec-Fetch-Dest（浏览器都会带）和 Accept。
@@ -123,5 +159,7 @@ export function visitorFromRequest(init: VisitorInit): Visitor {
     wantsHtml: wantsHtml(accept),
     subresource: isSubresource(headers, method),
     mobile: claimsMobile(ua),
+    country: countryFromHeaders(headers),
+    asn: asnFromHeaders(headers),
   };
 }

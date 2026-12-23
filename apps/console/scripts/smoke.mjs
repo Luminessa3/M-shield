@@ -39,18 +39,22 @@ const BROWSERS = [
   'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
 ];
 
-/** 「把提示词发给 AI」的五个场景，顺序和下拉里一样。 */
+/** 「把提示词发给 AI」的四个场景，顺序和下拉里一样。整站代理已经从产品里去掉，不再有它。 */
 const PROMPT_SCENARIOS = [
-  '嵌入式防护盾 · 普通网页',
-  '嵌入式防护盾 · 后端校验凭证（正式接法）',
+  '嵌入式防护盾 · 只在网页里放脚本',
+  '嵌入式防护盾 · 再加一层后端校验（推荐）',
   '登录 / 注册 / 下单表单加人机验证组件',
-  '整站代理（我有源站服务器）',
   '通用（让 AI 先判断该用哪种）',
 ];
 
 const results = [];
 const pageErrors = [];
 const consoleErrors = [];
+/**
+ * 需要后端配套、后端还没到位时跳过的检查。控制台已经按约定写好了，接口一上线这些检查就会真的跑；
+ * 在那之前记成「跳过」而不是失败，免得控制台的进度被后端任务卡住，也不会假装通过。
+ */
+const pending = [];
 /** 账号流程里故意触发的接口失败（密码不对的 401、验证码不对的 400 等）。单独记下来给人看，不算问题。 */
 const expectedFailures = [];
 /** 三份错误记录，导出给临时脚本 _account-pages.mjs 汇总用（它复用这里的检查，检查里用的是这里的 watch）。 */
@@ -59,6 +63,12 @@ export const smokeErrors = { pageErrors, consoleErrors, expectedFailures };
 function check(name, ok, detail = '') {
   results.push({ name, ok });
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? ` — ${detail}` : ''}`);
+}
+
+/** 后端还没支持某个新字段时，这条检查记成「跳过」（不算通过，也不算失败），并在结尾单独列出来。 */
+function checkPending(name, detail = '') {
+  pending.push({ name, detail });
+  console.log(`skip ${name}${detail ? ` — ${detail}` : ''}`);
 }
 
 /** 账号流程里会故意触发的接口失败：这些接口回 4xx 是测试要的结果。 */
@@ -140,7 +150,7 @@ function looksLikeItHasSecret(text) {
  */
 const scenarioSelect = (page) => page.locator('.ant-select').filter({ has: page.getByRole('combobox', { name: '选择场景' }) });
 
-/** 把「把提示词发给 AI」的五个场景挨个选一遍，返回每个场景的提示词。选完停在第 5 个上。 */
+/** 把「把提示词发给 AI」的四个场景挨个选一遍，返回每个场景的提示词。 */
 async function collectPrompts(page) {
   const box = page.getByLabel('提示词');
   const select = scenarioSelect(page);
@@ -805,13 +815,11 @@ async function main() {
     const siteId = pathOf(page.url()).split('/')[2];
     const eventsRows = await page.locator('.ant-table-row').count();
     check('安全事件：列表有数据', eventsRows > 0, `${eventsRows} 行`);
-    const siteInfo = (await apiGet(`/api/v1/sites/${siteId}`)).json;
-    const siteHasOrigin = Boolean(siteInfo?.origin);
 
     // 策略页：改阈值、保存、看到生效。
     await page.getByRole('tab', { name: '策略' }).click();
     await page.getByText('分级阈值', { exact: true }).waitFor({ timeout: 10_000 });
-    for (const text of ['处置模式', '速率与预算', '令牌与工作量证明', '验证设置', '路径规则', '名单', '版本历史']) {
+    for (const text of ['处置模式', '速率与预算', '令牌与工作量证明', '验证设置', '路径规则', '自定义规则', '名单', '版本历史']) {
       check(`策略页：有「${text}」`, await page.getByText(text, { exact: true }).first().isVisible());
     }
     const failBlockInput = page.getByLabel('连错后的限流时长');
@@ -857,33 +865,139 @@ async function main() {
       check('策略页：「连错后的限流时长」随保存写进了新版本', saved?.activeVersion === versionBefore + 1 && saved?.effective?.challenge?.failBlockMinutes === shown, `v${versionBefore} → v${saved?.activeVersion}，接口里是 ${saved?.effective?.challenge?.failBlockMinutes}，页面上是 ${shown}`);
     }
 
-    // 源站页。
-    await page.getByRole('tab', { name: '源站' }).click();
-    await page.getByText('源站地址', { exact: true }).waitFor({ timeout: 10_000 });
-    const hasOrigin = await page.getByText('当前密钥编号').isVisible().catch(() => false);
-    check('源站页：已配置的站点显示密钥编号', hasOrigin);
-    if (hasOrigin) {
-      await page.getByRole('button', { name: '开始检测' }).click();
-      await page.getByText('检测时间', { exact: true }).waitFor({ timeout: 30_000 });
-      check('源站页：连通性检测出了结果', true);
-    }
-    await shot(page, '05-origin.png');
+    // ---------- 策略页：自定义规则、路径规则的「每分钟每 IP 上限」 ----------
+    // 这两个字段（rules、pathRules[].perIpPerMinute）后端在另一个任务里加。接口还没到位时按约定先写在这里，
+    // 记成「跳过」而不是失败；到位之后下面这些检查会真的跑起来。
+    // 先读一次接口判断后端支不支持，不拿一次注定失败的保存去试：那样页面上会弹出错误、控制台还会多一条 400。
+    const policyNow = (await apiGet(`/api/v1/sites/${siteId}/policy`)).json;
+    const backendHasRules = Array.isArray(policyNow?.effective?.rules);
+    const backendNote = backendHasRules ? '' : '接口返回的策略里还没有 rules 字段，后端还没上线这个字段';
+    const customCard = page.locator('.ant-card', { hasText: '自定义规则' }).first();
+    const pathRuleCard = page.locator('.ant-card', { hasText: '路径规则' }).first();
+    const smokeRule = '/smoke-rule';
+    const smokePathRule = '/smoke-rate';
+    const rulesBefore = await customCard.locator('.ant-table-row').count();
+    await customCard.getByRole('button', { name: '添加规则' }).click();
+    const ruleDrawer = page.locator('.ant-drawer-open');
+    await ruleDrawer.waitFor({ timeout: 10_000 });
+    const ruleSaveButton = ruleDrawer.getByRole('button', { name: '保存这条规则' });
+    check(
+      '自定义规则：一个条件都没填时「保存这条规则」是灰的，并说清原因',
+      (await ruleSaveButton.isDisabled()) && (await ruleDrawer.getByText('至少要填一个条件', { exact: false }).isVisible()),
+    );
+    await ruleDrawer.getByLabel('路径条件').fill(smokeRule);
+    check('自定义规则：填了路径之后就能保存了', await ruleSaveButton.isEnabled());
+    await ruleSaveButton.click();
+    await page.locator('.ant-drawer-open').waitFor({ state: 'hidden', timeout: 5_000 }).catch(() => undefined);
+    const newRuleRow = customCard.locator('.ant-table-row').nth(rulesBefore);
+    await newRuleRow.waitFor({ timeout: 10_000 }).catch(() => undefined);
+    check(
+      '自定义规则：新规则出现在列表里，序号接着往后排，条件摘要里有刚填的路径',
+      (await newRuleRow.count()) === 1 && (await newRuleRow.locator('td').first().innerText()).trim() === String(rulesBefore + 1) && (await newRuleRow.innerText()).includes(smokeRule),
+      `${rulesBefore} → ${rulesBefore + 1} 条`,
+    );
 
-    // 接入指引：先看顶部的「把提示词发给 AI」，再按 嵌入式防护盾 → 人机验证组件 → 整站代理 的顺序看三种接入方式。
+    const pathRulesBefore = await pathRuleCard.locator('.ant-table-row').count();
+    await pathRuleCard.getByRole('button', { name: '添加规则' }).click();
+    const newPathRow = pathRuleCard.locator('.ant-table-row').nth(pathRulesBefore);
+    await newPathRow.getByLabel('路径').fill(smokePathRule);
+    const limitInput = newPathRow.getByLabel('每分钟每 IP 上限');
+    await limitInput.fill('123');
+    await limitInput.blur();
+    check('路径规则：能填「每分钟每 IP 上限」', (await limitInput.inputValue()) === '123', `当前 ${await limitInput.inputValue()}`);
+
+    await page.getByText('有未保存的修改').first().waitFor({ timeout: 5_000 });
+    if (!backendHasRules) {
+      // 后端还没支持 rules / perIpPerMinute：这一轮只验证界面（卡片、抽屉校验、能填上限），保存相关的检查记成「跳过」。
+      checkPending('自定义规则：保存后接口里的 rules 里能看到这一条', backendNote);
+      checkPending('路径规则：每分钟每 IP 上限跟着进了新版本', backendNote);
+      checkPending('自定义规则：删掉之后接口里也没有了', backendNote);
+      await page.getByRole('button', { name: '放弃修改' }).click();
+    } else {
+      await page.getByRole('button', { name: '保存为新版本' }).click();
+      await page.getByPlaceholder('例如：放宽拒绝阈值到 85').fill('冒烟测试：自定义规则 + 路径规则限速');
+      const rulePutDone = page.waitForResponse((r) => r.request().method() === 'PUT' && /\/api\/v1\/sites\/[^/]+\/policy$/.test(r.url()), { timeout: 20_000 });
+      await page.getByRole('button', { name: '保存并生效' }).click();
+      const rulePutRes = await rulePutDone;
+      const rulePutBody = await rulePutRes.json().catch(() => null);
+      check('自定义规则：带规则保存为新版本成功', rulePutRes.ok(), rulePutRes.ok() ? '' : `PUT 回 ${rulePutRes.status()}：${JSON.stringify(rulePutBody ?? {}).slice(0, 240)}`);
+      if (rulePutRes.ok()) {
+        await page.getByText('策略已保存并生效').first().waitFor({ timeout: 15_000 });
+        const afterSave = (await apiGet(`/api/v1/sites/${siteId}/policy`)).json;
+        const savedRules = Array.isArray(afterSave?.effective?.rules) ? afterSave.effective.rules : [];
+        check(
+          '自定义规则：保存后接口里的 rules 里能看到这一条',
+          savedRules.some((r) => r?.conditions?.path?.value === smokeRule && r?.action === 'block' && r?.enabled !== false),
+          `rules ${savedRules.length} 条`,
+        );
+        const savedPathRule = (afterSave?.effective?.pathRules ?? []).find((r) => r?.match?.value === smokePathRule);
+        check('路径规则：每分钟每 IP 上限跟着进了新版本', savedPathRule?.rate?.limit === 123, `接口里是 ${savedPathRule?.rate?.limit ?? '没有'}`);
+
+        // 收拾干净：把这两条冒烟用的规则删掉再存一版，别让本地库每跑一次就多一条。
+        // 上一轮如果中途崩了，可能留下同名的规则，所以按「还有就接着删」来收。
+        for (let guard = 0; guard < 8; guard += 1) {
+          const leftovers = customCard.locator('.ant-table-row', { hasText: smokeRule });
+          if ((await leftovers.count()) === 0) break;
+          await leftovers.first().getByRole('button', { name: '删除规则' }).click();
+          const confirm = page.locator('.ant-popconfirm:not(.ant-popover-hidden)').last();
+          await confirm.getByRole('button', { name: /^删\s*除$/ }).click();
+          await confirm.waitFor({ state: 'hidden', timeout: 5_000 }).catch(() => undefined);
+          await page.waitForTimeout(200);
+        }
+        // 路径规则的路径写在输入框里，按行文本找不到，得读输入框的值。
+        for (let guard = 0; guard < 10; guard += 1) {
+          const rows = pathRuleCard.locator('.ant-table-row');
+          const rowCount = await rows.count();
+          let target = -1;
+          for (let i = 0; i < rowCount; i += 1) {
+            if ((await rows.nth(i).getByLabel('路径').inputValue().catch(() => '')) === smokePathRule) {
+              target = i;
+              break;
+            }
+          }
+          if (target < 0) break;
+          await rows.nth(target).getByRole('button', { name: '删除规则' }).click();
+          const confirm = page.locator('.ant-popconfirm:not(.ant-popover-hidden)').last();
+          await confirm.getByRole('button', { name: /^删\s*除$/ }).click();
+          await confirm.waitFor({ state: 'hidden', timeout: 5_000 }).catch(() => undefined);
+          await page.waitForTimeout(200);
+        }
+        await page.getByRole('button', { name: '保存为新版本' }).click();
+        await page.getByPlaceholder('例如：放宽拒绝阈值到 85').fill('冒烟测试：清掉刚才那两条测试规则');
+        const cleanupPut = page.waitForResponse((r) => r.request().method() === 'PUT' && /\/api\/v1\/sites\/[^/]+\/policy$/.test(r.url()), { timeout: 20_000 });
+        await page.getByRole('button', { name: '保存并生效' }).click();
+        const cleanupRes = await cleanupPut;
+        const cleaned = cleanupRes.ok() ? (await apiGet(`/api/v1/sites/${siteId}/policy`)).json : null;
+        check(
+          '自定义规则：删掉之后接口里也没有了（列表恢复原样）',
+          cleanupRes.ok() && !(cleaned?.effective?.rules ?? []).some((r) => r?.conditions?.path?.value === smokeRule) && !(cleaned?.effective?.pathRules ?? []).some((r) => r?.match?.value === smokePathRule),
+          cleanupRes.ok() ? '' : `PUT 回 ${cleanupRes.status()}`,
+        );
+      } else {
+        // 保存没成功：关掉弹窗、放弃改动，后面的检查照常跑，不把整个冒烟卡在这里。
+        await page.getByRole('button', { name: '再改改' }).click();
+        await page.getByRole('button', { name: '放弃修改' }).click();
+      }
+    }
+
+    // 整站代理已经从产品里去掉：站点页不该再有「源站」页签，也不该再有整站代理的入口。
+    check('站点页：没有「源站」页签（整站代理已下线）', (await page.getByRole('tab', { name: '源站', exact: true }).count()) === 0);
+
+    // 接入指引：先看顶部的「把提示词发给 AI」，再按 嵌入式防护盾 → 人机验证组件 → 亲自试一试 的顺序看两种接入方式。
     await page.getByRole('tab', { name: '接入指引' }).click();
     const promptBox = page.getByLabel('提示词');
     await promptBox.waitFor({ timeout: 10_000 });
-    // 接入指引自己的四个页签。页面上方还有站点的页签（概览、接入指引…），所以按页签名和tabpanel 的名字找，不数层级。
+    // 接入指引自己的三个页签。页面上方还有站点的页签（概览、接入指引…），所以按页签名和tabpanel 的名字找，不数层级。
     const setupTab = (name) => page.getByRole('tab', { name, exact: true });
     const setupPane = (name) => page.getByRole('tabpanel', { name, exact: true });
-    const setupTabLabels = async () => (await page.getByRole('tab', { name: /^(嵌入式防护盾|人机验证组件|整站代理|亲自试一试)$/ }).allTextContents()).map((t) => t.trim());
+    const setupTabLabels = async () => (await page.getByRole('tab', { name: /^(嵌入式防护盾|人机验证组件|亲自试一试)$/ }).allTextContents()).map((t) => t.trim());
     check('接入指引：顶部有「把提示词发给 AI」卡片', await page.getByText('把提示词发给 AI', { exact: true }).isVisible());
     check('接入指引：提示词卡片说明「自己不会做？把这段提示词发给 AI」', await page.getByText('自己不会做？把这段提示词发给 AI，让它帮你接入。', { exact: true }).isVisible());
     check('接入指引：提示词卡片有「复制提示词」按钮', await page.getByRole('button', { name: '复制提示词' }).isVisible());
     const siteKey = ((await page.locator('.mshield-mono', { hasText: /^sk_[0-9a-f]{20}$/ }).first().textContent()) ?? '').trim();
     check('接入指引：有 siteKey', siteKey.startsWith('sk_'), siteKey);
     const tabLabels = await setupTabLabels();
-    check('接入指引：页签顺序是 嵌入式防护盾 → 人机验证组件 → 整站代理 → 亲自试一试', tabLabels.join(',') === '嵌入式防护盾,人机验证组件,整站代理,亲自试一试', tabLabels.join(' → '));
+    check('接入指引：页签顺序是 嵌入式防护盾 → 人机验证组件 → 亲自试一试', tabLabels.join(',') === '嵌入式防护盾,人机验证组件,亲自试一试', tabLabels.join(' → '));
     check('接入指引：默认打开「嵌入式防护盾」', (await setupTab('嵌入式防护盾').getAttribute('aria-selected')) === 'true');
     check('接入指引：默认页签里是防护盾的脚本片段', await setupPane('嵌入式防护盾').locator('.mshield-pre', { hasText: 'data-sitekey=' }).first().isVisible());
     const integration = (await apiGet('/api/v1/integration')).json;
@@ -911,25 +1025,8 @@ async function main() {
     const selection = await fallbackPage.getByLabel('提示词').evaluate((el) => ({ focused: document.activeElement === el, start: el.selectionStart, end: el.selectionEnd, length: el.value.length }));
     check('接入指引：剪贴板接口不可用时回退为全选提示词', fellBack && selection.focused && selection.start === 0 && selection.end === selection.length, JSON.stringify(selection));
     await fallbackPage.close();
-    // 换到「整站代理」场景：提示词里应该带上这个站点的访问地址。
-    if (siteHasOrigin) {
-      await page.evaluate(() => window.scrollTo(0, 0));
-      await scenarioSelect(page).click();
-      await page.locator('.ant-select-dropdown .ant-select-item-option', { hasText: PROMPT_SCENARIOS[3] }).click();
-      const proxyPrompt = await promptBox.inputValue();
-      check('接入指引：整站代理场景的提示词带上了访问地址', proxyPrompt.includes(`/s/${siteInfo.slug}/`) && proxyPrompt.includes(siteInfo.origin.keyId) && !looksLikeItHasSecret(proxyPrompt));
-    }
     await shotPage(page, 'setup-prompt.png');
 
-    await setupTab('整站代理').click();
-    if (siteHasOrigin) {
-      await page.getByText('访问地址', { exact: true }).waitFor({ timeout: 10_000 });
-      check('接入指引：有访问地址', await setupPane('整站代理').getByText(/\/s\/[a-z0-9-]+\/$/).first().isVisible());
-      check('接入指引：整站代理的代码片段', (await setupPane('整站代理').locator('.mshield-pre').count()) >= 2);
-    } else {
-      await page.getByText('还没有配置源站地址', { exact: true }).waitFor({ timeout: 10_000 });
-      check('接入指引：没配源站时提示去「源站」页配置', await setupPane('整站代理').getByRole('button', { name: '去「源站」页配置' }).isVisible());
-    }
     await setupTab('人机验证组件').click();
     await page.getByText('mshield-captcha-response', { exact: false }).first().waitFor({ timeout: 5_000 });
     check('接入指引：组件的接入片段', (await setupPane('人机验证组件').locator('.mshield-pre', { hasText: 'mshield-captcha' }).count()) >= 1);
@@ -1021,6 +1118,41 @@ async function main() {
     check('设置：能改路径短名', await page.getByLabel('路径短名').isVisible());
     check('设置：有导出按钮', await page.getByRole('button', { name: '导出最近 24 小时的事件' }).isVisible());
 
+    // 告警接收邮箱：填一个、保存、再清空。后端还没支持 alertEmail 时记成「跳过」。
+    const alertCard = page.locator('.ant-card', { hasText: '告警接收邮箱' }).first();
+    check('设置：有「告警接收邮箱」卡片', await alertCard.isVisible());
+    const alertCardText = (await alertCard.innerText()).replace(/\s+/g, ' ');
+    check('设置：写明了「30 分钟内最多一封」和发送条件', alertCardText.includes('30 分钟内最多一封') && alertCardText.includes('占比过半') && alertCardText.includes('最近 5 分钟'));
+    // 后端支不支持这个字段，看接口返回的站点里有没有它：后端没声明的话，响应 schema 会把它剥掉。
+    const siteProbe = (await apiGet(`/api/v1/sites/${siteId}`)).json;
+    const backendHasAlertEmail = Boolean(siteProbe) && Object.prototype.hasOwnProperty.call(siteProbe, 'alertEmail');
+    const alertInput = page.getByLabel('告警接收邮箱');
+    const alertBefore = await alertInput.inputValue();
+    if (!backendHasAlertEmail) {
+      checkPending('设置：告警邮箱保存后接口里读得到', '接口返回的站点里还没有 alertEmail 字段，后端还没上线');
+      checkPending('设置：留空保存能清掉告警邮箱', '接口返回的站点里还没有 alertEmail 字段，后端还没上线');
+      await alertInput.fill(alertBefore);
+    } else {
+      const alertValue = alertBefore === 'smoke-alert@example.com' ? 'smoke-alert-b@example.com' : 'smoke-alert@example.com';
+      await alertInput.fill(alertValue);
+      const alertSaveDone = page.waitForResponse((r) => r.request().method() === 'PATCH' && /\/api\/v1\/sites\/[^/]+$/.test(r.url()), { timeout: 15_000 });
+      await alertCard.getByRole('button', { name: /^保\s*存$/ }).click();
+      const alertSaveRes = await alertSaveDone;
+      const alertSaveBody = await alertSaveRes.json().catch(() => null);
+      await messageText(page, '告警邮箱已保存').waitFor({ timeout: 10_000 }).catch(() => undefined);
+      // 等站点缓存刷新回来（卡片下面那句「当前：…」用的是服务端存下的值），再清空，否则会被当成「没有改动」。
+      await alertCard.getByText(`当前：${alertValue}`, { exact: false }).first().waitFor({ timeout: 10_000 }).catch(() => undefined);
+      const siteNow = (await apiGet(`/api/v1/sites/${siteId}`)).json;
+      check('设置：告警邮箱保存后接口里读得到', alertSaveRes.ok() && (siteNow?.alertEmail ?? '') === alertValue, alertSaveRes.ok() ? `接口里是 ${siteNow?.alertEmail ?? '（空）'}` : `PATCH 回 ${alertSaveRes.status()}：${JSON.stringify(alertSaveBody ?? {}).slice(0, 240)}`);
+      // 留空保存要能清掉。
+      await alertInput.fill('');
+      const clearDone = page.waitForResponse((r) => r.request().method() === 'PATCH' && /\/api\/v1\/sites\/[^/]+$/.test(r.url()), { timeout: 15_000 });
+      await alertCard.getByRole('button', { name: /^保\s*存$/ }).click();
+      const clearRes = await clearDone;
+      check('设置：留空保存能清掉告警邮箱', clearRes.ok() && ((await apiGet(`/api/v1/sites/${siteId}`)).json?.alertEmail ?? '') === '');
+    }
+    await shotPage(page, 'settings-alert-email.png');
+
     // 每个站点页面都「直接打开」一次（深链接）。首次挂载时数据的加载顺序和页内切换不一样，
     // 「钩子写在了提前返回之后」一类的问题（React #310：Rendered more/fewer hooks）在这条路径上最容易露出来。
     // 任何页面脚本错误都会记进总数，整个冒烟因此失败。
@@ -1030,7 +1162,6 @@ async function main() {
       ['events', '安全事件', () => page.locator('.ant-table-row').first()],
       ['policy', '策略', () => page.getByText('分级阈值', { exact: true })],
       ['challenge', '挑战外观', () => page.getByLabel('标题')],
-      ['origin', '源站', () => page.getByText('源站地址', { exact: true })],
       ['realtime', '实时', () => page.getByText('最近 15 分钟的请求', { exact: true })],
       ['settings', '设置', () => page.getByText('路径短名', { exact: true })],
     ];
@@ -1076,29 +1207,24 @@ async function main() {
 
     await page.getByRole('button', { name: '新建站点' }).click();
     await page.getByText('站点名称', { exact: true }).waitFor({ timeout: 10_000 });
+    const wizardSteps = (await page.locator('.ant-steps-item-title').allTextContents()).map((t) => t.trim());
+    check('向导：只有三步 基本信息 → 初始策略 → 完成（没有源站那一步）', wizardSteps.join(',') === '基本信息,初始策略,完成', wizardSteps.join(' → '));
     await page.getByLabel('站点名称').fill('冒烟测试站');
     await page.locator('textarea').first().fill('smoke.example.com');
     await page.getByRole('button', NEXT_BUTTON).click();
-    const skipButton = page.getByRole('button', { name: '先跳过，我把代码嵌进自己的网页' });
-    const skipReady = await skipButton.waitFor({ timeout: 5_000 }).then(() => true).catch(() => false);
-    check('向导：源站那一步有「先跳过，我把代码嵌进自己的网页」入口', skipReady && (await skipButton.isVisible()));
-    check('向导：跳过入口说明了不配源站也能用嵌入式防护盾和人机验证组件', await page.getByText('不配源站也能用嵌入式防护盾和人机验证组件', { exact: false }).isVisible());
+    await page.getByText('初始处置模式', { exact: true }).waitFor({ timeout: 5_000 });
+    check('向导：第二步直接就是初始策略，页面上没有源站地址', (await page.getByText('初始处置模式', { exact: true }).isVisible()) && (await page.getByLabel('源站地址').count()) === 0);
     await shot(page, '07-new-site.png', false);
-    await skipButton.click();
-    await page.getByRole('button', { name: '创建站点' }).waitFor({ timeout: 5_000 });
-    check('向导：点「先跳过」直接到了初始策略这一步', (await page.getByText('初始处置模式', { exact: true }).isVisible()) && (await page.getByLabel('源站地址').count()) === 0);
     await page.getByRole('button', { name: '创建站点' }).click();
     await page.getByText('站点已创建', { exact: false }).first().waitFor({ timeout: 15_000 });
     const doneSteps = (await page.locator('.ant-result ol li strong').allTextContents()).map((t) => t.trim());
-    check('向导：完成页按「嵌入式防护盾 → 人机验证组件 → 整站代理」的顺序讲', doneSteps.join(',') === '嵌入式防护盾,人机验证组件,整站代理', doneSteps.join(' → ') || '没找到这三步');
-    check('向导：完成页指向接入指引和「把提示词发给 AI」', await page.getByText('三种方式的地址和代码都在「接入指引」页', { exact: false }).isVisible());
+    check('向导：完成页按「嵌入式防护盾 → 人机验证组件」的顺序讲', doneSteps.join(',') === '嵌入式防护盾,人机验证组件', doneSteps.join(' → ') || '没找到这两步');
+    check('向导：完成页指向接入指引和「把提示词发给 AI」', await page.getByText('两种方式的地址和代码都在「接入指引」页', { exact: false }).isVisible());
     check('向导：建站成功并显示接入说明', true);
     check('向导：站点密钥只显示这一次', await page.getByText('站点密钥：只显示这一次', { exact: true }).isVisible());
     check('向导：有「去接入指引」按钮', await page.getByRole('button', { name: '去接入指引' }).isVisible());
-    check('向导：没配源站时完成页不显示源站密钥', (await page.getByText('源站签名密钥：只显示这一次', { exact: true }).count()) === 0);
     const created = (await apiGet('/api/v1/sites')).json?.find((s) => s.name === '冒烟测试站');
     check('向导：新建的站点出现在列表接口里', Boolean(created));
-    check('向导：跳过源站建出来的站点确实没有源站', created?.origin === null || created?.origin === undefined, JSON.stringify(created?.origin ?? null));
 
     if (created) {
       // 这个站点马上会被删掉，所以在它身上轮换一次密钥，拿到一把真实的密钥，用来验证提示词里确实没有它。
@@ -1113,29 +1239,26 @@ async function main() {
       const ownSiteKey = ((await page.locator('.mshield-mono', { hasText: /^sk_[0-9a-f]{20}$/ }).first().textContent()) ?? '').trim();
       check('向导：新站点的接入指引显示的是它自己的 siteKey', ownSiteKey === created.siteKey, ownSiteKey);
       const labels2 = await setupTabLabels();
-      check('接入指引：没配源站的站点，页签顺序同样是 嵌入式 → 组件 → 整站代理', labels2.join(',') === '嵌入式防护盾,人机验证组件,整站代理,亲自试一试', labels2.join(' → '));
-      await setupTab('整站代理').click();
-      await page.getByText('还没有配置源站地址', { exact: true }).waitFor({ timeout: 5_000 });
-      check('接入指引：没配源站的站点，整站代理页签提示去「源站」页配置', await setupPane('整站代理').getByRole('button', { name: '去「源站」页配置' }).isVisible());
-      check('接入指引：没配源站的站点，整站代理页签不再给访问地址', (await setupPane('整站代理').getByText(/\/s\/[a-z0-9-]+\/$/).count()) === 0);
-      check('接入指引：没配源站的站点，没有「打开受保护的站点」按钮', (await setupPane('整站代理').getByRole('button', { name: '打开受保护的站点' }).count()) === 0);
+      check('接入指引：没配源站的站点，页签同样是 嵌入式 → 组件 → 亲自试一试', labels2.join(',') === '嵌入式防护盾,人机验证组件,亲自试一试', labels2.join(' → '));
+      await setupTab('亲自试一试').click();
+      await page.locator('.ms-captcha').first().waitFor({ timeout: 15_000 });
+      check('接入指引：新站点的「亲自试一试」里也渲染出了真组件', await page.locator('.ms-captcha-row').first().isVisible());
       await shot(page, '07b-setup-no-origin.png');
 
-      // 五个场景挨个看：能切换，每个都带 siteKey 和脚本地址，都没有密钥。
+      // 四个场景挨个看：能切换，每个都带 siteKey 和脚本地址，都没有密钥。
       const prompts = await collectPrompts(page);
-      check('接入指引：五个场景都能切换', prompts.length === PROMPT_SCENARIOS.length && prompts.every((p, i) => p.label === PROMPT_SCENARIOS[i] && p.text.length > 200), prompts.map((p) => `${p.label}（${p.text.length} 字）`).join('；'));
+      check('接入指引：四个场景都能切换', prompts.length === PROMPT_SCENARIOS.length && prompts.every((p, i) => p.label === PROMPT_SCENARIOS[i] && p.text.length > 200), prompts.map((p) => `${p.label}（${p.text.length} 字）`).join('；'));
       for (const p of prompts) {
         // 人机验证组件那个场景里放的是组件脚本，其余场景都带嵌入式防护盾的脚本。地址一律是接口原样给的，不自己拼。
         const script = p.label === PROMPT_SCENARIOS[2] ? integration.captchaScript : integration.shieldScript;
         check(`提示词「${p.label}」：有 siteKey 和接口给的脚本地址`, p.text.includes(ownSiteKey) && p.text.includes(script) && !p.text.includes(siteKey) && !p.text.includes('/shield/cdn/v/'), ownSiteKey);
       }
-      check('提示词（五个场景）：都不含任何长得像密钥的东西', prompts.every((p) => !looksLikeItHasSecret(p.text)));
-      if (realSecret) check('提示词（五个场景）：都不含这个站点真实的密钥', prompts.every((p) => !p.text.includes(realSecret)), '轮换得到的那把');
+      check('提示词（四个场景）：都不含任何长得像密钥的东西', prompts.every((p) => !looksLikeItHasSecret(p.text)));
+      if (realSecret) check('提示词（四个场景）：都不含这个站点真实的密钥', prompts.every((p) => !p.text.includes(realSecret)), '轮换得到的那把');
       check('提示词：场景一的标题是「嵌入式防护盾 · 普通网页」', prompts[0].text.includes('【场景：嵌入式防护盾 · 普通网页】'));
       check('提示词：场景二里有后端认 Cookie 的中间件', prompts[1].text.includes('clearance') && prompts[1].text.includes("require('jsonwebtoken')") && prompts[1].text.includes('challenge_required'));
       check('提示词：场景三里有组件和后端校验', prompts[2].text.includes('mshield-captcha-response') && prompts[2].text.includes(integration.captchaScript) && prompts[2].text.includes('/shield/api/v1/captcha/siteverify'));
-      check('提示词：场景四里有源站签名校验', prompts[3].text.includes('x-mshield-signature') && prompts[3].text.includes('MSHIELD_ORIGIN_SECRET') && prompts[3].text.includes('还没有填源站地址'));
-      check('提示词：场景五让 AI 先判断该用哪种', prompts[4].text.includes('三种接法') && prompts[4].text.includes('请先问我这几句'));
+      check('提示词：场景四让 AI 先判断该用哪种，并且只讲两种接法（整站代理已下线）', prompts[3].text.includes('两种接法') && prompts[3].text.includes('请先问我这几句') && !prompts[3].text.includes('整站代理'));
       for (const p of prompts) {
         check(`提示词「${p.label}」：交代了这是人机验证、地址和 siteKey 不能改、要放在需要保护的页面上、做完要真的验证`, /人机验证/.test(p.text) && /一个字符都不能改/.test(p.text) && /放在需要保护的页面上/.test(p.text) && /做完之后请真的验证/.test(p.text));
         check(`提示词「${p.label}」：说了 siteKey 是公开的、密钥只能在服务端用`, /siteKey（下面以 sk_ 开头的那一串）是公开的/.test(p.text) && /它只能在网站后端（服务端）使用/.test(p.text) && /请不要向我要/.test(p.text));
@@ -1206,6 +1329,10 @@ async function main() {
 
   const failed = results.filter((r) => !r.ok);
   console.log(`\n界面检查：${results.length - failed.length}/${results.length} 通过`);
+  if (pending.length > 0) {
+    console.log(`等后端配套、先跳过的检查：${pending.length}`);
+    for (const p of pending) console.log(`  skip ${p.name}${p.detail ? ` — ${p.detail}` : ''}`);
+  }
   console.log(`页面脚本错误：${pageErrors.length}，控制台 error：${consoleErrors.length}${expectedFailures.length > 0 ? `，预期之内的接口失败：${expectedFailures.length}` : ''}`);
   for (const e of [...pageErrors, ...consoleErrors].slice(0, 20)) console.log(`  ${e}`);
   for (const e of [...new Set(expectedFailures)].slice(0, 8)) console.log(`  预期内 ${e}`);

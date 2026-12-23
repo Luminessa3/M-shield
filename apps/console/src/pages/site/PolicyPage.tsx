@@ -2,13 +2,15 @@ import { Alert, App as AntdApp, Button, Card, Col, DatePicker, Divider, Input, I
 import dayjs, { type Dayjs } from 'dayjs';
 import { useState, type ReactNode } from 'react';
 import { useOutletContext } from 'react-router';
-import { SITE_MODES, SITE_MODE_HINTS, SITE_MODE_LABELS, type PathRule, type PolicyDocument, type SiteMode } from '@mshield/protocol';
+import { SITE_MODES, SITE_MODE_HINTS, SITE_MODE_LABELS, type PolicyDocument, type SiteMode } from '@mshield/protocol';
 import { errorMessage } from '../../api/client';
 import { usePolicy, useSavePolicy } from '../../api/queries';
 import { TRAFFIC_COLORS } from '../../components/TrafficChart';
 import { CenteredLoading, ErrorState } from '../../components/Page';
 import { ListsSection } from './policy/ListsSection';
 import { PathRulesEditor } from './policy/PathRulesEditor';
+import { CustomRulesEditor } from './policy/CustomRulesEditor';
+import { CUSTOM_RULE_LIMIT, readCustomRules, withCustomRules } from './policy/customRules';
 import { VersionsSection } from './policy/VersionsSection';
 import { ImpactPanel, policySaveErrorText } from './policy/shared';
 import type { SiteOutletContext } from './SiteLayout';
@@ -239,16 +241,27 @@ export function PolicyPage() {
                 带路径穿越、SQL 注入、跨站脚本这类扫描器特征的请求，不在这里配，防护盾一律直接拒绝。
               </Typography.Paragraph>
             </Card>
-
-            <Card size="small" title="路径规则" style={{ marginTop: 16 }} extra={<Typography.Text type="secondary" style={{ fontSize: 12 }}>先于阈值生效</Typography.Text>}>
-            <PathRulesEditor rules={doc.pathRules} onChange={(pathRules: PathRule[]) => edit((d) => ({ ...d, pathRules }))} />
-            <Divider style={{ margin: '12px 0' }} />
-            <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 0 }}>
-              常见用法：给 <span className="mshield-mono">/healthz</span> 设「完全跳过」；给 <span className="mshield-mono">/login</span>、<span className="mshield-mono">/api/order</span> 设「至少交互验证」。
-            </Typography.Paragraph>
-          </Card>
         </Col>
       </Row>
+
+      <Card size="small" title="路径规则" style={{ marginTop: 16 }} extra={<Typography.Text type="secondary" style={{ fontSize: 12 }}>先于阈值生效</Typography.Text>}>
+        <PathRulesEditor rules={doc.pathRules} onChange={(pathRules) => edit((d) => ({ ...d, pathRules }))} />
+        <Divider style={{ margin: '12px 0' }} />
+        <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 0 }}>
+          常见用法：给 <span className="mshield-mono">/healthz</span> 设「完全跳过」；给 <span className="mshield-mono">/login</span>、<span className="mshield-mono">/api/order</span> 设「至少交互验证」。
+          「每分钟每 IP 上限」留空表示不限；填了就只对命中的路径按这个更严的上限限速，用来单独收紧登录、下单这类接口。
+        </Typography.Paragraph>
+      </Card>
+
+      <Card size="small" title="自定义规则" style={{ marginTop: 16 }} extra={<Typography.Text type="secondary" style={{ fontSize: 12 }}>先于阈值和路径规则生效</Typography.Text>}>
+        <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>
+          一条规则可以同时限定路径、方法、UA、IP、国家、ASN。从上到下逐条匹配，命中第一条就按它的动作处置，后面的不再看。最多 {CUSTOM_RULE_LIMIT} 条。
+        </Typography.Paragraph>
+        <CustomRulesEditor rules={readCustomRules(doc)} onChange={(rules) => edit((d) => withCustomRules(d, rules))} />
+        <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 12, marginBottom: 0 }}>
+          想临时放开某条规则，把右边的开关关掉即可，不用删掉再重加。改完同样要「保存为新版本」。
+        </Typography.Paragraph>
+      </Card>
 
       <Card size="small" title="名单" style={{ marginTop: 16 }}>
         <ListsSection siteId={site.id} />

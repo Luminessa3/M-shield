@@ -1,5 +1,6 @@
 import { loadConfig } from './config';
 import { buildServer } from './server';
+import { runAttackAlerts } from './modules/alerts';
 import { cleanupEvents, cleanupRollups } from './modules/events';
 import { cleanupClickTrailSamples } from './modules/clickTrailStats';
 import { cleanupEmailCodes } from './modules/emailCodes';
@@ -65,6 +66,19 @@ async function main(): Promise<void> {
           await shield.store.refreshAll();
         } catch (err) {
           app.log.warn({ err }, 'maintenance failed');
+        }
+        // 攻击告警单独一段：清理或刷新失败不影响发信，发信失败也不影响别的维护任务。
+        // 判定的窗口是 5 分钟，和这个定时任务的周期一致。
+        try {
+          const alerts = await runAttackAlerts({
+            db: app.db,
+            mailer: app.email,
+            publicUrl: config.shield.publicUrl ?? `http://${config.host}:${config.port}`,
+            log: app.log,
+          });
+          if (alerts.sent.length > 0) app.log.info({ sites: alerts.sent.length }, '本轮发出了攻击告警');
+        } catch (err) {
+          app.log.warn({ err }, 'attack alerts failed');
         }
       })();
     }, config.shield.maintenanceIntervalMs);

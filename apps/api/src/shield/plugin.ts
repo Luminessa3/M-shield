@@ -9,10 +9,12 @@ import type { Db } from '../db/db';
 import {
   blockedStep,
   checkClearance,
+  checkPathRuleRate,
   issueClearance,
   judge,
   makeTrace,
   matchPathRule,
+  matchSiteRules,
   MESSAGES,
   rateKeys,
   shouldRenew,
@@ -136,7 +138,7 @@ export const shieldPlugin: FastifyPluginAsyncTypebox = async (app) => {
   app.get('/cdn-cgi/trace', async (req, reply) => {
     const visitor = visitorFromRequest({ headers: req.headers as HeaderMap, method: req.method, url: req.url ?? '/', socketAddress: req.raw.socket?.remoteAddress ?? null, trustedHops: settings.trustedHops });
     reply.header('cache-control', 'no-store').type('text/plain; charset=utf-8');
-    return [`ip=${visitor.ip ?? 'unknown'}`, `prefix=${visitor.prefix ?? 'unknown'}`, `ja3=${visitor.ja3 ?? 'unknown'}`, `uag=${visitor.ua}`, `h=${req.headers.host ?? ''}`, `ts=${new Date().toISOString()}`, `shield=mshield`, ''].join('\n');
+    return [`ip=${visitor.ip ?? 'unknown'}`, `prefix=${visitor.prefix ?? 'unknown'}`, `ja3=${visitor.ja3 ?? 'unknown'}`, `loc=${visitor.country ?? 'unknown'}`, `asn=${visitor.asn ?? 'unknown'}`, `uag=${visitor.ua}`, `h=${req.headers.host ?? ''}`, `ts=${new Date().toISOString()}`, `shield=mshield`, ''].join('\n');
   });
 
   // ---------- 托管的挑战页 ----------
@@ -195,12 +197,58 @@ async function handleProxy(svc: ShieldServices, req: FastifyRequest, reply: Fast
   const visitor = visitorFromRequest({ headers: req.headers as HeaderMap, method: req.method, url: raw, socketAddress: req.raw.socket?.remoteAddress ?? null, trustedHops: svc.settings.trustedHops, path: target.rawPath, query: target.query });
   const policy = rt.policy;
 
-  // 预检请求、关闭的站点、标了「跳过检查」的路径：不识别、不记录，直接回源。
-  const rule = req.method === 'OPTIONS' || policy.mode === 'off' ? null : matchPathRule(rt, visitor);
-  if (req.method === 'OPTIONS' || policy.mode === 'off' || rule?.action === 'bypass') return forward(svc, req, reply, rt, visitor, target, {});
+  // 预检请求、关闭的站点、标了「跳过检查」的路径或规则：不识别、不记录，直接回源。
+  // skip 规则连令牌都不要求，所以在这里就放行，连速率计数都不加。
+  const siteRule = req.method === 'OPTIONS' || policy.mode === 'off' ? null : matchSiteRules(rt, visitor);
+  const pathHit = req.method === 'OPTIONS' || policy.mode === 'off' || siteRule?.action === 'skip' ? null : matchPathRule(rt, visitor);
+  if (req.method === 'OPTIONS' || policy.mode === 'off' || siteRule?.action === 'skip' || pathHit?.rule.action === 'bypass') return forward(svc, req, reply, rt, visitor, target, {});
 
   const now = new Date();
   const nowSec = Math.floor(now.getTime() / 1000);
+
+  // 路径规则自带的每分钟每 IP 上限。超了按它自己的动作处置（没写动作就是拒绝）；
+  // 动作是 light/interactive/allow 时合成一条同动作的路径规则，交给下面的判定照常处理。
+  // 观察模式不拦人（只记录），所以那里不检查也不计数。
+  let rule = pathHit?.rule ?? null;
+  if (pathHit && policy.mode !== 'observe') {
+    let limited: Awaited<ReturnType<typeof checkPathRuleRate>> = null;
+    try {
+      limited = await checkPathRuleRate(svc.db, rt.site.id, visitor, pathHit, now);
+    } catch (err) {
+      // 和别的限速一样：计数表写不进去时不停服，宁可少拦。
+      req.log.error({ err }, 'path rate counters unavailable, skipping path rate check');
+    }
+    if (limited?.exceeded) {
+      const detail = `${pathHit.rule.match.type} ${pathHit.rule.match.value} 本分钟 ${limited.count} 次，上限 ${limited.limit}`;
+      const action = limited.action;
+      if (action === 'bypass') return forward(svc, req, reply, rt, visitor, target, {});
+      if (action === 'block') {
+        const status = 403;
+        const step = blockedStep(MESSAGES.rateLimited, now);
+        if (visitor.wantsHtml) {
+          reply.headers({ ...pageHeaders(), 'retry-after': String(step.retryAfterSec) }).type('text/html; charset=utf-8').code(status);
+          await reply.send(renderChallengePage({ sitekey: rt.site.site_key, step, appearance: policy.challenge.appearance, mode: 'proxy', api: '/shield/api/v1', returnMode: 'query', build: svc.settings.build }));
+        } else {
+          reply.header('retry-after', String(step.retryAfterSec)).code(status).send(blockedBody(step.message, step.retryAfterSec));
+        }
+        svc.recorder.record(rt.site.id, visitor, {
+          mode: policy.mode,
+          kind: 'request',
+          method: visitor.method,
+          path: target.rawPath,
+          hasToken: false,
+          action: 'block',
+          reasons: ['R_RATE_PATH'],
+          score: 100,
+          status,
+          trace: makeTrace([{ stage: 'rate', verdict: 'block', summary: detail }], [{ key: 'rate.path', weight: 100, hit: true, detail }]),
+        });
+        return;
+      }
+      rule = { ...pathHit.rule, action };
+    }
+  }
+
   const token = checkClearance(rt, visitor, req.cookies?.[CLEARANCE_COOKIE], nowSec);
   const tokenOk = token?.result.ok === true;
   const jti = token?.result.ok ? token.result.claims.jti : null;
@@ -213,7 +261,7 @@ async function handleProxy(svc: ShieldServices, req: FastifyRequest, reply: Fast
     // 限速表写不进去时跳过速率检查，其它信号照常。宁可少拦，不能让整站不可用。
     req.log.error({ err }, 'rate counters unavailable, skipping rate checks');
   }
-  const j = await judge(rt, visitor, { rate, token, rule, mode: policy.mode }, svc.deps);
+  const j = await judge(rt, visitor, { rate, token, rule, customRule: siteRule, mode: policy.mode }, svc.deps);
   const baseEvent = { mode: policy.mode, kind: 'request' as const, method: visitor.method, path: target.rawPath, hasToken: tokenOk, trace: makeTrace(j.stages, j.signals) };
   const tokenReasons = tokenOk && j.reasons.length === 0 ? ['R_TOKEN_VALID'] : j.reasons;
 
@@ -290,8 +338,8 @@ function pausedSite(svc: ShieldServices, req: FastifyRequest, reply: FastifyRepl
 }
 
 function blockMessageFor(reasons: string[]): string {
-  if (reasons.includes('R_IP_BLOCKLIST') || reasons.includes('R_ASN_BLOCKLIST')) return MESSAGES.blocklisted;
-  if (reasons.includes('R_RATE_IP') || reasons.includes('R_RATE_PREFIX') || reasons.includes('R_TOKEN_BUDGET')) return MESSAGES.rateLimited;
+  if (reasons.includes('R_IP_BLOCKLIST') || reasons.includes('R_ASN_BLOCKLIST') || reasons.includes('R_RULE_MATCH')) return MESSAGES.blocklisted;
+  if (reasons.includes('R_RATE_IP') || reasons.includes('R_RATE_PREFIX') || reasons.includes('R_TOKEN_BUDGET') || reasons.includes('R_RATE_PATH')) return MESSAGES.rateLimited;
   if (reasons.includes('R_SCORE_BLOCK')) return MESSAGES.automation;
   return MESSAGES.policy;
 }

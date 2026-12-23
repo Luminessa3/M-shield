@@ -393,10 +393,35 @@ async function main(): Promise<void> {
     return issue;
   };
   /** 按顺序点击要点的字的正中（offsets 用来故意点偏：第 i 个点加上偏移量）。 */
+  /** 字形图上墨迹的重心（题面坐标）。判分要求点在笔画附近，所以「真人」要点在字上，而不是字框的正中。 */
+  const inkAim = (g: { x: number; y: number; w: number; h: number; r: number; img: string }): { x: number; y: number } => {
+    const png = PNG.sync.read(Buffer.from(g.img.slice(g.img.indexOf(',') + 1), 'base64'));
+    let sx = 0;
+    let sy = 0;
+    let count = 0;
+    for (let y = 0; y < png.height; y += 1) {
+      for (let x = 0; x < png.width; x += 1) {
+        if (png.data[(y * png.width + x) * 4 + 3]! > 128) {
+          sx += x;
+          sy += y;
+          count += 1;
+        }
+      }
+    }
+    const nx = count > 0 ? sx / count / png.width : 0.5;
+    const ny = count > 0 ? sy / count / png.height : 0.5;
+    const dx = (nx - 0.5) * g.w;
+    const dy = (ny - 0.5) * g.h;
+    const a = (g.r * Math.PI) / 180;
+    return { x: g.x + g.w / 2 + dx * Math.cos(a) - dy * Math.sin(a), y: g.y + g.h / 2 + dx * Math.sin(a) + dy * Math.cos(a) };
+  };
+  /** 按顺序点击要点的字的笔画重心（offsets 用来故意点偏）。 */
   const clickGlyphs = async (page: Page, issued: ClickTextPuzzle, targets: ClickGlyphBox[], offsets: Array<[number, number]> = []): Promise<void> => {
     for (const [i, t] of targets.entries()) {
       const [dx, dy] = offsets[i] ?? [0, 0];
-      await humanClick(page, await canvasPoint(page, t.x + t.w / 2 + dx, t.y + t.h / 2 + dy, issued.width));
+      const glyph = issued.glyphs.find((g) => g.x === t.x && g.y === t.y && g.w === t.w && g.h === t.h && g.r === t.r);
+      const aim = glyph ? inkAim(glyph) : { x: t.x + t.w / 2, y: t.y + t.h / 2 };
+      await humanClick(page, await canvasPoint(page, aim.x + dx, aim.y + dy, issued.width));
       await sleep(140 + Math.random() * 220);
     }
   };

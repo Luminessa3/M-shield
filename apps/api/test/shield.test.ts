@@ -1188,10 +1188,13 @@ describe('防护盾', () => {
       const armedId2 = armedIdOf(armed2);
       const sealed2 = openPuzzle(armedId2, rt.puzzleKey);
       if (!sealed2 || sealed2.k !== 'hold') throw new Error('应为蓄力题');
-      const entry2 = holdNextEntry(sealed2.track, sealed2.iat + 20);
+      // 找进区的起点要比服务端按下时刻晚 200 毫秒：出题（这里指 armed 那一份）后不到 150 毫秒就松手，
+      // 引擎会判「题刚出就松手」。而指针在按下那一刻已经在区里时，holdNextEntry 会直接返回起点本身，
+      // 起点只晚 20 毫秒、再 +120 就落进 150 毫秒以内了——这是测试的时序余量问题，不是判定的问题。
+      const entry2 = holdNextEntry(sealed2.track, sealed2.iat + 200);
       const good = await ok.verify(armedId2, issue2.sealed.step, 'up', { at: entry2!.enter + 120, down: T + 400 }, new Date(entry2!.enter + 120));
-      assert.equal(good.result.success, false, '第一轮过了但不是整题通过');
-      assert.equal(good.result.next?.hold?.step, 2, '第一轮通过是「接着做」，不是失败');
+      assert.equal(good.result.success, false, `第一轮过了但不是整题通过：${JSON.stringify(good.result)}（进区 ${entry2!.enter - sealed2.iat} 毫秒后 + 120）`);
+      assert.equal(good.result.next?.hold?.step, 2, `第一轮通过是「接着做」，不是失败：${JSON.stringify(good.result)}（进区 ${entry2!.enter - sealed2.iat} 毫秒后 + 120，服务端按下 ${sealed2.iat - T}）`);
       assert.equal(good.result.next?.hold?.phase, 'ready');
       assert.equal(good.result.error, undefined);
     }
@@ -1223,12 +1226,17 @@ describe('防护盾', () => {
     assert.deepEqual([hold.hold?.step, hold.hold?.rounds, hold.hold?.phase], [1, 3, 'ready']);
     assert.equal(hold.hold?.track.zoneWidth, 48, '高亮区 48 像素宽');
     // 站长把蓄力题关掉之后：auto 和显式要它都回落到别的题型。
+    // 只改内存里的 rt 不够：站点缓存的 TTL 是 2 秒，前面 draw(400) 就要三秒多，
+    // 这里的 HTTP 请求很可能重新从库里读策略（又变回开着），测试就会偶发地拿到蓄力题。
+    // 所以走接口存一版真正关掉蓄力题的策略，结束时再存回来。
     rt.policy.challenge.allowHold = false;
+    await savePolicy({ challenge: { ...rt.policy.challenge, allowHold: false } });
     try {
       assert.equal(draw(40).hold, 0, '关掉之后 auto 不再出蓄力题');
       assert.notEqual(body<{ kind: string }>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'hold' })).kind, 'hold', '显式要它也不给（回落到滑块或点字）');
     } finally {
       rt.policy.challenge.allowHold = true;
+      await savePolicy({ challenge: { ...rt.policy.challenge, allowHold: true } });
     }
   });
 

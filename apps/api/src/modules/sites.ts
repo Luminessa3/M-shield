@@ -23,6 +23,8 @@ export interface SiteRow {
   deleted_at: Date | null;
   /** 被系统管理员暂停的时间。暂停期间防护盾把它当作「没有开启防护」。null 表示正常。 */
   paused_at: Date | null;
+  /** 攻击告警的接收邮箱。null 表示不发告警。 */
+  alert_email: string | null;
 }
 
 export interface SiteWithState extends SiteRow {
@@ -38,7 +40,7 @@ export function isSitePaused(site: Pick<SiteRow, 'paused_at'>): boolean {
 }
 
 const SITE_SELECT = `
-  SELECT s.id, s.account_id, s.name, s.slug, s.site_key, s.created_at, s.updated_at, s.deleted_at, s.paused_at,
+  SELECT s.id, s.account_id, s.name, s.slug, s.site_key, s.created_at, s.updated_at, s.deleted_at, s.paused_at, s.alert_email,
          ARRAY(SELECT h.hostname FROM site_hostnames h WHERE h.site_id = s.id ORDER BY h.hostname)::text[] AS hostnames,
          ps.active_version, ps.expires_at, ps.revert_to_version
   FROM sites s
@@ -117,9 +119,22 @@ export function toSiteDto(site: SiteWithState, origin: OriginDto | null, mode: S
     policyVersion: site.active_version,
     policyExpiresAt: site.expires_at ? site.expires_at.toISOString() : null,
     paused: site.paused_at != null,
+    alertEmail: site.alert_email,
     createdAt: site.created_at.toISOString(),
     updatedAt: site.updated_at.toISOString(),
   };
+}
+
+const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/** 告警邮箱规范化：去空格、空串当没填（null）、形状不对直接报错。 */
+export function normalizeAlertEmail(value: string | null | undefined): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  const email = value.trim();
+  if (!email) return null;
+  if (email.length > 254 || !EMAIL_SHAPE.test(email)) throw invalid('告警邮箱格式不对', { alertEmail: value });
+  return email;
 }
 
 function normalizeHostnames(hostnames: string[]): string[] {
@@ -212,6 +227,7 @@ export async function createSite(deps: CreateSiteDeps): Promise<CreateSiteResult
       updated_at: new Date(),
       deleted_at: null,
       paused_at: null,
+      alert_email: null,
       hostnames,
       active_version: 1,
       expires_at: null,
@@ -230,13 +246,21 @@ export async function updateSite(deps: { db: Db; accountId: string; userId: stri
   const name = deps.body.name?.trim();
   const hostnames = deps.body.hostnames ? normalizeHostnames(deps.body.hostnames) : undefined;
   const slug = deps.body.slug?.trim();
+  // undefined 表示不改；null 或空串表示关掉告警。
+  const alertEmail = normalizeAlertEmail(deps.body.alertEmail);
   if (hostnames && hostnames.length === 0) throw invalid('至少要填一个主机名');
   await db.transaction(async (tx) => {
     if (name && name !== site.name) await assertNameFree(tx, accountId, name, site.id);
     if (slug && slug !== site.slug) await assertSlugFree(tx, slug, site.id);
     if (hostnames) await replaceHostnames(tx, site.id, hostnames);
-    await tx.query('UPDATE sites SET name = COALESCE($2, name), slug = COALESCE($3, slug), updated_at = now() WHERE id = $1', [site.id, name ?? null, slug ?? null]);
-    await audit(tx, { accountId, userId, siteId: site.id, action: 'site.update', target: site.id, meta: { name, hostnames, slug } });
+    await tx.query('UPDATE sites SET name = COALESCE($2, name), slug = COALESCE($3, slug), alert_email = CASE WHEN $4::boolean THEN $5 ELSE alert_email END, updated_at = now() WHERE id = $1', [
+      site.id,
+      name ?? null,
+      slug ?? null,
+      alertEmail !== undefined,
+      alertEmail ?? null,
+    ]);
+    await audit(tx, { accountId, userId, siteId: site.id, action: 'site.update', target: site.id, meta: { name, hostnames, slug, alertEmail } });
   });
 }
 

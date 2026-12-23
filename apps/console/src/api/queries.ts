@@ -366,6 +366,19 @@ export function useUpdateSite(siteId: string) {
   });
 }
 
+/**
+ * 设置页的「告警接收邮箱」。它是站点上的一个字段（alertEmail，空串表示不发），
+ * 和改名、改主机名不是一个表单：单独一个请求，改邮箱不该顺手把别的表单也提交一遍。
+ * 协议包还没声明这个字段，所以 body 用宽松类型。
+ */
+export function useUpdateSiteAlertEmail(siteId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (alertEmail: string) => api.patch<SiteDto>(`/sites/${siteId}`, { alertEmail }),
+    onSuccess: () => invalidateSite(qc, siteId),
+  });
+}
+
 export function useDeleteSite() {
   const qc = useQueryClient();
   return useMutation({

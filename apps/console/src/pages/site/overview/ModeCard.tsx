@@ -28,9 +28,6 @@ function useTodos(site: SiteDto, underAttack: boolean | undefined): Todo[] {
       action: { label: '查看影响预览', to: sitePath(site.id, 'policy') },
     });
   }
-  if (site.origin?.requireSignature) {
-    todos.push({ level: 'warning', text: '还没确认源站会拒绝不带签名的请求。没装校验代码的话，攻击者可以绕过网关直连源站。', action: { label: '做一次绕过测试', to: sitePath(site.id, 'origin') } });
-  }
   if (site.policyExpiresAt) {
     todos.push({ level: 'warning', text: `当前是临时策略，${fmtExpiry(site.policyExpiresAt).text}。`, action: { label: '查看策略', to: sitePath(site.id, 'policy') } });
   }

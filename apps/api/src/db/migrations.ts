@@ -289,4 +289,13 @@ export const MIGRATIONS: readonly Migration[] = [
        `ALTER TABLE users ADD COLUMN avatar text`,
      ],
    },
+   {
+     id: '0006-alert-email',
+     name: '攻击告警的接收邮箱',
+     statements: [
+       // 每个站点一个收件地址，null 表示不发告警。放在站点上而不是策略版本里：
+       // 收件人是「这个站归谁管」的运维信息，不该跟着策略回退换来换去。
+       `ALTER TABLE sites ADD COLUMN alert_email text`,
+     ],
+   },
 ];

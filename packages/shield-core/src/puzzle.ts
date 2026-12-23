@@ -23,6 +23,11 @@ export interface ClickGlyphBox {
   w: number;
   h: number;
   r: number;
+  /**
+   * 笔画遮罩：把字迹缩成 32×32，一格一位（base64）。有它的时候，点不仅要落在字框里，还要落在笔画附近。
+   * 只封在服务端的答案里，不下发给客户端。老题目没有这个字段，退回「只看字框」。
+   */
+  ink?: string;
 }
 
 /** 题面坐标里的一个点：[x, y]。 */
@@ -97,11 +102,57 @@ export function pointInGlyph(px: number, py: number, g: ClickGlyphBox): boolean 
  * 点字题的判分：第 i 次点击必须落在第 i 个目标字的范围里。点数不对、顺序不对、位置不对都算不过。
  * 返回第一处不对的地方（给服务端记事件用）；全部正确返回 null。
  */
+const INK_GRID = 32;
+/** 允许点偏差几格（32 格里差 3 格，约字宽的十分之一，和原来的容差相当）。 */
+const INK_SLACK = 3;
+
+/** 点是不是落在字迹所在的那一片（字框里带墨迹遮罩时用）。 */
+export function pointNearInk(px: number, py: number, g: ClickGlyphBox, ink: Uint8Array): boolean {
+  const dx = px - (g.x + g.w / 2);
+  const dy = py - (g.y + g.h / 2);
+  const a = (-g.r * Math.PI) / 180;
+  const lx = dx * Math.cos(a) - dy * Math.sin(a);
+  const ly = dx * Math.sin(a) + dy * Math.cos(a);
+  const gx = Math.round(((lx + g.w / 2) / g.w) * (INK_GRID - 1));
+  const gy = Math.round(((ly + g.h / 2) / g.h) * (INK_GRID - 1));
+  // 字的笔画落在哪一片，就只认那一片（外扩 INK_SLACK 格）。点在字框的空角上就落到外面了。
+  let minX = INK_GRID;
+  let minY = INK_GRID;
+  let maxX = -1;
+  let maxY = -1;
+  for (let y = 0; y < INK_GRID; y += 1) {
+    for (let x = 0; x < INK_GRID; x += 1) {
+      const i = y * INK_GRID + x;
+      if ((ink[i >> 3]! & (1 << (i & 7))) === 0) continue;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+  }
+  if (maxX < 0) return true; // 遮罩是空的（不该发生）：退回只看字框，别把正常人挡住。
+  return gx >= minX - INK_SLACK && gx <= maxX + INK_SLACK && gy >= minY - INK_SLACK && gy <= maxY + INK_SLACK;
+}
+
+/** 把 base64 的遮罩还原成字节。格式不对时返回 null（这时退回只看字框，不至于把正常人挡住）。 */
+function decodeInk(mask: string): Uint8Array | null {
+  try {
+    const bin = typeof Buffer !== 'undefined' ? Buffer.from(mask, 'base64') : Uint8Array.from(atob(mask), (c) => c.charCodeAt(0));
+    return bin.length === (INK_GRID * INK_GRID) / 8 ? new Uint8Array(bin) : null;
+  } catch {
+    return null;
+  }
+}
+
 export function firstClickMiss(points: readonly ClickPoint[], targets: readonly ClickGlyphBox[]): { index: number; why: 'count' | 'outside' } | null {
   if (points.length !== targets.length) return { index: -1, why: 'count' };
   for (let i = 0; i < targets.length; i += 1) {
     const p = points[i];
-    if (!p || !pointInGlyph(p[0], p[1], targets[i]!)) return { index: i, why: 'outside' };
+    const target = targets[i]!;
+    if (!p || !pointInGlyph(p[0], p[1], target)) return { index: i, why: 'outside' };
+    // 有笔画遮罩时再严一层：点在字框的空角上不算。
+    const ink = target.ink ? decodeInk(target.ink) : null;
+    if (ink && !pointNearInk(p[0], p[1], target, ink)) return { index: i, why: 'outside' };
   }
   return null;
 }
