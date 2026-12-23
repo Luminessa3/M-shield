@@ -20,6 +20,8 @@ const AUTH_ERROR_TEXT: Record<string, string> = {
   RATE_LIMITED: '操作太频繁了，请过一会儿再试。',
   LOGIN_FAILED: '邮箱或密码不对。',
   ACCOUNT_DISABLED: '账号已被停用，请联系平台管理员。',
+  CAPTCHA_REQUIRED: '请先完成人机验证。',
+  CAPTCHA_INVALID: '人机验证没有通过，请重新验证。',
   WRONG_PASSWORD: '当前密码不对。',
   CONFIRM_MISMATCH: '输入的邮箱和当前登录的账号不一致。',
   FORBIDDEN: '没有权限执行这个操作。',

@@ -1,8 +1,8 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { FastifyPluginAsyncTypebox } from '@fastify/type-provider-typebox';
 import { Type } from '@sinclair/typebox';
-import { CLEARANCE_COOKIE, CaptchaChallengeBody, CaptchaVerifyBody, SiteKey, SiteverifyBody, type SiteverifyResult, ShieldStartBody, ShieldVerifyBody } from '@mshield/protocol';
-import { beginCaptcha, beginShield, siteverify, verifyCaptcha, verifyShield } from './engine';
+import { CLEARANCE_COOKIE, CaptchaChallengeBody, CaptchaVerifyBody, FlashRevealBody, SiteKey, SiteverifyBody, type SiteverifyResult, ShieldStartBody, ShieldVerifyBody } from '@mshield/protocol';
+import { beginCaptcha, beginShield, revealFlash, siteverify, verifyCaptcha, verifyShield } from './engine';
 import { pageHeaders, renderChallengePage, renderInfoPage, type PageConfig } from './page';
 import type { ShieldServices } from './services';
 import type { SiteRuntime } from './store';
@@ -178,6 +178,16 @@ export const publicApiRoutes: FastifyPluginAsyncTypebox = async (app) => {
     const out = await verifyCaptcha(svc.deps, rt, visitor, req.body);
     if (out.event) svc.recorder.record(rt.site.id, visitor, out.event);
     if (!out.result.success && (out.result.error === 'blocked' || out.result.error === 'rate-limited' || out.result.error === 'site-disabled')) return reply.code(out.result.error === 'blocked' ? 403 : 429).send(out.result);
+    return out.result;
+  });
+
+  // 闪现题「再看一次」：不是交卷，只把「又看了一次提示」记在服务端。两种入口（组件、防护盾）共用这一个动作。
+  app.post('/shield/api/v1/captcha/reveal', { schema: { body: FlashRevealBody } }, async (req, reply) => {
+    const rt = await loadSite(svc, req.body.sitekey);
+    if (!rt) return reply.code(404).send({ error: { code: 'SITE_NOT_FOUND', message: '站点不存在' } });
+    if (rejectPausedSite(reply, rt, 'captcha')) return reply;
+    const visitor = visitorOf(svc, req);
+    const out = await revealFlash(svc.deps, rt, visitor, req.body);
     return out.result;
   });
 

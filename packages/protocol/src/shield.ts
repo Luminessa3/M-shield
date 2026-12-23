@@ -160,7 +160,63 @@ export const HoldEventSchema = Type.Object(
 );
 export type HoldEvent = Static<typeof HoldEventSchema>;
 
-export const CaptchaKindSchema = Type.Union([Type.Literal('slider'), Type.Literal('click-text'), Type.Literal('hold')]);
+/**
+ * 接力题（S6）的一步。玩法是「四个变形字点一个」，答对才由服务端下发下一步；
+ * 判分复用点字题那一套（坐标 + 笔画遮罩 + 点击轨迹），只是每步只剩一个目标字。
+ * 整条链只有一个截止时刻（deadline），客户端照它显示倒计时。
+ */
+export const ChainPuzzleSchema = Type.Object(
+  {
+    /** 这一条链的编号，三步都一样。 */
+    roundId: Type.String({ minLength: 4, maxLength: 64 }),
+    /** 第几步（从 1 开始）和一共几步。 */
+    step: Type.Integer({ minimum: 1 }),
+    steps: Type.Integer({ minimum: 1 }),
+    /** 整条链的截止时刻（服务端毫秒）。到点还没交完就换一条新链，不算失败。 */
+    deadline: Type.Integer(),
+    /** 出题时刻（服务端毫秒）。客户端据此估计时差，只影响画面上的倒计时。 */
+    serverNow: Type.Integer(),
+    /** 这一步要点的那个字。就一个，和点字题的 prompt 同一种写法。 */
+    prompt: Type.Array(Type.String({ minLength: 1, maxLength: 8 }), { minItems: 1, maxItems: 1 }),
+    width: Type.Integer({ minimum: 1 }),
+    height: Type.Integer({ minimum: 1 }),
+    background: Type.Object({ url: Type.String(), w: Type.Integer({ minimum: 1 }), h: Type.Integer({ minimum: 1 }) }, { additionalProperties: false }),
+    /** 这一步题面上的四个字（一个目标 + 三个干扰，顺序打乱）。 */
+    glyphs: Type.Array(ClickGlyphSchema, { minItems: 4, maxItems: 4 }),
+  },
+  { additionalProperties: false },
+);
+export type ChainPuzzle = Static<typeof ChainPuzzleSchema>;
+
+/**
+ * 闪现题（S4）：题面上六个变形字，「按顺序点这三个字」的提示只显示 hintMs（0.7 秒）就消失，
+ * 凭记忆点完。可以「再看一次」，次数由服务端记（revealsMax）；每次重看都不延长 deadline：
+ * 截止时刻 = 出题时刻 + hintMs + 4 秒，交卷到达晚于它直接拒。
+ * 提示文字本身由客户端在 hintMs 之后从 DOM 里移除，所以「不显示提示时」界面上没有答案。
+ */
+export const FlashPuzzleSchema = Type.Object(
+  {
+    /** 这一道题的编号，「再看一次」前后不变（重看不会重新出题）。 */
+    roundId: Type.String({ minLength: 4, maxLength: 64 }),
+    width: Type.Integer({ minimum: 1 }),
+    height: Type.Integer({ minimum: 1 }),
+    background: Type.Object({ url: Type.String(), w: Type.Integer({ minimum: 1 }), h: Type.Integer({ minimum: 1 }) }, { additionalProperties: false }),
+    glyphs: Type.Array(ClickGlyphSchema, { minItems: 6, maxItems: 6 }),
+    /** 要按顺序点的三个字。只在提示显示的那 0.7 秒里出现在界面上。 */
+    prompt: Type.Array(Type.String({ minLength: 1, maxLength: 8 }), { minItems: 2, maxItems: 3 }),
+    /** 提示显示多久（毫秒）。 */
+    hintMs: Type.Integer({ minimum: 1 }),
+    /** 交卷截止时刻（服务端毫秒）。 */
+    deadline: Type.Integer(),
+    serverNow: Type.Integer(),
+    /** 「再看一次」最多几次。 */
+    revealsMax: Type.Integer({ minimum: 0 }),
+  },
+  { additionalProperties: false },
+);
+export type FlashPuzzle = Static<typeof FlashPuzzleSchema>;
+
+export const CaptchaKindSchema = Type.Union([Type.Literal('slider'), Type.Literal('click-text'), Type.Literal('hold'), Type.Literal('chain'), Type.Literal('flash')]);
 export type CaptchaKind = Static<typeof CaptchaKindSchema>;
 
 export const ChallengeKindParam = Type.Union([Type.Literal('auto'), CaptchaKindSchema]);
@@ -174,6 +230,8 @@ export const CaptchaChallengeSchema = Type.Object(
     slider: Type.Optional(SliderPuzzleSchema),
     clickText: Type.Optional(ClickTextPuzzleSchema),
     hold: Type.Optional(HoldPuzzleSchema),
+    chain: Type.Optional(ChainPuzzleSchema),
+    flash: Type.Optional(FlashPuzzleSchema),
   },
   { additionalProperties: false },
 );
@@ -183,7 +241,7 @@ export type CaptchaChallenge = Static<typeof CaptchaChallengeSchema>;
 export const CaptchaChallengeBody = Type.Object(
   {
     sitekey: SiteKey,
-    /** auto：按站点策略；也可以指定 slider、click-text 或 hold。 */
+    /** auto：按站点策略；也可以指定 slider、click-text、hold、chain 或 flash。 */
     kind: Type.Optional(ChallengeKindParam),
     env: Type.Optional(Type.Unknown()),
   },
@@ -210,6 +268,11 @@ export const CaptchaVerifyBody = Type.Object(
     keyboard: Type.Optional(Type.Boolean()),
     /** 蓄力题：这一次上报的是按下还是松开，以及客户端对时估计（只做一致性核对）。 */
     hold: Type.Optional(HoldEventSchema),
+    /**
+     * 接力题：这一步是第几步。服务端要求它和封在 challengeId 里的序号一致，
+     * 对不上就是「还没轮到的步骤提前到达」或者步骤乱序，整条链作废。
+     */
+    step: Type.Optional(Type.Integer({ minimum: 1 })),
   },
   { additionalProperties: false },
 );
@@ -219,6 +282,8 @@ export const CaptchaErrorCodeSchema = Type.Union([
   Type.Literal('expired'),
   Type.Literal('wrong-answer'),
   Type.Literal('unhuman'),
+  /** 限时题（闪现）交卷太晚：提示消失之后超过 4 秒才送来。和「答错」「不像人」分开，界面能说清楚。 */
+  Type.Literal('too-slow'),
   Type.Literal('rate-limited'),
   Type.Literal('blocked'),
   Type.Literal('site-disabled'),
@@ -246,6 +311,37 @@ export const CaptchaVerifyResultSchema = Type.Object(
   { additionalProperties: false },
 );
 export type CaptchaVerifyResult = Static<typeof CaptchaVerifyResultSchema>;
+
+/**
+ * 闪现题「再看一次」：一个单独的接口动作，不是交卷。
+ * 每题最多几次由服务端记（名额存在数据库里、跟着题目一起过期），每次看都算一次；
+ * seq 从 1 开始逐个递增，重复提交同一个 seq 不会再消耗名额。
+ */
+export const FlashRevealBody = Type.Object(
+  {
+    sitekey: SiteKey,
+    challengeId: Type.String({ minLength: 8, maxLength: 4096 }),
+    /** 第几次重看，从 1 开始。 */
+    seq: Type.Integer({ minimum: 1, maximum: 8 }),
+    env: Type.Optional(Type.Unknown()),
+    behavior: Type.Optional(Type.Unknown()),
+  },
+  { additionalProperties: false },
+);
+
+export const FlashRevealResultSchema = Type.Object(
+  {
+    /** 还剩几次可以重看。 */
+    revealsLeft: Type.Optional(Type.Integer({ minimum: 0 })),
+    revealsMax: Type.Optional(Type.Integer({ minimum: 0 })),
+    /** 交卷截止时刻（服务端毫秒）。重看不延长它。 */
+    deadline: Type.Optional(Type.Integer()),
+    error: Type.Optional(CaptchaErrorCodeSchema),
+    retryAfterSec: Type.Optional(Type.Integer({ minimum: 0 })),
+  },
+  { additionalProperties: false },
+);
+export type FlashRevealResult = Static<typeof FlashRevealResultSchema>;
 
 /**
  * 网站后端校验凭证：调这个接口。也可以不调，拿站点密钥离线校验 JWT（HS256）。
@@ -336,6 +432,8 @@ export const ShieldVerifyBody = Type.Object(
     keyboard: Type.Optional(Type.Boolean()),
     /** 蓄力题：这一次上报的是按下还是松开，以及客户端对时估计（只做一致性核对）。 */
     hold: Type.Optional(HoldEventSchema),
+    /** 接力题：这一步是第几步（要和封在 challengeId 里的序号一致）。 */
+    step: Type.Optional(Type.Integer({ minimum: 1 })),
     env: Type.Optional(Type.Unknown()),
     behavior: Type.Optional(Type.Unknown()),
   },

@@ -55,10 +55,12 @@ function ThresholdBar({ t }: { t: PolicyDocument['thresholds'] }) {
 }
 
 const INTERACTIVE_TYPES: { value: PolicyDocument['challenge']['interactiveType']; label: string; stage?: string }[] = [
-  { value: 'auto', label: '自动（滑块、点字、蓄力随机）' },
+  { value: 'auto', label: '自动（滑块、点字、蓄力、接力、闪现随机）' },
   { value: 'slider', label: '滑块拼图' },
   { value: 'click-text', label: '点字' },
   { value: 'hold', label: '按住松手（蓄力）' },
+  { value: 'chain', label: '三步接力（每步一个字）' },
+  { value: 'flash', label: '闪现（提示只显示 0.7 秒）' },
 ];
 
 /**

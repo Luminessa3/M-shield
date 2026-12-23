@@ -209,15 +209,25 @@ export const PolicyDocument = Type.Object(
     challenge: Type.Object(
       {
         /**
-         * auto：按下面的 allowHold 和默认比例出题（滑块 40%、点字 40%、蓄力 20%）；
+         * auto：按下面的开关和默认比例出题（滑块 30%、点字 30%、蓄力 20%、接力 10%、闪现 10%）；
          * 也可以指定只用某一种。
          */
-        interactiveType: Type.Union([Type.Literal('auto'), Type.Literal('slider'), Type.Literal('click-text'), Type.Literal('hold')], { default: 'auto' }),
+        interactiveType: Type.Union([Type.Literal('auto'), Type.Literal('slider'), Type.Literal('click-text'), Type.Literal('hold'), Type.Literal('chain'), Type.Literal('flash')], { default: 'auto' }),
         /**
          * auto 时是否把蓄力题（按住、指针进入高亮区时松手）算进去。默认开。
          * 关掉它等于只用滑块和点字：蓄力题对慢网络更敏感，站长想先观察时可以先关。
          */
         allowHold: Type.Boolean({ default: true }),
+        /**
+         * auto 时是否把接力题（三步链式点字，每步服务端解锁）算进去。默认开。
+         * 它对无障碍的风险最低（和点字一样），但对慢网络的多轮往返更敏感，可以先关。
+         */
+        allowChain: Type.Boolean({ default: true }),
+        /**
+         * auto 时是否把闪现题（提示只显示 0.7 秒）算进去。默认开。
+         * 它要凭记忆，读屏用户和记性不好的老人做不了，可以把比例让给点字。
+         */
+        allowFlash: Type.Boolean({ default: true }),
         /** 同一个访客最多验证几次。用尽后拒绝，避免死循环。 */
         maxAttempts: Type.Integer({ minimum: 1, maximum: 10, default: 3 }),
         /** 连错到上限之后，这个访客多少分钟内不能再验证。0 表示只到当前计数窗结束。 */
@@ -253,6 +263,8 @@ export function defaultPolicyDocument(mode: SiteMode = 'observe'): PolicyDocumen
     challenge: {
       interactiveType: 'auto',
       allowHold: true,
+      allowChain: true,
+      allowFlash: true,
       maxAttempts: 3,
       failBlockMinutes: 10,
       appearance: { title: '正在验证您的访问', description: '为了保护网站安全，请稍等片刻，完成验证后自动进入。', brandColor: '#3b6cf6' },

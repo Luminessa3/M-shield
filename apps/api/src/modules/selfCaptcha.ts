@@ -3,25 +3,18 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { visitorOf } from '../shield/api';
 
 /**
- * 控制台自己保护自己：同一个「访客 + 邮箱」连续登录失败若干次之后，登录必须再过一次人机验证。
+ * 控制台自己保护自己：配置了 MESHIELD_SELF_CAPTCHA_SITEKEY 时，登录和注册都必须先过我们自己的人机验证组件。
  *
- * 只在配置了 MESHIELD_SELF_CAPTCHA_SITEKEY 时启用（值是控制台域名的那个站点的 siteKey，在控制台里建站即可）。
- * 为什么要「失败几次才要」而不是每次都要：验证服务和控制台是同一个进程，每次都要的话，验证服务自己出毛病就把人锁在门外了；
- * 失败几次之后才要，正常登录不受影响，暴力猜测的代价却被抬高。
+ * siteKey 是控制台域名的那个站点的 siteKey，在控制台里建站即可。没配置时完全不要求（本地开发和自家测试用）。
  *
- * 计数器放在内存里：单实例部署（现在的平台）够用；多实例时每个实例各算各的，只会让门槛更宽，不会误伤。
- * 状态全部带过期时间，进程长期运行也不会越积越多。
+ * 为什么必须 fail-open：验证服务和被保护的是同一个进程、同一个站点。配置写错（siteKey 抄错、站点被删掉）
+ * 就把所有人——包括管理员——锁在门外，谁也没法进去把配置改回来。所以「没配置」和「站点记录不存在」一律放行
+ * （后者记一条错误日志，运维要看得到）；只有真的验过而且不通过（假凭证、过期、重放）才拒绝。
  */
 
-const FAIL_WINDOW_MS = 15 * 60_000;
 const TOKEN_KEEP_MS = 10 * 60_000;
 
-interface FailState {
-  count: number;
-  firstAt: number;
-}
-
-const failures = new Map<string, FailState>();
+/** 用过的凭证（防止同一个凭证被用第二次）。带过期时间，进程长期运行也不会越积越多。 */
 const usedTokens = new Map<string, number>();
 
 /** 配置了 siteKey 才算启用。 */
@@ -33,45 +26,13 @@ export function selfCaptchaSiteKey(): string {
   return (process.env.MESHIELD_SELF_CAPTCHA_SITEKEY ?? '').trim();
 }
 
-/** 失败几次之后要验证。默认 3。 */
-export function selfCaptchaThreshold(): number {
-  const n = Number(process.env.MESHIELD_SELF_CAPTCHA_THRESHOLD ?? 3);
-  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 3;
-}
-
 /** 组件脚本和接口都在控制台自己的域名下，用相对地址，换域名不用改配置。 */
 export function selfCaptchaScript(): string {
   return '/shield/cdn/stable/captcha.js';
 }
 
 function prune(now: number): void {
-  for (const [key, state] of failures) if (now - state.firstAt > FAIL_WINDOW_MS) failures.delete(key);
   for (const [jti, exp] of usedTokens) if (exp < now) usedTokens.delete(jti);
-}
-
-/** 这次登录是不是要过人机验证了。 */
-export function loginNeedsCaptcha(email: string, ip: string | null, now = Date.now()): boolean {
-  if (!selfCaptchaEnabled()) return false;
-  prune(now);
-  const state = failures.get(`${ip ?? 'unknown'}|${email.trim().toLowerCase()}`);
-  return Boolean(state && state.count >= selfCaptchaThreshold());
-}
-
-/** 记一次登录失败。返回记完之后是不是就到了要验证的程度。 */
-export function noteLoginFailure(email: string, ip: string | null, now = Date.now()): boolean {
-  if (!selfCaptchaEnabled()) return false;
-  prune(now);
-  const key = `${ip ?? 'unknown'}|${email.trim().toLowerCase()}`;
-  const state = failures.get(key);
-  if (!state || now - state.firstAt > FAIL_WINDOW_MS) failures.set(key, { count: 1, firstAt: now });
-  else state.count += 1;
-  const count = failures.get(key)?.count ?? 1;
-  return count >= selfCaptchaThreshold();
-}
-
-/** 登录成功：之前的失败清零。 */
-export function clearLoginFailures(email: string, ip: string | null): void {
-  failures.delete(`${ip ?? 'unknown'}|${email.trim().toLowerCase()}`);
 }
 
 export type SelfCaptchaResult = { ok: true } | { ok: false; reason: 'not-configured' | 'missing' | 'invalid' | 'expired' | 'replay' | 'site-missing' };
@@ -82,9 +43,11 @@ export type SelfCaptchaResult = { ok: true } | { ok: false; reason: 'not-configu
  */
 export async function verifySelfCaptcha(app: FastifyInstance, req: FastifyRequest, token: string | undefined): Promise<SelfCaptchaResult> {
   if (!selfCaptchaEnabled()) return { ok: false, reason: 'not-configured' };
-  if (!token || token.length < 20) return { ok: false, reason: 'missing' };
+  // 先查站点再查有没有带凭证：站点不存在时，不管访客带没带凭证都要走 fail-open（见 selfCaptchaGate），
+  // 顺序反了的话「没带凭证」会先被判成 CAPTCHA_REQUIRED，配置写错时照样把人锁在门外。
   const rt = await app.shield.store.bySiteKey(selfCaptchaSiteKey());
   if (!rt) return { ok: false, reason: 'site-missing' };
+  if (!token || token.length < 20) return { ok: false, reason: 'missing' };
   const visitor = visitorOf(app.shield, req);
   const verified = verifyToken({ token, secret: rt.secret, type: 'captcha', siteKey: rt.site.site_key, ipPrefix: visitor.prefix, uaHash: visitor.uaHash });
   if (!verified.ok) return { ok: false, reason: verified.reason === 'expired' ? 'expired' : 'invalid' };
@@ -94,4 +57,33 @@ export async function verifySelfCaptcha(app: FastifyInstance, req: FastifyReques
   if (usedTokens.has(jti)) return { ok: false, reason: 'replay' };
   usedTokens.set(jti, Math.min(verified.claims.exp * 1000, now + TOKEN_KEEP_MS));
   return { ok: true };
+}
+
+/** 门槛的结论：过了就继续，没过就是回给客户端的 403（错误码 + 中文说明）。 */
+export type SelfCaptchaGate = { ok: true } | { ok: false; code: 'CAPTCHA_REQUIRED' | 'CAPTCHA_INVALID'; message: string };
+
+/**
+ * 登录和注册共用的门槛：配置了组件就必须带一个有效的凭证，fail-open 的两种情况见文件开头。
+ * 调用方只要 `if (!gate.ok) throw new AppError(403, gate.code, gate.message)`。
+ */
+export async function selfCaptchaGate(app: FastifyInstance, req: FastifyRequest, token: string | undefined): Promise<SelfCaptchaGate> {
+  const checked = await verifySelfCaptcha(app, req, token);
+  if (checked.ok) return { ok: true };
+  if (checked.reason === 'not-configured') return { ok: true };
+  if (checked.reason === 'site-missing') {
+    // 站点记录不存在通常是运维事故（siteKey 配错、站点被删）：记错误日志但放行，别把人锁在门外。
+    req.log.error({ sitekey: selfCaptchaSiteKey() }, 'self captcha site not found, allowing login/register (fail-open)');
+    return { ok: true };
+  }
+  if (checked.reason === 'missing') return { ok: false, code: 'CAPTCHA_REQUIRED', message: '请先完成人机验证' };
+  return {
+    ok: false,
+    code: 'CAPTCHA_INVALID',
+    message:
+      checked.reason === 'expired'
+        ? '人机验证过期了，请重新验证'
+        : checked.reason === 'replay'
+          ? '这个验证结果用过了，请重新验证'
+          : '人机验证没有通过，请重试',
+  };
 }

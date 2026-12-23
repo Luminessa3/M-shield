@@ -106,7 +106,7 @@ export function useSession() {
 export function useLogin() {
   const qc = useQueryClient();
   return useMutation({
-    // captcha：登录失败几次之后，服务端会要求过人机验证（控制台保护自己），这里带上组件给的凭证。
+    // captcha：控制台配置了人机验证时，登录要一直带着组件给的凭证（控制台保护自己）。
     mutationFn: (input: { email: string; password: string; captcha?: string }) => api.post<SessionDto>('/auth/login', input),
     onSuccess: (session) => {
       qc.clear();
@@ -157,7 +157,8 @@ export function useForgotPassword() {
 export function useRegister() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (body: RegisterBody) => api.post<SessionDto>('/auth/register', body),
+    // captcha：控制台配置了人机验证时，注册也必须带着组件给的凭证（RegisterBody 里还没加这个字段，先按可选字段传）。
+    mutationFn: (body: RegisterBody & { captcha?: string }) => api.post<SessionDto>('/auth/register', body),
     onSuccess: (session) => {
       qc.clear();
       qc.setQueryData(['session'], session);

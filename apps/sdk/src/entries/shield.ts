@@ -1,10 +1,10 @@
 import type { CaptchaChallenge } from '@mshield/protocol';
 import { CLEARANCE_COOKIE, RETURN_TOKEN_PARAM } from '@mshield/protocol/constants';
-import { apiBaseFromScript } from '../common/api';
+import { askReveal, apiBaseFromScript } from '../common/api';
 import { BehaviorTracker } from '../common/behavior';
 import { h, injectStyles } from '../common/dom';
 import { runShieldFlow, type FlowHandlers, type FlowResult } from '../common/flow';
-import { renderClickText, renderHold, renderSlider } from '../common/puzzle';
+import { renderChain, renderClickText, renderFlash, renderHold, renderSlider } from '../common/puzzle';
 import { noteReload } from '../common/reload';
 import type { MShieldSdk } from '../global';
 
@@ -156,6 +156,8 @@ function makeHandlers(opts: Options, tracker: BehaviorTracker, title: string): F
       const origin = new URL(opts.api, location.href).origin;
       if (challenge.kind === 'slider' && challenge.slider) return renderSlider(inner, challenge.slider, origin);
       if (challenge.kind === 'click-text' && challenge.clickText) return renderClickText(inner, challenge.clickText, origin);
+      if (challenge.kind === 'chain' && challenge.chain) return renderChain(inner, challenge.chain, origin);
+      if (challenge.kind === 'flash' && challenge.flash) return renderFlash(inner, challenge.flash, origin, { reveal: (seq) => askReveal({ api: opts.api, sitekey: opts.sitekey, challengeId: challenge.challengeId, seq, behavior: tracker.report() }) });
       if (challenge.kind === 'hold' && challenge.hold) return renderHold(inner, challenge.hold, { latencyMs });
       throw new Error('题目类型不支持。');
     },

@@ -91,6 +91,16 @@ export async function cleanupChallenges(db: Db, now = new Date()): Promise<numbe
 }
 
 /**
+ * 这些一次性标记里，哪些已经用过了。
+ * 给「再看一次」数名额用：名额就是若干个一次性标记，占用时走 consumeChallenge（并发安全），数的时候一次查回来。
+ */
+export async function usedChallenges(db: Queryable, ids: string[]): Promise<Set<string>> {
+  if (ids.length === 0) return new Set();
+  const { rows } = await db.query<{ id: string }>('SELECT id FROM used_challenges WHERE id = ANY($1::text[])', [ids.map((id) => id.slice(0, 200))]);
+  return new Set(rows.map((row) => row.id));
+}
+
+/**
  * 把一个挑战编号记为「已用」。返回 false 表示它之前已经用过，也就是重放。
  * 工作量证明的解、交互题的答案都只能提交一次，靠它来保证。
  */

@@ -11,5 +11,7 @@ export * from './trail';
 export * from './clicktrail';
 export * from './puzzle';
 export * from './hold';
+export * from './chain';
+export * from './flash';
 export * from './decide';
 export * from './rules';

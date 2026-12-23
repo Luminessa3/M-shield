@@ -6,6 +6,7 @@ import { RouteError } from './components/Page';
 import { LoginPage } from './pages/LoginPage';
 import { RegisterPage } from './pages/RegisterPage';
 import { ForgotPasswordPage } from './pages/ForgotPasswordPage';
+import { HelpPage, PrivacyPage } from './pages/DocPages';
 import { OverviewPage } from './pages/OverviewPage';
 import { NewSitePage, SitesPage } from './pages/SitesPage';
 import { IpLookupPage } from './pages/IpLookupPage';
@@ -27,6 +28,8 @@ import { SiteTabPage } from './pages/site/SiteTabPage';
  * /login                     登录
  * /register                  注册（要不要邀请码、邮箱验证码由 /auth/settings 决定）
  * /forgot-password           找回密码
+ * /privacy                   隐私说明（人机验证组件右下角「隐私」的落地页，不要求登录）
+ * /help                      帮助（同上，组件右下角「帮助」）
  * /                          总览
  * /sites                     站点列表
  * /sites/new                 新建站点向导（要排在 :siteId 前面，靠静态段优先匹配）
@@ -52,6 +55,8 @@ export const router = createBrowserRouter([
       { path: '/login', element: <LoginPage /> },
       { path: '/register', element: <RegisterPage /> },
       { path: '/forgot-password', element: <ForgotPasswordPage /> },
+      { path: '/privacy', element: <PrivacyPage /> },
+      { path: '/help', element: <HelpPage /> },
     ],
   },
   {

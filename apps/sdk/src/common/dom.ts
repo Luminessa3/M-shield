@@ -16,6 +16,28 @@ export function h<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Record<s
   return el;
 }
 
+/**
+ * 内联 SVG 图标。markup 是写死的常量，里面没有任何来自页面或服务端的数据（没有插值），
+ * 所以拼进 DOM 不引入 XSS 面。用 <template> 解析能保证元素落在 SVG 命名空间里，直接 innerHTML 到 div 则不行。
+ */
+export function svgIcon(markup: string): SVGElement {
+  const template = document.createElement('template');
+  template.innerHTML = markup.trim();
+  const el = template.content.firstElementChild;
+  if (!(el instanceof SVGElement)) throw new Error('不是一段 SVG');
+  return el;
+}
+
+/**
+ * 引本脚本的那个 <script>。脚本执行期间问 document.currentScript；页面稍后自己调 render() 时它已经是 null，
+ * 这时按地址找页面上引本脚本的标签。都找不到就是 null。
+ */
+export function scriptTag(): HTMLScriptElement | null {
+  const current = document.currentScript as HTMLScriptElement | null;
+  if (current?.src) return current;
+  return document.querySelector<HTMLScriptElement>('script[src*="/shield/cdn/"]');
+}
+
 let styleInjected = false;
 
 /** 把组件样式放进页面一次。 */
@@ -46,8 +68,18 @@ export const CSS = `
 .ms-captcha.is-done .ms-captcha-box{border-color:#16a34a;background:#16a34a}
 .ms-captcha-text{flex:1;font-size:15px}
 .ms-captcha-sub{font-size:12px;color:#767676;margin-top:2px}
-.ms-captcha-logo{font-size:11px;color:#9a9a9a;text-align:right;line-height:1.3;flex:none}
-.ms-captcha-logo b{display:block;font-size:12px;color:#555}
+.ms-captcha-logo{flex:none;display:grid;justify-items:end;gap:2px;line-height:1.3;text-align:right}
+/* 宿主页面常有 a{color:#06c;text-decoration:underline} 这类全局样式，链接逐个还原成组件自己的样子。 */
+.ms-captcha-logo a{all:unset;display:inline-block;cursor:pointer;color:#555;font:600 12px/1.3 inherit;font-family:inherit;letter-spacing:normal;white-space:nowrap;background:none;border:0;text-decoration:none;box-shadow:none;float:none;position:static;opacity:1;visibility:visible}
+.ms-captcha-logo a:hover{color:${BRAND};text-decoration:underline}
+.ms-captcha-logo a:focus-visible{outline:2px solid ${BRAND};outline-offset:2px;border-radius:3px}
+.ms-captcha-logo a.ms-captcha-brand{display:inline-flex;align-items:center;gap:6px}
+.ms-captcha-mark{display:block;width:24px;height:24px;flex:none}
+.ms-captcha-logo b{display:block;font-size:12px;color:#555;line-height:1.2}
+.ms-captcha-links{font-size:11px;color:#9a9a9a;white-space:nowrap;line-height:1.3}
+.ms-captcha-links a{color:#9a9a9a;font-size:11px;font-weight:400}
+/* 窄屏（手机上组件只有 300 出头）：缩写间距、缩小品牌字，别让右边这块把文字挤到换行错位。 */
+@media (max-width:420px){.ms-captcha-row{gap:10px;padding:0 12px}.ms-captcha-logo{gap:1px}.ms-captcha-logo a{font-size:11px}.ms-captcha-logo b{font-size:11px}.ms-captcha-links a{font-size:10px}}
 .ms-check{width:14px;height:8px;border-left:3px solid #fff;border-bottom:3px solid #fff;transform:rotate(-45deg) translate(1px,-1px)}
 .ms-spin{width:18px;height:18px;border-radius:50%;border:2px solid #e57373;border-top-color:transparent;animation:ms-spin .8s linear infinite}
 @keyframes ms-spin{to{transform:rotate(360deg)}}
@@ -81,6 +113,8 @@ export const CSS = `
 .ms-click-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:24px}
 .ms-click-foot .ms-hint{flex:1;margin-top:4px;text-align:left}
 .ms-click-foot button:disabled{opacity:.45;cursor:default}
+/* 「再看一次」：底栏里一个小小的带框按钮，和「撤销」那种纯文字按钮分开，访客一眼能看见。 */
+.ms-click-foot .ms-reveal{padding:2px 8px;border:1px solid #d9d9d9;border-radius:6px;background:#fff;color:${BRAND};font-size:12px;white-space:nowrap}
 .ms-overlay{position:fixed;inset:0;z-index:2147483646;background:rgba(10,12,16,.55);display:flex;align-items:center;justify-content:center;padding:16px}
 .ms-overlay-card{width:100%;max-width:400px;background:#fff;color:#1a1d23;border-radius:16px;padding:24px 20px 16px;box-shadow:0 20px 50px rgba(0,0,0,.3);font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Segoe UI",Roboto,sans-serif}
 .ms-overlay-card h2{font-size:18px;margin:0 0 6px}

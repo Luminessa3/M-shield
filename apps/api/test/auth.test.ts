@@ -660,10 +660,12 @@ describe('EmailThing 发信适配器', () => {
   });
 });
 
-describe('控制台保护自己：登录失败几次之后要过人机验证', () => {
+describe('控制台保护自己：配置了人机验证就一直要求（fail-open 防锁死）', () => {
   let ctx: TestContext;
   before(async () => {
-    ctx = await createTestContext({ email: TEST_EMAIL });
+    // 不配邮件服务：注册只凭邀请码，几个用例不用为「注册要邮箱验证码」再铺一遍流程。
+    ctx = await createTestContext();
+    await setPlatformSettings(ctx, { registrationOpen: true, inviteRequired: false });
   });
   after(async () => {
     await ctx.close();
@@ -675,68 +677,116 @@ describe('控制台保护自己：登录失败几次之后要过人机验证', (
     webglRenderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)', uaData: { platform: 'Windows', mobile: false }, worker: true, cookieEnabled: true,
   };
   const KEYBOARD_BEHAVIOR = { mouse: 0, key: 5, touch: 0, scroll: 0, durationMs: 1500, visible: true, regular: false };
-  /** 失败计数按「访客 IP + 邮箱」记，所以这里所有请求都用同一个 IP（anon 默认每次换 IP）。 */
-  const IP = '203.0.113.240';
+  /** 凭证绑定「访客网段 + 浏览器」，所以解题和登录/注册要用同一个 IP（anon 默认每次换 IP）。 */
+  const LOGIN_IP = '203.0.113.240';
+  const REGISTER_IP = '203.0.113.232';
+  const FAIL_OPEN_IP = '203.0.113.233';
 
   /** 解一道滑块题拿一个真的表单凭证。测试里知道答案，用键盘方式完成（不用造鼠标轨迹）。 */
-  async function solveCaptcha(siteKey: string): Promise<string> {
-    const issued = body<{ challengeId: string }>(await anon(ctx, 'POST', '/shield/api/v1/captcha/challenge', { sitekey: siteKey, kind: 'slider', env: ENV }, IP));
+  async function solveCaptcha(siteKey: string, ip: string): Promise<string> {
+    const issued = body<{ challengeId: string }>(await anon(ctx, 'POST', '/shield/api/v1/captcha/challenge', { sitekey: siteKey, kind: 'slider', env: ENV }, ip));
     // 出题后 150 毫秒内就交卷会被当成「没有渲染直接答」直接拒（S7 的到达过早检查）。等一会儿再交。
     await new Promise((r) => setTimeout(r, 220));
     const rt = await ctx.app.shield.store.bySiteKey(siteKey);
     const sealed = openPuzzle(issued.challengeId, rt!.puzzleKey);
     if (!sealed || sealed.k !== 'slider') throw new Error('应为滑块题');
     const verified = body<{ success: boolean; token?: string }>(
-      await anon(ctx, 'POST', '/shield/api/v1/captcha/verify', { sitekey: siteKey, challengeId: issued.challengeId, answer: sealed.x, keyboard: true, env: ENV, behavior: KEYBOARD_BEHAVIOR }, IP),
+      await anon(ctx, 'POST', '/shield/api/v1/captcha/verify', { sitekey: siteKey, challengeId: issued.challengeId, answer: sealed.x, keyboard: true, env: ENV, behavior: KEYBOARD_BEHAVIOR }, ip),
     );
     if (!verified.success || !verified.token) throw new Error(`没有拿到凭证：${JSON.stringify(verified)}`);
     return verified.token;
   }
 
-  it('失败到门槛后才要验证；凭证按站点密钥验签、只能用一次；登录成功后失败计数清零', async () => {
+  it('登录：一开始就要验证；没带凭证 403 CAPTCHA_REQUIRED、假凭证 403 CAPTCHA_INVALID；真凭证能登录而且只能用一次', async () => {
     const site = await createSite(ctx, ctx.a, { name: '控制台自身', slug: 'self-captcha', hostnames: ['console.test'] });
     const siteKey = site.site.siteKey;
     process.env.MESHIELD_SELF_CAPTCHA_SITEKEY = siteKey;
     try {
-      const login = (payload: Record<string, unknown>) => anon(ctx, 'POST', '/api/v1/auth/login', payload, IP);
-      // 前两次：普通的「邮箱或密码不对」。
-      for (let i = 0; i < 2; i += 1) {
-        const res = await login({ email: ctx.a.email, password: 'wrong-password' });
-        assert.equal(res.statusCode, 401);
-        assert.equal(errorCode(res), 'LOGIN_FAILED');
-      }
-      // 第三次失败：直接告诉客户端「要验证了」，登录页据此把组件亮出来。
-      const third = await login({ email: ctx.a.email, password: 'wrong-password' });
-      assert.equal(third.statusCode, 403);
-      assert.equal(errorCode(third), 'CAPTCHA_REQUIRED');
-      // 这时候密码对也不行：没带凭证、凭证是假的，都过不去。
-      assert.equal(errorCode(await login({ email: ctx.a.email, password: ctx.a.password })), 'CAPTCHA_REQUIRED');
-      assert.equal(errorCode(await login({ email: ctx.a.email, password: ctx.a.password, captcha: 'x'.repeat(60) })), 'CAPTCHA_INVALID');
+      const login = (payload: Record<string, unknown>) => anon(ctx, 'POST', '/api/v1/auth/login', payload, LOGIN_IP);
+      // 第一次登录就要验证：密码是对的也一样（以前是连错 3 次才要）。
+      const noToken = await login({ email: ctx.a.email, password: ctx.a.password });
+      assert.equal(noToken.statusCode, 403, noToken.body);
+      assert.equal(errorCode(noToken), 'CAPTCHA_REQUIRED');
+      // 假凭证：真的验了，没过。
+      const fake = await login({ email: ctx.a.email, password: ctx.a.password, captcha: 'x'.repeat(60) });
+      assert.equal(fake.statusCode, 403, fake.body);
+      assert.equal(errorCode(fake), 'CAPTCHA_INVALID');
+      // 密码错的也先要验证：不能靠「要不要验证」探出密码对不对。
+      assert.equal(errorCode(await login({ email: ctx.a.email, password: 'wrong-password' })), 'CAPTCHA_REQUIRED');
+      // 登录页据此渲染组件：settings 里带着 siteKey 和脚本地址（都是公开信息）。
+      const settings = body<{ selfCaptcha?: { sitekey: string; script: string } }>(await ctx.app.inject({ method: 'GET', url: '/api/v1/auth/settings' }));
+      assert.deepEqual(settings.selfCaptcha, { sitekey: siteKey, script: '/shield/cdn/stable/captcha.js' });
       // 拿真的凭证就能登录。
-      const token = await solveCaptcha(siteKey);
+      const token = await solveCaptcha(siteKey, LOGIN_IP);
       const ok = await login({ email: ctx.a.email, password: ctx.a.password, captcha: token });
       assert.equal(ok.statusCode, 200, ok.body);
-      // 成功之后失败计数清零：再错一次只是 401。
-      const afterOk = await login({ email: ctx.a.email, password: 'wrong-password' });
-      assert.equal(afterOk.statusCode, 401);
-      assert.equal(errorCode(afterOk), 'LOGIN_FAILED');
-      // 重新攒到门槛，再用刚才那个凭证：同一个凭证不能用两次。
-      await login({ email: ctx.a.email, password: 'wrong-password' });
-      await login({ email: ctx.a.email, password: 'wrong-password' });
+      // 同一个凭证不能再用一次（重放）。
       const replay = await login({ email: ctx.a.email, password: ctx.a.password, captcha: token });
-      assert.equal(replay.statusCode, 403);
+      assert.equal(replay.statusCode, 403, replay.body);
       assert.equal(errorCode(replay), 'CAPTCHA_INVALID');
-      // 换一个新的凭证可以登录；别的站点签发的凭证不行（按这个站点的密钥验签）。
+      // 别的站点签发的凭证不行：按控制台这个站点的密钥验签。
       const other = await createSite(ctx, ctx.a, { name: '别的站点', slug: 'self-captcha-other', hostnames: ['other.test'] });
-      const foreign = await solveCaptcha(other.site.siteKey);
+      const foreign = await solveCaptcha(other.site.siteKey, LOGIN_IP);
       assert.equal(errorCode(await login({ email: ctx.a.email, password: ctx.a.password, captcha: foreign })), 'CAPTCHA_INVALID');
-      assert.equal((await login({ email: ctx.a.email, password: ctx.a.password, captcha: await solveCaptcha(siteKey) })).statusCode, 200);
+      // 密码错了 + 有效凭证：普通的登录失败（不是「还要验证」）。
+      assert.equal(errorCode(await login({ email: ctx.a.email, password: 'wrong-password', captcha: await solveCaptcha(siteKey, LOGIN_IP) })), 'LOGIN_FAILED');
+    } finally {
+      delete process.env.MESHIELD_SELF_CAPTCHA_SITEKEY;
+    }
+  });
+
+  it('注册：一开始就要验证；没带凭证 403 CAPTCHA_REQUIRED、假凭证 403 CAPTCHA_INVALID；真凭证能注册而且只能用一次', async () => {
+    await setPlatformSettings(ctx, { registrationOpen: true, inviteRequired: false });
+    const site = await createSite(ctx, ctx.a, { name: '控制台自身（注册）', slug: 'self-captcha-register', hostnames: ['console-register.test'] });
+    const siteKey = site.site.siteKey;
+    process.env.MESHIELD_SELF_CAPTCHA_SITEKEY = siteKey;
+    try {
+      const register = (payload: Record<string, unknown>) => anon(ctx, 'POST', '/api/v1/auth/register', payload, REGISTER_IP);
+      const email = freshEmail();
+      const noToken = await register({ email, password: PASSWORD });
+      assert.equal(noToken.statusCode, 403, noToken.body);
+      assert.equal(errorCode(noToken), 'CAPTCHA_REQUIRED');
+      assert.equal((await ctx.db.query('SELECT 1 FROM users WHERE email = $1', [email])).rows.length, 0, '没过验证就不该建账号');
+      const fake = await register({ email, password: PASSWORD, captcha: 'x'.repeat(60) });
+      assert.equal(fake.statusCode, 403, fake.body);
+      assert.equal(errorCode(fake), 'CAPTCHA_INVALID');
+      const token = await solveCaptcha(siteKey, REGISTER_IP);
+      const ok = await register({ email, password: PASSWORD, captcha: token });
+      assert.equal(ok.statusCode, 201, ok.body);
+      assert.equal(body<SessionDto>(ok).user.email, email);
+      // 同一个凭证不能再拿来注册第二个账号。
+      const replay = await register({ email: freshEmail(), password: PASSWORD, captcha: token });
+      assert.equal(replay.statusCode, 403, replay.body);
+      assert.equal(errorCode(replay), 'CAPTCHA_INVALID');
+    } finally {
+      delete process.env.MESHIELD_SELF_CAPTCHA_SITEKEY;
+    }
+  });
+
+  it('站点记录不存在（siteKey 写错、站点被删）：登录和注册都放行，不把人锁在门外', async () => {
+    await setPlatformSettings(ctx, { registrationOpen: true, inviteRequired: false });
+    // 配置看着是有的（登录页照样会去渲染组件），但这个 siteKey 查不到站点：运维事故，按 fail-open 放行。
+    process.env.MESHIELD_SELF_CAPTCHA_SITEKEY = 'sk_site_does_not_exist';
+    try {
+      const login = await anon(ctx, 'POST', '/api/v1/auth/login', { email: ctx.a.email, password: ctx.a.password }, FAIL_OPEN_IP);
+      assert.equal(login.statusCode, 200, login.body);
+      const email = freshEmail();
+      const registered = await anon(ctx, 'POST', '/api/v1/auth/register', { email, password: PASSWORD }, FAIL_OPEN_IP);
+      assert.equal(registered.statusCode, 201, registered.body);
+      // 配置还在，登录页仍然知道要去渲染组件。
+      const settings = body<{ selfCaptcha?: { sitekey: string } }>(await ctx.app.inject({ method: 'GET', url: '/api/v1/auth/settings' }));
+      assert.equal(settings.selfCaptcha?.sitekey, 'sk_site_does_not_exist');
     } finally {
       delete process.env.MESHIELD_SELF_CAPTCHA_SITEKEY;
     }
   });
 
   it('没配置 siteKey 时不用验证（默认行为不变）', async () => {
+    await setPlatformSettings(ctx, { registrationOpen: true, inviteRequired: false });
     const res = await anon(ctx, 'POST', '/api/v1/auth/login', { email: ctx.a.email, password: ctx.a.password });
     assert.equal(res.statusCode, 200, res.body);
-  });});
+    const settings = body<Record<string, unknown>>(await ctx.app.inject({ method: 'GET', url: '/api/v1/auth/settings' }));
+    assert.equal('selfCaptcha' in settings, false, '没配置就不告诉前端去渲染组件');
+    assert.equal((await anon(ctx, 'POST', '/api/v1/auth/register', { email: freshEmail(), password: PASSWORD })).statusCode, 201);
+  });
+});

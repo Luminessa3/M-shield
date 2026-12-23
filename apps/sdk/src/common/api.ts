@@ -1,3 +1,5 @@
+import { collectEnv } from './env';
+
 /** 调防护盾的公开接口。跨域时浏览器不会带 Cookie（默认 same-origin）；同源时验证响应可以写 Cookie。任何失败都抛带 code 的 Error，调用方决定怎么提示。 */
 export class ApiError extends Error {
   /** 被拒绝或限速时：多少秒之后可以再来。服务端没给就是 undefined。 */
@@ -68,4 +70,14 @@ export function apiBaseFromScript(fallback: string): string {
   } catch {
     return fallback;
   }
+}
+
+/**
+ * 闪现题「再看一次」：一个单独的接口动作，不是交卷。
+ * 它只让服务端记一次（每题最多两次、跟着题目一起过期），不改截止时刻，也不发凭证。
+ * 两个入口（人机验证组件、嵌入式防护盾）都调这一个地址：它和令牌类型无关。
+ */
+export async function askReveal(opts: { api: string; sitekey: string; challengeId: string; seq: number; behavior?: unknown }): Promise<{ revealsLeft?: number; revealsMax?: number; deadline?: number; error?: string }> {
+  const env = await collectEnv();
+  return apiPost(`${opts.api}/captcha/reveal`, { sitekey: opts.sitekey, challengeId: opts.challengeId, seq: opts.seq, env, behavior: opts.behavior });
 }

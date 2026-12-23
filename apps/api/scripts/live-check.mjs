@@ -8,6 +8,7 @@
  * 站长账号从 apps/api/.env.prod 里读。
  */
 import assert from 'node:assert/strict';
+import { execSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -49,6 +50,23 @@ const json = async (path, init = {}) => {
   return { status: res.status, body, headers: res.headers };
 };
 
+/**
+ * 运维会话。控制台启用了自家的人机验证之后，脚本没法通过登录接口拿会话——这正是它该有的效果。
+ * 用 make-session.ts 直接建一个（要数据库凭据，和 reset-password 一个级别，不是网页后门）。
+ * 返回 Cookie 头和 token 本身（浏览器上下文要单独塞）。
+ */
+function opsSession(email) {
+  const repoRoot = resolve(here, '..', '..', '..');
+  const pnpm = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
+  const out = execSync(`${pnpm} --filter @mshield/api exec tsx scripts/make-session.ts ${JSON.stringify(email)}`, { cwd: repoRoot, env: { ...process.env, ...env }, encoding: 'utf8', timeout: 120_000 });
+  const token = out
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => /^[A-Za-z0-9_-]{40,}$/.test(l))
+    .pop();
+  return { token: token ?? '', cookie: token ? `mshield_sid=${token}` : '' };
+}
+
 async function main() {
   const started = Date.now();
   // 事件是攒一秒再批量落库的，查之前等一下。
@@ -63,12 +81,16 @@ async function main() {
   const ipLine = trace.split('\n').find((l) => l.startsWith('ip=')) ?? '';
   check('线上：从边缘的转发头里解析出访客 IP', /^ip=\d{1,3}(\.\d{1,3}){3}$|^ip=[0-9a-f:]+$/.test(ipLine) && !/ip=(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ipLine), ipLine);
 
+  // 控制台启用了自家的人机验证（MESHIELD_SELF_CAPTCHA_SITEKEY）：密码登录必须先过验证，脚本拿不到凭证。
+  // 所以这里先确认「会被拦」，再走运维脚本开会话。注意 2026-12-23 之前 .env.prod 里那一行写成了 `KEY = value`，
+  // POSIX shell 不认，这个功能一直没真正开启——这条检查同时也在盯那个坑。
   const login = await json('/api/v1/auth/login', { method: 'POST', body: JSON.stringify({ email: EMAIL, password: PASSWORD }) });
-  check('线上：站长账号登录', login.status === 200, `HTTP ${login.status}${login.status !== 200 ? ` ${JSON.stringify(login.body).slice(0, 160)}` : ''}`);
-  if (login.status !== 200) return finish();
-  const cookie = login.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
-  const setCookie = login.headers.getSetCookie()[0] ?? '';
-  check('线上：会话 Cookie 带 Secure、HttpOnly、SameSite', /Secure/i.test(setCookie) && /HttpOnly/i.test(setCookie) && /SameSite=Lax/i.test(setCookie), setCookie.split(';').slice(1).map((s) => s.trim()).join('; '));
+  const captchaRequired = login.status === 403 && ['CAPTCHA_REQUIRED', 'CAPTCHA_INVALID'].includes(login.body?.error?.code);
+  check('线上：密码登录要先过自家的人机验证（脚本直接登录会被拒）', captchaRequired, `HTTP ${login.status} ${JSON.stringify(login.body ?? {}).slice(0, 160)}`);
+  const ops = opsSession(EMAIL);
+  check('线上：用运维脚本开一个控制台会话', ops.cookie.length > 0, ops.cookie ? '已建立' : 'make-session 没有输出 token');
+  if (!ops.cookie) return finish();
+  const cookie = ops.cookie;
   const integration = await json('/api/v1/integration', { headers: { cookie } });
   check('线上：接入信息里的地址是站点自己的', integration.body?.baseUrl === BASE && String(integration.body?.captchaScript ?? '') === `${BASE}/shield/cdn/stable/captcha.js`, `${integration.body?.baseUrl} build=${integration.body?.build}`);
   // 「稳定版」地址：始终是最新脚本、缓存 5 分钟（接入代码默认用它）。
@@ -121,12 +143,19 @@ async function main() {
       });
       await cp.goto(`${BASE}/login`, { waitUntil: 'networkidle' });
       check('线上：控制台登录页渲染', await cp.getByRole('button', { name: /登\s*录/ }).isVisible(), `${new URL(cp.url()).host}`);
-      await cp.getByLabel('邮箱').fill(EMAIL);
-      await cp.getByLabel('密码').fill(PASSWORD);
-      await cp.getByRole('button', { name: /登\s*录/ }).click();
-      await cp.waitForURL((u) => new URL(u.toString()).pathname === '/', { timeout: 30_000 });
+      // 登录页一进来就该看到我们自己的验证组件（不再等连错几次才出现）。
+      await cp.locator('.ms-captcha').first().waitFor({ timeout: 15_000 }).catch(() => undefined);
+      const widgetVisible = await cp.locator('.ms-captcha-row').first().isVisible().catch(() => false);
+      check('线上：控制台登录页展示自家的人机验证组件', widgetVisible);
+      if (widgetVisible) {
+        const brandHref = (await cp.locator('a.ms-captcha-brand').first().getAttribute('href').catch(() => '')) ?? '';
+        check('线上：组件右下角的品牌链接指向控制台自己', brandHref === BASE, brandHref || '没有品牌链接');
+      }
+      // 脚本过不了自己的验证，所以用运维会话进控制台。
+      await consoleCtx.addCookies([{ name: 'mshield_sid', value: ops.token, url: BASE, httpOnly: true, secure: true, sameSite: 'Lax' }]);
+      await cp.goto(BASE, { waitUntil: 'networkidle' });
       await cp.getByText('总请求', { exact: true }).first().waitFor({ timeout: 30_000 });
-      check('线上：控制台登录后进入总览', true);
+      check('线上：带运维会话进入控制台总览', true);
       await cp.goto(`${BASE}/sites/${site.id}/setup`, { waitUntil: 'networkidle' });
       // 接入指引按「嵌入式 → 组件 → 整站代理」排，默认显示第一个页签；「访问地址」在整站代理那一页里。
       await cp.getByText('自己不会做？把这段提示词发给 AI', { exact: false }).first().waitFor({ timeout: 20_000 });
@@ -137,6 +166,21 @@ async function main() {
         (await cp.getByRole('tab', { name: '嵌入式防护盾' }).isVisible()) && (await cp.getByRole('tab', { name: '人机验证组件' }).isVisible()) && (await cp.getByRole('tab', { name: '整站代理' }).count()) === 0,
       );
       check('线上：控制台没有脚本错误', consoleErrors.length === 0, consoleErrors.slice(0, 3).join(' | '));
+
+      // 人机验证组件右下角「隐私 · 帮助」两个链接的落地页：访客没登录，必须能匿名打开。
+      const anonCtx = await browser.newContext({ locale: 'zh-CN' });
+      const ap = await anonCtx.newPage();
+      for (const [path, heading] of [
+        ['/privacy', '隐私说明'],
+        ['/help', '帮助'],
+      ]) {
+        await ap.goto(`${BASE}${path}`, { waitUntil: 'networkidle' });
+        const h1 = (await ap.locator('h1').first().innerText().catch(() => '')).trim();
+        check(`线上：${path} 匿名可打开且标题是「${heading}」`, h1 === heading, h1 || '没有 h1');
+      }
+      const logoRes = await ap.request.get(`${BASE}/logo.svg`);
+      check('线上：favicon 图标可取到', logoRes.status() === 200 && /image\/svg\+xml/.test(logoRes.headers()['content-type'] ?? ''), `${logoRes.status()} ${logoRes.headers()['content-type'] ?? ''}`);
+      await anonCtx.close();
       await consoleCtx.close();
 
       // 2) 整站代理 + 无感验证（模拟真人：普通 UA、藏掉自动化标记）。

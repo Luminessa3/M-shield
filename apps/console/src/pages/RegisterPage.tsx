@@ -5,6 +5,7 @@ import type { RegisterBody } from '@mshield/protocol';
 import { ApiError } from '../api/client';
 import { useAuthSettings, useRegister, useRequestEmailCode } from '../api/queries';
 import { CenteredLoading } from '../components/Page';
+import { SelfCaptcha } from '../components/SelfCaptcha';
 import { useCountdown } from '../hooks/useCountdown';
 import { AuthCard } from './auth/AuthCard';
 import { authErrorText } from './auth/authErrors';
@@ -41,6 +42,11 @@ export function RegisterPage() {
   const [codeSent, setCodeSent] = useState(false);
   /** 发验证码的接口说这个服务不需要邮箱验证码时（邮件服务中途被关掉了），验证码就不用填了。 */
   const [codeOptional, setCodeOptional] = useState(false);
+  // 控制台配置了人机验证时，注册页一进来就展示组件（和登录页同一套门槛）。
+  const selfCaptcha = settings.data?.selfCaptcha ?? null;
+  const [captchaToken, setCaptchaToken] = useState('');
+  /** 每加一就清掉组件里的勾（服务端说凭证不能用时用）。 */
+  const [captchaReset, setCaptchaReset] = useState(0);
 
   const inviteRequired = settings.data?.inviteRequired === true;
   const showCodeField = settings.data?.emailConfigured === true && !codeOptional;
@@ -67,19 +73,28 @@ export function RegisterPage() {
     setFormError(null);
     // 只传这个服务真正要的字段：不要邀请码就不带邀请码，不发邮件就不带验证码。
     const accountName = values.accountName?.trim();
-    const body: RegisterBody = {
+    const body: RegisterBody & { captcha?: string } = {
       email: values.email.trim(),
       password: values.password,
       ...(accountName ? { accountName } : {}),
       ...(inviteRequired ? { inviteCode: (values.inviteCode ?? '').trim() } : {}),
       ...(showCodeField ? { code: (values.code ?? '').trim() } : {}),
+      ...(captchaToken ? { captcha: captchaToken } : {}),
     };
     register.mutate(body, {
       onSuccess: () => {
         message.success('注册成功');
         navigate('/', { replace: true });
       },
-      onError: (err) => setFormError(authErrorText(err)),
+      onError: (err) => {
+        const code = err instanceof ApiError ? err.code : undefined;
+        // 凭证被服务端拒了（没带、过期、已经用过）：清掉重来，这次提交的失败原因照常显示在表单上方。
+        if (code === 'CAPTCHA_REQUIRED' || code === 'CAPTCHA_INVALID') {
+          setCaptchaToken('');
+          setCaptchaReset((n) => n + 1);
+        }
+        setFormError(authErrorText(err));
+      },
     });
   };
 
@@ -160,6 +175,11 @@ export function RegisterPage() {
                     {countdown.left > 0 ? `${countdown.left} 秒后重发` : codeSent ? '重新发送' : '发送验证码'}
                   </Button>
                 </Space.Compact>
+              </Form.Item>
+            ) : null}
+            {selfCaptcha ? (
+              <Form.Item label="人机验证" style={{ marginBottom: 24 }}>
+                <SelfCaptcha config={selfCaptcha} resetKey={captchaReset} onToken={setCaptchaToken} />
               </Form.Item>
             ) : null}
             <Button type="primary" htmlType="submit" block loading={register.isPending} style={{ marginTop: showCodeField ? 0 : 4 }}>

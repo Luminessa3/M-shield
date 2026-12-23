@@ -44,7 +44,7 @@ export interface MShieldSdk {
 export interface WidgetOptions {
   sitekey?: string;
   responseName?: string;
-  kind?: 'auto' | 'slider' | 'click-text';
+  kind?: 'auto' | 'slider' | 'click-text' | 'hold' | 'chain' | 'flash';
   callback?: (token: string) => void;
   'expired-callback'?: () => void;
   'error-callback'?: (error: string) => void;

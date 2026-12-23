@@ -6,8 +6,9 @@ import { fileURLToPath } from 'node:url';
 import type { CaptchaChallenge, ClickTextPuzzle, CreateSiteResult, PolicyDocument, ShieldStep, SiteverifyResult } from '@mshield/protocol';
 import type { InjectOptions, LightMyRequestResponse } from 'fastify';
 import { PNG } from 'pngjs';
-import { holdInZone, holdNextEntry, holdPointerAt, solvePow, verifyToken, type ClickGlyphBox, type ClickPoint, type ClickSample, type EnvReport } from '@mshield/shield-core';import { openPuzzle, AssetPack, issueClickText, type SealedPuzzle } from '../src/shield/puzzles';
-import { beginCaptcha, issueInteractive, MIN_ANSWER_GAP_MS, verifyCaptcha } from '../src/shield/engine';
+import { holdInZone, holdNextEntry, holdPointerAt, solvePow, verifyToken, type ClickGlyphBox, type ClickPoint, type ClickSample, type EnvReport } from '@mshield/shield-core';import { CHAIN_STEP_AVOID_PX, CHAIN_STEP_MAX_MS, CHAIN_TTL_MS, FLASH_ANSWER_MS, FLASH_HINT_MS, FLASH_MAX_REVEALS } from '@mshield/shield-core';
+import { openPuzzle, AssetPack, issueChain, issueClickText, nextChainStep, type SealedPuzzle } from '../src/shield/puzzles';
+import { beginCaptcha, issueInteractive, MIN_ANSWER_GAP_MS, revealFlash, verifyCaptcha } from '../src/shield/engine';
 import { visitorFromRequest, type HeaderMap } from '../src/shield/visitor';
 import { BROWSER_HEADERS, visitorHeaders } from '../src/testkit';
 import { verifyOriginSignature } from '../src/lib/crypto';
@@ -1200,12 +1201,380 @@ describe('防护盾', () => {
     }
   });
 
-  it('自动出题三种都有，比例接近 4:4:2；站点关掉蓄力题就只剩滑块和点字', async () => {    const rt = await ctx.app.shield.store.bySiteKey(siteKey());
+  // ---------- S6：接力题 ----------
+
+  it('S6 接力题：三步都过才拿到凭证（走接口、真人节奏），每步都是服务端新下发的一套字', async () => {
+    const headers = visitorHeaders('203.0.113.224');
+    const rt = await ctx.app.shield.store.bySiteKey(siteKey());
+    if (!rt) throw new Error('站点没了');
+    const sealedOf = (id: string): Extract<SealedPuzzle, { k: 'chain' }> => {
+      const s = openPuzzle(id, rt.puzzleKey);
+      if (!s || s.k !== 'chain') throw new Error('应为接力题');
+      return s;
+    };
+    let challenge = body<CaptchaChallenge>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'chain', env: CLEAN_ENV }, headers));
+    assert.equal(challenge.kind, 'chain');
+    assert.deepEqual([challenge.chain?.step, challenge.chain?.steps], [1, 3], '从第 1 步开始，一共三步');
+    assert.equal(challenge.chain?.glyphs.length, 4, '每步四个字');
+    assert.equal(challenge.chain?.prompt.length, 1, '每步点一个字');
+    assert.ok(challenge.chain!.background.url.includes('/shield/assets/puzzles/'), '背景和点字题一样是干净壁纸');
+    const first = sealedOf(challenge.challengeId);
+    assert.equal(first.deadline - first.cstart, CHAIN_TTL_MS, '整链 15 秒');
+    // 封印的有效期在整链截止之后一点：截止那一刻的交卷要能说清是「过期」，而不是笼统的题目过期。
+    const chainExp = first.exp - Math.floor(Date.now() / 1000);
+    assert.ok(chainExp >= 15 && chainExp <= 20, `整链有效期应在 15–20 秒：${chainExp}`);
+    const seenTargets: ClickGlyphBox[] = [];
+    for (let step = 1; step <= 3; step += 1) {
+      const sealed = sealedOf(challenge.challengeId);
+      assert.equal(sealed.step, step, `第 ${step} 步`);
+      assert.equal(sealed.targets.length, 1, '一步只有一个目标字');
+      const target = sealed.targets[0]!;
+      // 每一步的字都重新摆、重新变形：目标字的位置和上一步不同，所以「按上一屏的坐标点」在这一步会点空。
+      for (const prev of seenTargets) assert.ok(!(prev.x === target.x && prev.y === target.y && prev.w === target.w && prev.h === target.h), `第 ${step} 步的目标字换了位置：${JSON.stringify(target)}`);
+      seenTargets.push(target);
+      const res = body<{ success: boolean; token?: string; next?: CaptchaChallenge; error?: string; attemptsLeft?: number }>(
+        await postVerify(
+          { sitekey: siteKey(), challengeId: challenge.challengeId, answer: { points: [[target.x + target.w / 2, target.y + target.h / 2]] }, ...humanClickTrail(sealed.targets), step, env: CLEAN_ENV, behavior: BEHAVIOR },
+          headers,
+        ),
+      );
+      if (step < 3) {
+        assert.equal(res.error, undefined, `第 ${step} 步过了不该报错：${JSON.stringify(res)}`);
+        assert.equal(res.success, false, '还没走完三步，不是通过');
+        assert.equal(res.next?.kind, 'chain');
+        assert.equal(res.next?.chain?.step, step + 1, '接着出下一步');
+        assert.equal(res.next?.chain?.roundId, challenge.chain?.roundId, '还是同一条链');
+        assert.notEqual(res.next!.challengeId, challenge.challengeId, '每一步一个新的一次性编号');
+        assert.equal(res.next!.chain!.glyphs.length, 4, '下一步也是四个字');
+        challenge = res.next!;
+      } else {
+        assert.equal(res.success, true, JSON.stringify(res));
+        assert.ok(res.token, '三步都过才有凭证');
+      }
+    }
+    await ctx.app.shield.recorder.flush();
+    const listed = body<{ items: Events }>(await api(ctx, ctx.a, 'GET', `/api/v1/sites/${site.site.id}/events?ip=203.0.113.224&limit=5`)).items;
+    assert.equal(listed.filter((e) => e.kind === 'challenge' && e.challenge?.outcome === 'passed').length, 1, '只记一次通过（中间两步不记）');
+    // 连出 40 条链：每一步的目标字都离上一步的目标字至少 CHAIN_STEP_AVOID_PX。
+    // 摆得太近的话，「按 1 秒前的画面点」的代理会白捡一次，这一步就不需要重新看题了。
+    for (let round = 0; round < 40; round += 1) {
+      let made = issueChain(ctx.app.shield.deps.pack, rt.puzzleKey, `bind-${round}`, new Date());
+      assert.ok(made, '应出得来接力题');
+      let previous = made!.sealed.targets[0]!;
+      for (let step = 2; step <= 3; step += 1) {
+        made = nextChainStep(made!.sealed, ctx.app.shield.deps.pack, rt.puzzleKey, new Date());
+        assert.ok(made, '应出得来下一步');
+        const current = made!.sealed.targets[0]!;
+        const gap = Math.hypot(current.x + current.w / 2 - (previous.x + previous.w / 2), current.y + current.h / 2 - (previous.y + previous.h / 2));
+        assert.ok(gap >= CHAIN_STEP_AVOID_PX, `第 ${step} 步的目标字离上一步太近（${gap.toFixed(1)} 像素）：${JSON.stringify({ previous, current })}`);
+        previous = current;
+      }
+    }
+  });
+
+  /**
+   * 接力的判定只看服务端时刻和序号。这里把引擎当成「服务端时间可控」来调，每种伪造各造一次，
+   * 检查它们各自被哪一条规则拦下（不真的等 15 秒）。
+   */
+  it('S6 接力题：提前答下一步、步骤乱序、重放、太早、太慢、过期、点错、没有点击记录都过不了', async () => {
+    const rt = await ctx.app.shield.store.bySiteKey(siteKey());
+    if (!rt) throw new Error('站点没了');
+    const T = Date.now();
+    const at = (ms: number): Date => new Date(T + ms);
+    let seq = 0;
+    /** 每个用例一个访客 IP：失败计数互不影响，也不必中途清理。 */
+    const engine = (label: string) => {
+      seq += 1;
+      const visitor = visitorFromRequest({ headers: visitorHeaders(`203.0.113.${170 + seq}`) as HeaderMap, method: 'POST', url: '/shield/api/v1/captcha/verify', socketAddress: '127.0.0.1', trustedHops: 0 });
+      const issue = async (now: Date) => {
+        const out = await beginCaptcha(ctx.app.shield.deps, rt, visitor, { kind: 'chain', env: CLEAN_ENV }, now);
+        const sealed = out.issued?.sealed;
+        assert.ok(sealed && sealed.k === 'chain', `${label}：应出得来接力题`);
+        return { id: out.issued!.challenge.challengeId, sealed: sealed as Extract<SealedPuzzle, { k: 'chain' }> };
+      };
+      /** 交这一步。point 不给就点在目标字正中；clicks 传 [] 表示「没有点击记录」（旧版脚本）。 */
+      const submit = (id: string, sealed: Extract<SealedPuzzle, { k: 'chain' }>, step: number, opts: { now: Date; point?: ClickPoint; clicks?: unknown; extra?: Record<string, unknown> }) => {
+        const target = sealed.targets[0]!;
+        const point = opts.point ?? ([target.x + target.w / 2, target.y + target.h / 2] as ClickPoint);
+        const human = humanClickTrail(sealed.targets);
+        return verifyCaptcha(
+          ctx.app.shield.deps,
+          rt,
+          visitor,
+          { challengeId: id, answer: { points: [point] }, ...(opts.clicks === undefined ? human : { clicks: opts.clicks, readyAt: 300 }), step, env: CLEAN_ENV, behavior: BEHAVIOR, ...opts.extra },
+          opts.now,
+        );
+      };
+      return { visitor, issue, submit };
+    };
+    const signalOf = (out: { event?: { trace?: { signals: Array<{ key: string; hit: boolean }> } } }): string[] => (out.event?.trace?.signals ?? []).filter((s) => s.hit).map((s) => s.key);
+    const failCount = async (ip: string): Promise<number> =>
+      ((await ctx.db.query('SELECT COALESCE(SUM(count), 0)::int AS n FROM rate_counters WHERE site_id = $1 AND key = $2', [site.site.id, `fail:${ip}`])).rows[0] as { n: number } | undefined)?.n ?? 0;
+
+    // ① 第 1 步的题，报「第 2 步」：还没轮到的步骤提前到达。
+    {
+      const e = engine('提前');
+      const { id, sealed } = await e.issue(at(0));
+      const out = await e.submit(id, sealed, 2, { now: at(400) });
+      assert.equal(out.result.success, false);
+      assert.equal(out.result.error, 'wrong-answer');
+      assert.ok(signalOf(out).includes('chain.step'), `应记步骤不对：${signalOf(out)}`);
+      // 报第 3 步（乱序）也一样。要换一道新题：上一次提交已经把那一份的一次性编号花掉了。
+      const another = await e.issue(at(0));
+      const shuffled = await e.submit(another.id, another.sealed, 3, { now: at(500) });
+      assert.ok(signalOf(shuffled).includes('chain.step'), `乱序应记步骤不对：${signalOf(shuffled)}`);
+    }
+    // ② 题刚出 50 毫秒就交：这一步没被人看过。
+    {
+      const e = engine('太早');
+      const { id, sealed } = await e.issue(at(0));
+      const out = await e.submit(id, sealed, 1, { now: at(50) });
+      assert.equal(out.result.error, 'unhuman');
+      assert.ok(signalOf(out).includes('puzzle.early'), `应记题刚出就答：${signalOf(out)}`);
+    }
+    // ③ 一步拖过 5 秒：单独判「这一步太慢」，原因码 too-slow。
+    {
+      const e = engine('太慢');
+      const { id, sealed } = await e.issue(at(0));
+      const out = await e.submit(id, sealed, 1, { now: at(CHAIN_STEP_MAX_MS + 100) });
+      assert.equal(out.result.error, 'too-slow');
+      assert.ok(signalOf(out).includes('chain.slow'), `应记这一步太慢：${signalOf(out)}`);
+    }
+    // ④ 整条链过了 15 秒：不算失败，换一条新链。
+    {
+      const e = engine('过期');
+      const { id, sealed } = await e.issue(at(0));
+      const out = await e.submit(id, sealed, 1, { now: at(CHAIN_TTL_MS + 100) });
+      assert.equal(out.result.error, 'expired');
+      assert.ok(out.result.retry && (out.result.retry as CaptchaChallenge).kind === 'chain', '换一条新链');
+      assert.equal(await failCount(e.visitor.ip ?? ''), 0, '整链过期不算失败');
+    }
+    // ⑤ 同一步交两次：nonce 只能用一次。
+    {
+      const e = engine('重放');
+      const { id, sealed } = await e.issue(at(0));
+      const first = await e.submit(id, sealed, 1, { now: at(400) });
+      assert.ok(first.result.next, '第一次应回下一步');
+      const replay = await e.submit(id, sealed, 1, { now: at(600) });
+      assert.equal(replay.result.success, false);
+      assert.ok((replay.event?.reasons ?? []).includes('R_POW_REPLAY'), '重放按「这道题已经交过」处理');
+    }
+    // ⑥ 点错了：整条链作废，换一条新链（还是从第 1 步开始，不是接着第 2 步）。
+    {
+      const e = engine('点错');
+      const first = await e.issue(at(0));
+      const out = await e.submit(first.id, first.sealed, 1, { now: at(400), point: [4, 4] });
+      assert.equal(out.result.error, 'wrong-answer');
+      const retry = out.result.retry as CaptchaChallenge;
+      assert.equal(retry.kind, 'chain');
+      assert.equal(retry.chain?.step, 1, '换的新链从第 1 步开始');
+      assert.notEqual(retry.chain?.roundId, first.sealed.rid, '是另一条链');
+      // 走完第 1 步、第 2 步点错：同样整条作废（换一道新题：上一份的一次性编号已经花掉了）。
+      const second = await e.issue(at(0));
+      const good = await e.submit(second.id, second.sealed, 1, { now: at(400) });
+      assert.ok(good.result.next, `第 1 步应过：${JSON.stringify(good.result)}`);
+      const secondId = good.result.next!.challengeId;
+      const secondSealed = openPuzzle(secondId, rt.puzzleKey);
+      if (!secondSealed || secondSealed.k !== 'chain') throw new Error('应为接力题');
+      const bad = await e.submit(secondId, secondSealed, 2, { now: at(900), point: [4, 4] });
+      assert.equal(bad.result.error, 'wrong-answer');
+      assert.equal((bad.result.retry as CaptchaChallenge).chain?.step, 1, '第 2 步点错也是换一条从第 1 步开始的新链');
+    }
+    // ⑦ 没有点击记录（旧版脚本、或者故意不带）：按不像人处理，和点字题一致。
+    {
+      const e = engine('没有记录');
+      const { id, sealed } = await e.issue(at(0));
+      const out = await e.submit(id, sealed, 1, { now: at(400), clicks: [] });
+      assert.equal(out.result.error, 'unhuman');
+      assert.deepEqual(signalOf(out).filter((k) => k === 'click.trail'), ['click.trail']);
+    }
+    // ⑧ 不报步骤（更旧的客户端）：也过不去。
+    {
+      const e = engine('没报步骤');
+      const { id, sealed } = await e.issue(at(0));
+      const out = await e.submit(id, sealed, 1, { now: at(400), extra: { step: undefined } });
+      assert.equal(out.result.success, false);
+      assert.ok(signalOf(out).includes('chain.step'), `没报步骤应记步骤不对：${signalOf(out)}`);
+    }
+  });
+
+  // ---------- S4：闪现题 ----------
+
+  it('S4 闪现题：提示只显示 0.7 秒、消失后 4 秒内交卷能过；题面六个字点三个', async () => {
+    const headers = visitorHeaders('203.0.113.225');
+    const rt = await ctx.app.shield.store.bySiteKey(siteKey());
+    if (!rt) throw new Error('站点没了');
+    const challenge = body<CaptchaChallenge>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'flash', env: CLEAN_ENV }, headers));
+    assert.equal(challenge.kind, 'flash');
+    const flash = challenge.flash!;
+    assert.equal(flash.glyphs.length, 6, '题面六个字');
+    assert.equal(flash.prompt.length, 3, '按顺序点三个字');
+    assert.equal(flash.hintMs, FLASH_HINT_MS, '提示只显示 0.7 秒');
+    assert.equal(flash.revealsMax, FLASH_MAX_REVEALS, '最多再看两次');
+    assert.ok(flash.deadline - flash.serverNow > FLASH_HINT_MS + FLASH_ANSWER_MS - 1000, '截止时刻在提示消失之后 4 秒');
+    const sealed = openPuzzle(challenge.challengeId, rt.puzzleKey);
+    if (!sealed || sealed.k !== 'flash') throw new Error('应为闪现题');
+    assert.equal(sealed.deadline - sealed.iat, FLASH_HINT_MS + FLASH_ANSWER_MS, '截止 = 出题 + 0.7 秒提示 + 4 秒');
+    // 每个要点的字都在题面上（和点字题同一个判分）。
+    for (const t of sealed.targets) assert.ok(flash.glyphs.some((g) => g.x === t.x && g.y === t.y && g.w === t.w && g.h === t.h && g.r === t.r), '要点的字都在题面上');
+    const points = sealed.targets.map((t) => [t.x + t.w / 2, t.y + t.h / 2] as ClickPoint);
+    const ok = body<{ success: boolean; token?: string; error?: string }>(
+      await postVerify({ sitekey: siteKey(), challengeId: challenge.challengeId, answer: { points }, ...humanClickTrail(sealed.targets), env: CLEAN_ENV, behavior: BEHAVIOR }, headers),
+    );
+    assert.equal(ok.success, true, JSON.stringify(ok));
+    assert.ok(ok.token);
+  });
+
+  it('S4 闪现题：晚于截止直接拒（too-slow）、重放被拒、不看提示瞎点不过、没有点击记录按不像人', async () => {
+    const rt = await ctx.app.shield.store.bySiteKey(siteKey());
+    if (!rt) throw new Error('站点没了');
+    const T = Date.now();
+    const at = (ms: number): Date => new Date(T + ms);
+    let seq = 0;
+    const engine = (label: string) => {
+      seq += 1;
+      const visitor = visitorFromRequest({ headers: visitorHeaders(`203.0.113.${190 + seq}`) as HeaderMap, method: 'POST', url: '/shield/api/v1/captcha/verify', socketAddress: '127.0.0.1', trustedHops: 0 });
+      const issue = async (now: Date) => {
+        const out = await beginCaptcha(ctx.app.shield.deps, rt, visitor, { kind: 'flash', env: CLEAN_ENV }, now);
+        const sealed = out.issued?.sealed;
+        assert.ok(sealed && sealed.k === 'flash', `${label}：应出得来闪现题`);
+        return { id: out.issued!.challenge.challengeId, sealed: sealed as Extract<SealedPuzzle, { k: 'flash' }> };
+      };
+      const submit = (id: string, sealed: Extract<SealedPuzzle, { k: 'flash' }>, opts: { now: Date; points?: ClickPoint[]; clicks?: unknown }) => {
+        const points = opts.points ?? sealed.targets.map((t) => [t.x + t.w / 2, t.y + t.h / 2] as ClickPoint);
+        const human = humanClickTrail(sealed.targets);
+        return verifyCaptcha(ctx.app.shield.deps, rt, visitor, { challengeId: id, answer: { points }, ...(opts.clicks === undefined ? human : { clicks: opts.clicks, readyAt: 300 }), env: CLEAN_ENV, behavior: BEHAVIOR }, opts.now);
+      };
+      return { visitor, issue, submit };
+    };
+    const signalOf = (out: { event?: { trace?: { signals: Array<{ key: string; hit: boolean }> } } }): string[] => (out.event?.trace?.signals ?? []).filter((s) => s.hit).map((s) => s.key);
+
+    // ① 提示消失 4 秒之后才到：直接拒，原因码是 too-slow（不是「答错」也不是「不像人」）。
+    {
+      const e = engine('太晚');
+      const { id, sealed } = await e.issue(at(0));
+      const out = await e.submit(id, sealed, { now: at(FLASH_HINT_MS + FLASH_ANSWER_MS + 1) });
+      assert.equal(out.result.success, false);
+      assert.equal(out.result.error, 'too-slow');
+      assert.ok(signalOf(out).includes('flash.late'), `应记「提示消失后磨蹭太久」：${signalOf(out)}`);
+      assert.equal(out.result.attemptsLeft, 2, '算一次失败');
+    }
+    // ② 压线（正好 4 秒）算过：边界不能把人挡在外面。
+    {
+      const e = engine('压线');
+      const { id, sealed } = await e.issue(at(0));
+      const out = await e.submit(id, sealed, { now: at(FLASH_HINT_MS + FLASH_ANSWER_MS) });
+      assert.equal(out.result.success, true, JSON.stringify(out.result));
+    }
+    // ③ 不看提示、乱点三个位置：题面上有四个字都不是要点的，瞎点必错。
+    {
+      const e = engine('瞎点');
+      const { id, sealed } = await e.issue(at(0));
+      const far: ClickPoint[] = [[5, 5], [315, 5], [5, 195]];
+      assert.ok(far.every((p) => sealed.targets.every((t) => Math.hypot(p[0] - (t.x + t.w / 2), p[1] - (t.y + t.h / 2)) > 40)), '瞎点的位置离目标字足够远');
+      const out = await e.submit(id, sealed, { now: at(3000), points: far });
+      assert.equal(out.result.error, 'wrong-answer');
+    }
+    // ④ 交过的题再交一次：重放。
+    {
+      const e = engine('重放');
+      const { id, sealed } = await e.issue(at(0));
+      assert.equal((await e.submit(id, sealed, { now: at(3000) })).result.success, true);
+      const replay = await e.submit(id, sealed, { now: at(3200) });
+      assert.equal(replay.result.success, false);
+      assert.ok((replay.event?.reasons ?? []).includes('R_POW_REPLAY'));
+    }
+    // ⑤ 题目本身的封印过期（超过截止之后再放一会儿）：按过期处理，不算失败。
+    {
+      const e = engine('封印过期');
+      const { id, sealed } = await e.issue(at(0));
+      const out = await e.submit(id, sealed, { now: at((sealed.exp - Math.floor(T / 1000) + 1) * 1000) });
+      assert.equal(out.result.error, 'expired');
+    }
+    // ⑥ 没有点击记录：和点字题一样按不像人处理。
+    {
+      const e = engine('没有记录');
+      const { id, sealed } = await e.issue(at(0));
+      const out = await e.submit(id, sealed, { now: at(3000), clicks: [] });
+      assert.equal(out.result.error, 'unhuman');
+    }
+  });
+
+  it('S4 闪现「再看一次」：每题最多两次，跳号/重复序号/过期/别的题型都不给；重看不延长截止', async () => {
+    const rt = await ctx.app.shield.store.bySiteKey(siteKey());
+    if (!rt) throw new Error('站点没了');
+    const headers = visitorHeaders('203.0.113.226');
+    const visitor = visitorFromRequest({ headers: headers as HeaderMap, method: 'POST', url: '/shield/api/v1/captcha/reveal', socketAddress: '127.0.0.1', trustedHops: 0 });
+    const T = Date.now();
+    const at = (ms: number): Date => new Date(T + ms);
+    const issue = async (kind: 'flash' | 'click-text', now: Date) => {
+      const out = await beginCaptcha(ctx.app.shield.deps, rt, visitor, { kind, env: CLEAN_ENV }, now);
+      assert.ok(out.issued, '应出得来题');
+      return out.issued!.challenge.challengeId;
+    };
+    const reveal = (id: string, seq: number, now: Date) => revealFlash(ctx.app.shield.deps, rt, visitor, { challengeId: id, seq }, now);
+
+    const id = await issue('flash', at(0));
+    const sealed = openPuzzle(id, rt.puzzleKey);
+    if (!sealed || sealed.k !== 'flash') throw new Error('应为闪现题');
+    // 第一次：还剩 1 次。
+    const one = await reveal(id, 1, at(1500));
+    assert.deepEqual([one.result.revealsLeft, one.result.revealsMax], [1, FLASH_MAX_REVEALS]);
+    assert.equal(one.result.deadline, sealed.deadline, '重看不延长截止时刻');
+    // 同一个序号再发一次（网络重试）：不消耗名额。
+    const again = await reveal(id, 1, at(1600));
+    assert.equal(again.result.revealsLeft, 1, '重复同一个序号不再扣名额');
+    // 第二次：用完了。
+    const two = await reveal(id, 2, at(1700));
+    assert.equal(two.result.revealsLeft, 0);
+    // 没有第三次。
+    const three = await reveal(id, 3, at(1800));
+    assert.equal(three.result.error, 'invalid');
+    assert.equal(three.result.revealsLeft, 0);
+    // 用完之后照样能交卷（重看不消耗答案的一次性编号）。
+    const sub = await verifyCaptcha(
+      ctx.app.shield.deps,
+      rt,
+      visitor,
+      { challengeId: id, answer: { points: sealed.targets.map((t) => [t.x + t.w / 2, t.y + t.h / 2]) }, ...humanClickTrail(sealed.targets), env: CLEAN_ENV, behavior: BEHAVIOR },
+      at(3000),
+    );
+    assert.equal(sub.result.success, true, JSON.stringify(sub.result));
+    // 事件里写明提示看了几次（不是命中项，只记录）。
+    const noted = (sub.event?.trace?.signals ?? []).find((s) => s.key === 'flash.reveal');
+    assert.ok(noted, '交卷事件里应记下看了几次提示');
+    assert.match(noted!.detail ?? '', /提示看了 2 次/);
+
+    // 跳号：第 1 次就报 2，直接拒，名额不动。
+    const jump = await issue('flash', at(0));
+    const skipped = await reveal(jump, 2, at(1500));
+    assert.equal(skipped.result.error, 'invalid');
+    assert.equal(skipped.result.revealsLeft, FLASH_MAX_REVEALS);
+
+    // 别的题型不能「再看一次」。
+    const click = await issue('click-text', at(0));
+    assert.equal((await reveal(click, 1, at(500))).result.error, 'invalid');
+
+    // 截止之后不给看：和交卷一样是 too-slow。
+    const late = await issue('flash', at(0));
+    const lateOut = await reveal(late, 1, at(FLASH_HINT_MS + FLASH_ANSWER_MS + 50));
+    assert.equal(lateOut.result.error, 'too-slow');
+
+    // 走一遍接口（路由和 schema 也对得上）。
+    const fresh = body<CaptchaChallenge>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'flash', env: CLEAN_ENV }, headers));
+    await look();
+    const http = body<{ revealsLeft?: number; error?: string }>(await post('/shield/api/v1/captcha/reveal', { sitekey: siteKey(), challengeId: fresh.challengeId, seq: 1, env: CLEAN_ENV, behavior: BEHAVIOR }, headers));
+    assert.equal(http.error, undefined);
+    assert.equal(http.revealsLeft, 1);
+  });
+
+  it('自动出题五种都有，比例接近 30/30/20/10/10；站点关掉某一类就不再出它', async () => {
+    const rt = await ctx.app.shield.store.bySiteKey(siteKey());
     if (!rt) throw new Error('站点没了');
     const visitor = visitorFromRequest({ headers: visitorHeaders(IP) as HeaderMap, method: 'POST', url: '/shield/api/v1/captcha/challenge', socketAddress: '127.0.0.1', trustedHops: 0 });
     // 直接取出题函数，绕开「每分钟取题数」的限速；HTTP 那头另有用例覆盖。
     const draw = (times: number): Record<string, number> => {
-      const counts: Record<string, number> = { slider: 0, 'click-text': 0, hold: 0 };
+      const counts: Record<string, number> = { slider: 0, 'click-text': 0, hold: 0, chain: 0, flash: 0 };
       for (let i = 0; i < times; i += 1) {
         const made = issueInteractive(rt, ctx.app.shield.deps, visitor, new Date());
         assert.ok(made, '应该总出得来一道题');
@@ -1213,30 +1582,46 @@ describe('防护盾', () => {
       }
       return counts;
     };
-    const N = 400;
+    const N = 600;
     const counts = draw(N);
     const share = (kind: string): number => (counts[kind] ?? 0) / N;
-    console.log(`      auto 出 ${N} 道：滑块 ${counts.slider}、点字 ${counts['click-text']}、蓄力 ${counts.hold}`);
-    assert.ok(share('hold') > 0.12 && share('hold') < 0.28, `蓄力题应占两成左右，实际 ${(share('hold') * 100).toFixed(0)}%`);
-    assert.ok(share('slider') > 0.3 && share('slider') < 0.5, `滑块应占四成左右，实际 ${(share('slider') * 100).toFixed(0)}%`);
-    assert.ok(share('click-text') > 0.3 && share('click-text') < 0.5, `点字应占四成左右，实际 ${(share('click-text') * 100).toFixed(0)}%`);
+    console.log(`      auto 出 ${N} 道：滑块 ${counts.slider}、点字 ${counts['click-text']}、蓄力 ${counts.hold}、接力 ${counts.chain}、闪现 ${counts.flash}`);
+    // 600 次抽样、一成的那两类标准差约 7 个（1.2 个百分点），区间按 ±3 个标准差给。
+    assert.ok(share('hold') > 0.14 && share('hold') < 0.26, `蓄力题应占两成左右，实际 ${(share('hold') * 100).toFixed(1)}%`);
+    assert.ok(share('slider') > 0.22 && share('slider') < 0.38, `滑块应占三成左右，实际 ${(share('slider') * 100).toFixed(1)}%`);
+    assert.ok(share('click-text') > 0.22 && share('click-text') < 0.38, `点字应占三成左右，实际 ${(share('click-text') * 100).toFixed(1)}%`);
+    assert.ok(share('chain') > 0.04 && share('chain') < 0.17, `接力应占一成左右，实际 ${(share('chain') * 100).toFixed(1)}%`);
+    assert.ok(share('flash') > 0.04 && share('flash') < 0.17, `闪现应占一成左右，实际 ${(share('flash') * 100).toFixed(1)}%`);
     // 显式要蓄力题：给的就是蓄力题，题面带着这一轮的参数。
     const hold = body<{ kind: string; hold?: { step: number; rounds: number; phase: string; track: { track: number; zoneWidth: number } } }>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'hold' }));
     assert.equal(hold.kind, 'hold');
     assert.deepEqual([hold.hold?.step, hold.hold?.rounds, hold.hold?.phase], [1, 3, 'ready']);
     assert.equal(hold.hold?.track.zoneWidth, 48, '高亮区 48 像素宽');
-    // 站长把蓄力题关掉之后：auto 和显式要它都回落到别的题型。
-    // 只改内存里的 rt 不够：站点缓存的 TTL 是 2 秒，前面 draw(400) 就要三秒多，
-    // 这里的 HTTP 请求很可能重新从库里读策略（又变回开着），测试就会偶发地拿到蓄力题。
-    // 所以走接口存一版真正关掉蓄力题的策略，结束时再存回来。
+    // 站长把某几类关掉之后：auto 和显式要它都回落到别的题型。
+    // 只改内存里的 rt 不够：站点缓存的 TTL 是 2 秒，前面 draw(600) 就要好几秒，
+    // 这里的 HTTP 请求很可能重新从库里读策略（又变回开着），测试就会偶发地拿到被关掉的题。
+    // 所以走接口存一版真正关掉的策略，结束时再存回来。
     rt.policy.challenge.allowHold = false;
     await savePolicy({ challenge: { ...rt.policy.challenge, allowHold: false } });
     try {
       assert.equal(draw(40).hold, 0, '关掉之后 auto 不再出蓄力题');
-      assert.notEqual(body<{ kind: string }>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'hold' })).kind, 'hold', '显式要它也不给（回落到滑块或点字）');
+      assert.notEqual(body<{ kind: string }>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'hold' })).kind, 'hold', '显式要它也不给（回落到别的题型）');
     } finally {
       rt.policy.challenge.allowHold = true;
       await savePolicy({ challenge: { ...rt.policy.challenge, allowHold: true } });
+    }
+    rt.policy.challenge.allowChain = false;
+    rt.policy.challenge.allowFlash = false;
+    await savePolicy({ challenge: { ...rt.policy.challenge, allowChain: false, allowFlash: false } });
+    try {
+      const rest = draw(80);
+      assert.deepEqual([rest.chain, rest.flash], [0, 0], '关掉之后 auto 不再出接力和闪现');
+      assert.equal(body<{ kind: string }>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'chain' })).kind === 'chain', false, '显式要接力也不给');
+      assert.equal(body<{ kind: string }>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'flash' })).kind === 'flash', false, '显式要闪现也不给');
+    } finally {
+      rt.policy.challenge.allowChain = true;
+      rt.policy.challenge.allowFlash = true;
+      await savePolicy({ challenge: { ...rt.policy.challenge, allowChain: true, allowFlash: true } });
     }
   });
 

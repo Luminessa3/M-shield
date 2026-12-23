@@ -1,12 +1,14 @@
-import type { ClickGlyph, ClickTextPuzzle, HoldPuzzle, SliderPuzzle } from '@mshield/protocol';
+import type { ChainPuzzle, ClickGlyph, ClickTextPuzzle, FlashPuzzle, HoldPuzzle, SliderPuzzle } from '@mshield/protocol';
 import { h, injectStyles } from '../common/dom';
 /**
- * 三道交互题：滑块拼图、点字、蓄力。
+ * 三种交互题：滑块拼图、点字类（点字、接力每一步、闪现）、蓄力。
  *
  * 滑块：背景图上缺了一块，把下面的拼块拖到缺口里。服务端只认拼块左边缘在背景图坐标系里的位置和拖动的轨迹。
- * 点字：一张壁纸背景上散着几个彩色的字（或符号），按提示的顺序点。客户端上报「点在了哪里」（题面坐标）、每次点击的时刻、
+ * 点字类：一张壁纸背景上散着几个彩色的字（或符号），按提示的顺序点。客户端上报「点在了哪里」（题面坐标）、每次点击的时刻、
  *       题目画好的时刻和指针的移动采样；每次点击是否落在要点的字上、点得像不像人，由服务端拿封存的字的位置和这些记录来判。
  *       点过的位置画一个带序号的圆圈（1、2、3…）。
+ *       接力（S6）：每步只有一个字要点，服务端答对才下发下一步，整条链 15 秒。
+ *       闪现（S4）：提示只显示 0.7 秒，之后凭记忆点，提示消失 4 秒内交卷（截止时刻在服务端）。
  * 蓄力：按住一个大按钮，一根指针在轨道上往返，指针进入高亮区时松手，连做三轮。
  *       按下、松开各上报一次；「算不算对」只看服务端收到这两次请求的时刻，客户端报的时间只用于一致性核对。
  */
@@ -36,6 +38,8 @@ export interface PuzzleAnswer {
   keyboard?: boolean;
   /** 蓄力题：这一次上报的是按下还是松开（在 answer 里），以及客户端估计的服务端时刻（只做一致性核对）。 */
   hold?: { step: number; seq: number; at: number; down?: number };
+  /** 接力题：这一步是第几步。服务端要求它和下发的序号一致。 */
+  step?: number;
 }
 
 export interface PuzzleOptions {
@@ -48,6 +52,14 @@ export interface PuzzleOptions {
    * 不影响判定：服务端按自己的到达时刻判，对时误差由松手窗口吸收。
    */
   latencyMs?: number;
+  /** 题面上方那行标题（默认「点字验证」）。 */
+  title?: string;
+}
+
+/** 闪现题额外要一个「再看一次」的回调：组件和防护盾的接口不同，由调用方发请求。 */
+export interface FlashOptions extends PuzzleOptions {
+  /** 第 seq 次重看。返回还剩几次；error 表示这次不给看（次数用完、题目过期等）。 */
+  reveal?: (seq: number) => Promise<{ revealsLeft?: number; revealsMax?: number; deadline?: number; error?: string }>;
 }
 
 /** 题目被取消时抛的错误。调用方据此直接换题，不计入失败。 */
@@ -330,22 +342,61 @@ function drawCrosshair(ctx: CanvasRenderingContext2D, x: number, y: number, scal
 }
 
 /**
- * 点字题。按提示的顺序在题面上点击。返回的 answer 是 { points: [[x, y], …] }，坐标是题面的逻辑坐标；
- * 另外带上指针在题面上移动的轨迹 [毫秒, x, y]，服务端拿它看操作像不像人。
+ * 点字类题面（点字、接力每一步、闪现）的公共交互。三种题的题面形状一样：一张壁纸 + 几个变形字 +
+ * 一行提示，按顺序点其中的几个字。差别只在「提示怎么显示、什么时候截止、点几个」：
+ *   - 点字：提示常显，点 3 个；
+ *   - 接力：每步只有一个字要点，整条链 15 秒；
+ *   - 闪现：提示只显示 0.7 秒，点 3 个，提示消失之后 4 秒截止。
  *
- * 操作：鼠标或手指点；也可以用键盘——方向键移动十字光标，回车落点，退格撤销。
- * 点在已有的圆圈上是把它去掉。
+ * 返回值里 answer 是 { points: [[x, y], …] }（题面逻辑坐标），另外带指针轨迹、每次点击的记录、
+ * 题目画好的时刻；服务端拿这些判「点没点对」和「点得像不像人」。
+ *
+ * 操作：鼠标或手指点；也可以用键盘——方向键移动十字光标，回车落点，退格撤销。点在已有的圆圈上是把它去掉。
  */
-export function renderClickText(container: HTMLElement, puzzle: ClickTextPuzzle, assetBase: string, options: PuzzleOptions = {}): Promise<PuzzleAnswer> {
+export interface GlyphCanvasHint {
+  /** 已经点了几个。 */
+  clicked: number;
+  /** 一共要点几个。 */
+  wanted: number;
+  /** 离截止还有多久（毫秒）。没有限时就是 null。 */
+  leftMs: number | null;
+}
+
+interface GlyphCanvasSpec {
+  width: number;
+  height: number;
+  background: { url: string; w: number; h: number };
+  glyphs: ClickGlyph[];
+  /** 要按顺序点几个字。点够了就自动交卷。 */
+  wanted: number;
+  /** 题面上方的标题行。null 表示调用方自己画了标题（headless）。 */
+  head: HTMLElement | null;
+  /** 「请依次点击 xxx」那一行。由调用方画好，核心只负责摆位置（闪现要能把它换掉）。 */
+  prompt: HTMLElement;
+  /** 底栏里除了「撤销」之外的按钮（闪现的「再看一次」）。 */
+  extraButtons?: HTMLElement[];
+  /** 点了几下之后提示行写什么。 */
+  hintText: (hint: GlyphCanvasHint) => string;
+  /** 截止时刻（服务端毫秒）。给了就显示倒计时，到点自动交卷（过没过由服务端判）。 */
+  deadline?: number;
+  /** 服务端时间的估计（毫秒），只用来算倒计时。 */
+  serverNow?: number;
+  /** 字都画出来的那一刻回调。闪现的提示从这时开始计时消失。 */
+  onReady?: () => void;
+  /** 画布的读屏说明。 */
+  ariaLabel: string;
+}
+
+function renderGlyphCanvas(container: HTMLElement, spec: GlyphCanvasSpec, assetBase: string, options: PuzzleOptions): Promise<PuzzleAnswer> {
   injectStyles();
   return new Promise((resolve, reject) => {
-    const displayWidth = Math.max(240, Math.min(container.clientWidth || 320, puzzle.width));
+    const displayWidth = Math.max(240, Math.min(container.clientWidth || 320, spec.width));
     // scale：题面的逻辑像素 → 屏幕像素。交卷的坐标按逻辑像素上报。
-    const scale = displayWidth / puzzle.width;
-    const displayHeight = Math.round(puzzle.height * scale);
+    const scale = displayWidth / spec.width;
+    const displayHeight = Math.round(spec.height * scale);
     const dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
 
-    const canvas = h('canvas', { class: 'ms-canvas', tabindex: '0', role: 'img', 'aria-label': '点字验证。按提示的顺序点击文字或符号；也可以用方向键移动光标、按回车落点。' });
+    const canvas = h('canvas', { class: 'ms-canvas', tabindex: '0', role: 'img', 'aria-label': spec.ariaLabel });
     canvas.style.width = `${displayWidth}px`;
     canvas.style.height = `${displayHeight}px`;
     canvas.width = Math.round(displayWidth * dpr);
@@ -357,15 +408,14 @@ export function renderClickText(container: HTMLElement, puzzle: ClickTextPuzzle,
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const prompt = h('div', { class: 'ms-prompt' }, h('span', { style: 'background:none;color:#666;font-weight:400' }, '请依次点击'), ...puzzle.prompt.map((c: string) => h('span', {}, c)));
     const undo = h('button', { type: 'button', 'aria-label': '撤销上一个', disabled: true }, '撤销');
-    // 题面（画布 + 下面一行提示和「撤销」）占的宽度和画布一样，居中放，提示语的中心和画布对齐。
     const hint = h('div', { class: 'ms-hint', 'aria-live': 'polite' }, '正在加载题目…');
-    const foot = h('div', { class: 'ms-click-foot' }, hint, undo);
+    const foot = h('div', { class: 'ms-click-foot' }, hint, ...(spec.extraButtons ?? []), undo);
+    // 题面（画布 + 下面一行提示和按钮）占的宽度和画布一样，居中放，提示语的中心和画布对齐。
     const body = h('div', { class: 'ms-click-body', style: `width:${displayWidth}px` }, canvas, foot);
-    container.replaceChildren(...(options.headless ? [] : [h('div', { class: 'ms-pop-head' }, h('b', {}, '点字验证'))]), prompt, body);
+    container.replaceChildren(...(spec.head ? [spec.head] : []), spec.prompt, body);
 
-    const wanted = puzzle.prompt.length;
+    const wanted = spec.wanted;
     const points: ClickPoint[] = [];
     const trail: Trail = [];
     /** 每次点击的时刻和位置，和 points 一一对应。服务端拿它看点击的节奏像不像人。 */
@@ -382,12 +432,17 @@ export function renderClickText(container: HTMLElement, puzzle: ClickTextPuzzle,
     let cursor: ClickPoint | null = null;
     // 上报的坐标留一位小数。取整的话，沿斜线匀速挪过去的指针在记录里每一步长短不一，服务端就认不出「匀速」。
     const round1 = (v: number): number => Math.round(v * 10) / 10;
+    // 服务端时间的估计值：只影响画面上的倒计时，不影响判定。
+    const skew = spec.serverNow === undefined ? 0 : spec.serverNow - performance.now();
+    let ticker: ReturnType<typeof setInterval> | null = null;
+
+    const leftMs = (): number | null => (spec.deadline === undefined ? null : Math.round(spec.deadline - (performance.now() + skew)));
 
     const toLogical = (clientX: number, clientY: number): ClickPoint => {
       const rect = canvas.getBoundingClientRect();
       return [(clientX - rect.left) / scale, (clientY - rect.top) / scale];
     };
-    const clamp = (p: ClickPoint): ClickPoint => [Math.max(0, Math.min(puzzle.width, p[0])), Math.max(0, Math.min(puzzle.height, p[1]))];
+    const clamp = (p: ClickPoint): ClickPoint => [Math.max(0, Math.min(spec.width, p[0])), Math.max(0, Math.min(spec.height, p[1]))];
 
     const draw = (): void => {
       ctx.clearRect(0, 0, displayWidth, displayHeight);
@@ -412,8 +467,29 @@ export function renderClickText(container: HTMLElement, puzzle: ClickTextPuzzle,
 
     const updateHint = (): void => {
       if (!images) return;
-      hint.textContent = points.length === 0 ? `按顺序点击 ${wanted} 个字或符号` : `已点击 ${points.length} / ${wanted}`;
+      hint.textContent = spec.hintText({ clicked: points.length, wanted, leftMs: leftMs() });
       undo.disabled = finished || points.length === 0;
+    };
+
+    /** 交卷：把点过的位置和记录收好交出去。点够了、或者到了截止时刻都走这里。 */
+    const submit = (): void => {
+      if (finished) return;
+      finished = true;
+      hint.textContent = '正在确认…';
+      if (ticker) clearInterval(ticker);
+      ticker = null;
+      // 让最后一个圆圈先画出来。
+      setTimeout(() => {
+        cleanup();
+        resolve({
+          answer: { points: points.map((q) => [q[0], q[1]] as ClickPoint) },
+          ...(trail.length > 1 ? { trail } : {}),
+          clicks: clicks.map((c) => ({ t: c.t, x: c.x, y: c.y })),
+          readyAt,
+          touch: usedTouch,
+          keyboard: usedKeyboard,
+        });
+      }, 200);
     };
 
     /** 在某个位置落一个点。点在已有的圆圈上：去掉那个圆圈。via 说明是点的还是按键盘落的。 */
@@ -438,22 +514,7 @@ export function renderClickText(container: HTMLElement, puzzle: ClickTextPuzzle,
       trail.push([now, at[0], at[1]]);
       draw();
       updateHint();
-      if (points.length === wanted) {
-        finished = true;
-        hint.textContent = '正在确认…';
-        // 让最后一个圆圈先画出来。
-        setTimeout(() => {
-          cleanup();
-          resolve({
-            answer: { points: points.map((q) => [q[0], q[1]] as ClickPoint) },
-            ...(trail.length > 1 ? { trail } : {}),
-            clicks: clicks.map((c) => ({ t: c.t, x: c.x, y: c.y })),
-            readyAt,
-            touch: usedTouch,
-            keyboard: usedKeyboard,
-          });
-        }, 200);
-      }
+      if (points.length === wanted) submit();
     };
 
     const onDown = (ev: PointerEvent): void => {
@@ -470,13 +531,13 @@ export function renderClickText(container: HTMLElement, puzzle: ClickTextPuzzle,
       if (now - lastSample < 16 || trail.length >= 600) return;
       lastSample = now;
       const p = toLogical(ev.clientX, ev.clientY);
-      if (p[0] < 0 || p[1] < 0 || p[0] > puzzle.width || p[1] > puzzle.height) return;
+      if (p[0] < 0 || p[1] < 0 || p[0] > spec.width || p[1] > spec.height) return;
       trail.push([Math.round(now), round1(p[0]), round1(p[1])]);
     };
     const onKey = (ev: KeyboardEvent): void => {
       if (!images) return;
       const step = ev.shiftKey ? 2 : 8;
-      if (!cursor) cursor = [puzzle.width / 2, puzzle.height / 2];
+      if (!cursor) cursor = [spec.width / 2, spec.height / 2];
       switch (ev.key) {
         case 'ArrowLeft':
           cursor = clamp([cursor[0] - step, cursor[1]]);
@@ -519,6 +580,8 @@ export function renderClickText(container: HTMLElement, puzzle: ClickTextPuzzle,
     const cleanup = (): void => {
       // 收尾之后不再做任何事：图片晚到了也不画。
       finished = true;
+      if (ticker) clearInterval(ticker);
+      ticker = null;
       canvas.removeEventListener('pointerdown', onDown);
       canvas.removeEventListener('pointermove', onMove);
       canvas.removeEventListener('keydown', onKey);
@@ -532,18 +595,29 @@ export function renderClickText(container: HTMLElement, puzzle: ClickTextPuzzle,
     draw();
     detachAbort = watchAbort(options, cleanup, reject);
 
+    // 限时题：每 200 毫秒刷新一次倒计时，到点自动交卷（服务端按到达时刻判，这里只是别让访客干等着）。
+    if (spec.deadline !== undefined) {
+      ticker = setInterval(() => {
+        if (finished) return;
+        updateHint();
+        const left = leftMs();
+        if (left !== null && left <= 0) submit();
+      }, 200);
+    }
+
     // 加载背景和字形图。字形可能合在图集里，按地址去重。
-    const bgUrl = assetUrl(puzzle.background.url, assetBase);
-    const glyphUrls = [...new Set(puzzle.glyphs.map((g) => assetUrl(g.img, assetBase)))];
+    const bgUrl = assetUrl(spec.background.url, assetBase);
+    const glyphUrls = [...new Set(spec.glyphs.map((g) => assetUrl(g.img, assetBase)))];
     Promise.all([loadImage(bgUrl), ...glyphUrls.map((url) => loadImage(url))])
       .then(([bg, ...loaded]) => {
         if (finished) return;
         const byUrl = new Map(glyphUrls.map((url, i) => [url, loaded[i]!]));
-        images = { bg, glyphs: puzzle.glyphs.map((glyph) => ({ glyph, img: byUrl.get(assetUrl(glyph.img, assetBase))! })) };
+        images = { bg, glyphs: spec.glyphs.map((glyph) => ({ glyph, img: byUrl.get(assetUrl(glyph.img, assetBase))! })) };
         draw();
         updateHint();
         // 字画出来了，题目才算准备好。反应时间从这里开始算。
         readyAt = Math.round(performance.now() - startedAt);
+        spec.onReady?.();
       })
       .catch((err: unknown) => {
         if (finished) return;
@@ -552,6 +626,157 @@ export function renderClickText(container: HTMLElement, puzzle: ClickTextPuzzle,
         reject(err instanceof Error ? err : new Error('题目没有加载出来'));
       });
   });
+}
+
+/** 「再看一次」剩下的次数写成一句话。 */
+function revealsLabel(left: number): string {
+  return left > 0 ? `再看一次提示（剩 ${left} 次）` : '没有再看一次的机会了';
+}
+
+/** 把倒计时拼进提示行。 */
+function withLeft(text: string, leftMs: number | null): string {
+  if (leftMs === null) return text;
+  const seconds = Math.max(0, leftMs / 1000);
+  return `${text} · 剩 ${seconds.toFixed(1)} 秒`;
+}
+
+export function renderClickText(container: HTMLElement, puzzle: ClickTextPuzzle, assetBase: string, options: PuzzleOptions = {}): Promise<PuzzleAnswer> {
+  const prompt = h('div', { class: 'ms-prompt' }, h('span', { style: 'background:none;color:#666;font-weight:400' }, '请依次点击'), ...puzzle.prompt.map((c: string) => h('span', {}, c)));
+  return renderGlyphCanvas(
+    container,
+    {
+      width: puzzle.width,
+      height: puzzle.height,
+      background: puzzle.background,
+      glyphs: puzzle.glyphs,
+      wanted: puzzle.prompt.length,
+      head: options.headless ? null : h('div', { class: 'ms-pop-head' }, h('b', {}, options.title ?? '点字验证')),
+      prompt,
+      hintText: ({ clicked, wanted }) => (clicked === 0 ? `按顺序点击 ${wanted} 个字或符号` : `已点击 ${clicked} / ${wanted}`),
+      ariaLabel: '点字验证。按提示的顺序点击文字或符号；也可以用方向键移动光标、按回车落点。',
+    },
+    assetBase,
+    options,
+  );
+}
+
+/**
+ * 接力题的一步：四个字点一个。题面和点字题一样，只是只有一个目标字、整条链有截止时刻。
+ * 交卷时额外带 step（第几步），服务端要求它和下发的那一步一致。
+ */
+export function renderChain(container: HTMLElement, puzzle: ChainPuzzle, assetBase: string, options: PuzzleOptions = {}): Promise<PuzzleAnswer> {
+  const stepText = `第 ${puzzle.step}/${puzzle.steps} 步`;
+  const prompt = h('div', { class: 'ms-prompt' }, h('span', { style: 'background:none;color:#666;font-weight:400' }, '请点出'), ...puzzle.prompt.map((c: string) => h('span', {}, c)));
+  return renderGlyphCanvas(
+    container,
+    {
+      width: puzzle.width,
+      height: puzzle.height,
+      background: puzzle.background,
+      glyphs: puzzle.glyphs,
+      wanted: 1,
+      head: options.headless ? null : h('div', { class: 'ms-pop-head' }, h('b', {}, `${stepText}：请点字`)),
+      prompt,
+      hintText: ({ clicked, leftMs }) => withLeft(clicked === 0 ? `${stepText}，点出提示里的那个字` : `${stepText} 已点击，正在确认`, leftMs),
+      deadline: puzzle.deadline,
+      serverNow: puzzle.serverNow,
+      ariaLabel: `接力验证${stepText}。按提示点出那个字；也可以用方向键移动光标、按回车落点。`,
+    },
+    assetBase,
+    options,
+  ).then((answer) => ({ ...answer, step: puzzle.step }));
+}
+
+/**
+ * 闪现题：六个字、按顺序点三个。提示只显示 hintMs（0.7 秒）就从 DOM 里整个拿掉——
+ * 留在里面的话，随便截一次图或者读一次页面就拿到答案了。之后凭记忆点，提示消失 4 秒内交卷（服务端判）。
+ * 「再看一次」要服务端记一次（走 options.reveal），最多 revealsMax 次，而且不会延长截止时刻。
+ */
+export function renderFlash(container: HTMLElement, puzzle: FlashPuzzle, assetBase: string, options: FlashOptions = {}): Promise<PuzzleAnswer> {
+  injectStyles();
+  let revealsLeft = puzzle.revealsMax;
+  let seq = 0;
+  let hiding: ReturnType<typeof setTimeout> | null = null;
+  let hintVisible = false;
+  const prompt = h('div', { class: 'ms-prompt' });
+  // 字还没画出来（提示还没开始显示）时不能点「再看一次」：那会把一次机会浪费在「还没看到第一个提示」上。
+  const revealButton = h('button', { type: 'button', class: 'ms-reveal', disabled: true }, revealsLabel(revealsLeft));
+
+  const showPrompt = (): void => {
+    hintVisible = true;
+    prompt.replaceChildren(h('span', { style: 'background:none;color:#666;font-weight:400' }, '请依次点击'), ...puzzle.prompt.map((ch: string) => h('span', {}, ch)));
+    // 只有提示在显示的时候才关掉「再看一次」：这会儿没必要再要一次。
+    revealButton.disabled = true;
+  };
+  const hidePrompt = (): void => {
+    hintVisible = false;
+    // 整个换掉，DOM 里不留答案。
+    prompt.replaceChildren(h('span', { style: 'background:none;color:#666;font-weight:400' }, '提示已隐藏，凭记忆点出刚才那三个字'));
+    revealButton.textContent = revealsLabel(revealsLeft);
+    revealButton.disabled = revealsLeft <= 0;
+  };
+  const showForAWhile = (): void => {
+    if (hiding) clearTimeout(hiding);
+    showPrompt();
+    hiding = setTimeout(hidePrompt, puzzle.hintMs);
+  };
+
+  revealButton.addEventListener('click', () => {
+    if (hintVisible || revealsLeft <= 0 || !options.reveal) return;
+    revealButton.disabled = true;
+    void options
+      .reveal(seq + 1)
+      .then((res) => {
+        if (typeof res.revealsLeft === 'number') revealsLeft = res.revealsLeft;
+        if (res.error) {
+          revealButton.textContent = '再看一次不可用';
+          revealButton.disabled = true;
+          return;
+        }
+        seq += 1;
+        showForAWhile();
+      })
+      .catch(() => {
+        revealButton.textContent = '再看一次不可用';
+        revealButton.disabled = true;
+      });
+  });
+
+  const finished = renderGlyphCanvas(
+    container,
+    {
+      width: puzzle.width,
+      height: puzzle.height,
+      background: puzzle.background,
+      glyphs: puzzle.glyphs,
+      wanted: puzzle.prompt.length,
+      head: options.headless ? null : h('div', { class: 'ms-pop-head' }, h('b', {}, '闪现验证')),
+      prompt,
+      extraButtons: [revealButton],
+      hintText: ({ clicked, wanted, leftMs }) => withLeft(clicked === 0 ? (hintVisible ? '看仔细，提示马上消失' : `按记忆点出那 ${wanted} 个字`) : `已点击 ${clicked} / ${wanted}`, leftMs),
+      deadline: puzzle.deadline,
+      serverNow: puzzle.serverNow,
+      // 提示从字画出来那一刻开始计时：图片还没加载完就先扣时间，真人会觉得提示一闪而过。
+      onReady: () => showForAWhile(),
+      ariaLabel: '闪现验证。提示只显示很短的时间，之后凭记忆按顺序点击那三个字；也可以用方向键移动光标、按回车落点。',
+    },
+    assetBase,
+    options,
+  );
+  const stopTimers = (): void => {
+    if (hiding) clearTimeout(hiding);
+    hiding = null;
+  };
+  return finished.then(
+    (answer) => {
+      stopTimers();
+      return answer;
+    },
+    (err: unknown) => {
+      stopTimers();
+      throw err;
+    },
+  );
 }
 
 // ---------- 蓄力（按住，指针进入高亮区时松手） ----------

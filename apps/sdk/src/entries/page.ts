@@ -1,10 +1,10 @@
 import type { CaptchaChallenge, ShieldStep } from '@mshield/protocol';
 import { RETURN_TOKEN_PARAM } from '@mshield/protocol/constants';
-import { apiBaseFromScript } from '../common/api';
+import { askReveal, apiBaseFromScript } from '../common/api';
 import { BehaviorTracker } from '../common/behavior';
 import { h, injectStyles } from '../common/dom';
 import { runShieldFlow, type FlowHandlers, type FlowResult } from '../common/flow';
-import { renderClickText, renderHold, renderSlider } from '../common/puzzle';
+import { renderChain, renderClickText, renderFlash, renderHold, renderSlider } from '../common/puzzle';
 import { noteReload } from '../common/reload';
 
 /**
@@ -89,6 +89,8 @@ function makeHandlers(cfg: PageConfig, tracker: BehaviorTracker): FlowHandlers {
       try {
         if (challenge.kind === 'slider' && challenge.slider) return await renderSlider(box, challenge.slider, origin);
         if (challenge.kind === 'click-text' && challenge.clickText) return await renderClickText(box, challenge.clickText, origin);
+        if (challenge.kind === 'chain' && challenge.chain) return await renderChain(box, challenge.chain, origin);
+        if (challenge.kind === 'flash' && challenge.flash) return await renderFlash(box, challenge.flash, origin, { reveal: (seq) => askReveal({ api: cfg.api, sitekey: cfg.sitekey, challengeId: challenge.challengeId, seq, behavior: tracker.report() }) });
         if (challenge.kind === 'hold' && challenge.hold) return await renderHold(box, challenge.hold, { latencyMs });
       } catch {
         throw new Error('题目显示失败，请刷新页面重试。');

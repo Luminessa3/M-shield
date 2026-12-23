@@ -1,7 +1,8 @@
-import type { CaptchaChallenge, CaptchaKind, CaptchaVerifyResult, ChallengeKindParam, ListEntryDto, PathRule, PathRuleAction, ShieldStep, ShieldStartBody, ShieldVerifyBody, SiteMode, SiteverifyError, SiteverifyResult } from '@mshield/protocol';
+import type { CaptchaChallenge, CaptchaKind, CaptchaVerifyResult, ChallengeKindParam, FlashRevealResult, ListEntryDto, PathRule, PathRuleAction, ShieldStep, ShieldStartBody, ShieldVerifyBody, SiteMode, SiteverifyError, SiteverifyResult } from '@mshield/protocol';
 import {
   analyzeClickTrail,
   analyzeSliderTrail,
+  CHAIN_STEP_MAX_MS,
   checkClickOrder,
   checkSlider,
   clickTrailFeatures,
@@ -13,12 +14,17 @@ import {
   evaluateServerSignals,
   firstClickMiss,
   firstMatchingRule,
+  FLASH_ANSWER_MS,
+  FLASH_MAX_REVEALS,
   HOLD_MIN_HOLD_MS,
   holdWindowMs,
   ipInCidr,
   ipPrefix,
   issueToken,
+  judgeChainStepTiming,
+  judgeFlashTiming,
   judgeHold,
+  NO_CLICK_RECORD,
   normalizeBehavior,
   normalizeClickTrail,
   normalizeEnvReport,
@@ -39,8 +45,8 @@ import {
 } from '@mshield/shield-core';
 import type { Db } from '../db/db';
 import { recordClickTrailSample } from '../modules/clickTrailStats';
-import { blockUntil, blockedFor, bumpRates, clearRates, consumeChallenge, readRates } from './rate';
-import { armHold, issueClickText, issueHold, issueSlider, nextHoldRound, openPuzzle, type AssetPack, type SealedPuzzle } from './puzzles';
+import { blockUntil, blockedFor, bumpRates, clearRates, consumeChallenge, readRates, usedChallenges } from './rate';
+import { armHold, issueChain, issueClickText, issueFlash, issueHold, issueSlider, nextChainStep, nextHoldRound, openPuzzle, type AssetPack, type SealedChain, type SealedFlash, type SealedPuzzle } from './puzzles';
 import type { SiteRuntime } from './store';
 import type { Visitor } from './visitor';
 
@@ -118,6 +124,10 @@ export const SIGNAL_LABELS: Record<string, string> = {
   'hold.clock': '上报的时间对不上',
   'hold.short': '按住的时间太短',
   'hold.miss': '松手时指针没进过高亮区',
+  'chain.step': '接力的步骤不对',
+  'chain.slow': '接力这一步太慢',
+  'flash.late': '提示消失后磨蹭太久',
+  'flash.reveal': '看了提示',
   'list.block': '命中封禁名单',
   path: '路径规则',
   rule: '自定义规则',
@@ -191,7 +201,7 @@ export interface Outcome {
   continued?: boolean;
 }
 
-export type PuzzleFailure = 'invalid' | 'expired' | 'wrong' | 'unhuman' | 'blocked';
+export type PuzzleFailure = 'invalid' | 'expired' | 'wrong' | 'unhuman' | 'too-slow' | 'blocked';
 
 /**
  * 出题到第一次交卷/第一个事件的最短间隔（毫秒）。低于它说明题目根本没被看过：一张图渲染出来、
@@ -396,8 +406,8 @@ function kindOf(sealed: SealedPuzzle): ChallengeKindParam {
   return sealed.k === 'click' ? 'click-text' : sealed.k;
 }
 
-/** 点字题的答案：新式是点击的坐标，旧式（旧版脚本）是格子的编号。 */
-function normalizeClickAnswer(raw: unknown, sealed: Extract<SealedPuzzle, { k: 'click' }>): { kind: 'points'; points: ClickPoint[] } | { kind: 'ids'; ids: string[] } {
+/** 点字类题的答案：新式是点击的坐标，旧式（旧版脚本）是格子的编号。点字、接力、闪现三种题共用。 */
+function normalizeClickAnswer(raw: unknown): { kind: 'points'; points: ClickPoint[] } | { kind: 'ids'; ids: string[] } {
   if (typeof raw === 'object' && raw !== null && !Array.isArray(raw) && Array.isArray((raw as { points?: unknown }).points)) {
     const points = (raw as { points: unknown[] }).points.slice(0, 12).map((p): ClickPoint => {
       const pair = Array.isArray(p) ? p : [];
@@ -439,11 +449,15 @@ function powStep(rt: SiteRuntime, visitor: Visitor, level: 'silent' | 'light', r
 export type IssuedPuzzle = { challenge: CaptchaChallenge; sealed: SealedPuzzle };
 
 /**
- * auto 时的分配比例：滑块 40%、点字 40%、蓄力 20%。
- * 蓄力题占两成的理由：它是唯一完全不依赖客户端时钟的题（成本低、键盘和触屏都能做），
- * 但触屏和慢网络的体验比前两种更吃时间精度，先小比例上线，看失败率再调。
+ * auto 时的分配比例：滑块 30%、点字 30%、蓄力 20%、接力 10%、闪现 10%。
+ * 理由：
+ *   - 滑块和点字是基线，各留三成，保证绝大多数访客看到的还是熟悉的两道题；
+ *   - 蓄力题是唯一完全不依赖客户端时钟的题，但触屏和慢网络更吃时间精度，维持两成；
+ *   - 接力题每步都要重新看图、错误相乘，对 1 秒档代理更贵，但它每题要两三次往返，慢网络体验差一些，先给一成；
+ *   - 闪现题要凭记忆、读屏用户做不了，是最容易误伤的一类，给一成就够收集数据，站长可以关掉。
+ * 这一组数字要和测试里的分布对上（见 test/shield.test.ts 的「自动出题」用例）。
  */
-const AUTO_SHARE: Record<CaptchaKind, number> = { slider: 0.4, 'click-text': 0.4, hold: 0.2 };
+const AUTO_SHARE: Record<CaptchaKind, number> = { slider: 0.3, 'click-text': 0.3, hold: 0.2, chain: 0.1, flash: 0.1 };
 
 /** 按权重随机排一个不重复的顺序（不放回抽样）。 */
 function weightedOrder(shares: Record<CaptchaKind, number>, random: () => number = Math.random): CaptchaKind[] {
@@ -469,16 +483,20 @@ function weightedOrder(shares: Record<CaptchaKind, number>, random: () => number
 /** 出一道交互题。想出的那种题素材不够、或者站点关掉了那种题时，换另一种。都没有就返回 null。 */
 export function issueInteractive(rt: SiteRuntime, deps: EngineDeps, visitor: Visitor, now: Date, requested?: ChallengeKindParam): IssuedPuzzle | null {
   const binding = powBinding(rt.powKey, visitor.prefix, visitor.uaHash);
-  // 蓄力题不需要素材，素材包空了也出得来；另外两种素材不够时会返回 null，走 fallback。
+  // 蓄力、接力、闪现都不需要素材；滑块和点字素材不够时会返回 null，走 fallback。
   const makers: Record<CaptchaKind, () => IssuedPuzzle | null> = {
     slider: () => issueSlider(deps.pack, rt.puzzleKey, binding, now),
     'click-text': () => issueClickText(deps.pack, rt.puzzleKey, binding, now),
     hold: () => issueHold(rt.puzzleKey, binding, now),
+    chain: () => issueChain(deps.pack, rt.puzzleKey, binding, now),
+    flash: () => issueFlash(deps.pack, rt.puzzleKey, binding, now),
   };
-  const allowed = (kind: CaptchaKind): boolean => (kind === 'hold' ? rt.policy.challenge.allowHold : true);
+  // 三个开关默认都开（老策略里没有这几个字段时也当成开）。
+  const allowed = (kind: CaptchaKind): boolean =>
+    kind === 'hold' ? rt.policy.challenge.allowHold !== false : kind === 'chain' ? rt.policy.challenge.allowChain !== false : kind === 'flash' ? rt.policy.challenge.allowFlash !== false : true;
   const want = requested && requested !== 'auto' ? requested : rt.policy.challenge.interactiveType;
-  // 站点关掉蓄力题时，就算客户端点名要蓄力也回到自动分配（别让它变成一个绕开关的入口）。
-  const effective = want === 'hold' && !allowed('hold') ? 'auto' : want;
+  // 站点关掉某种题时，就算客户端点名要它也回到自动分配（别让它变成一个绕开关的入口）。
+  const effective = want !== 'auto' && !allowed(want) ? 'auto' : want;
   const order = effective === 'auto' ? weightedOrder(AUTO_SHARE) : [effective, ...weightedOrder(AUTO_SHARE)];
   for (const kind of order) {
     if (!allowed(kind)) continue;
@@ -856,7 +874,7 @@ export async function verifyShield(deps: EngineDeps, rt: SiteRuntime, visitor: V
   if (pre) return { step: pre.step, why: 'blocked', event: { mode: policy.mode, kind: 'request', action: 'block', reasons: pre.reasons, score: 100, hasToken: false, trace: makeTrace(pre.stages, pre.signals) } };
 
   if (body.challengeId) {
-    return verifyPuzzle(deps, rt, visitor, { challengeId: body.challengeId, answer: body.answer, trail: body.trail, clicks: body.clicks, readyAt: body.readyAt, touch: body.touch, keyboard: body.keyboard, hold: body.hold, env: body.env, behavior: body.behavior }, { now, nowSec, captcha: false });
+    return verifyPuzzle(deps, rt, visitor, { challengeId: body.challengeId, answer: body.answer, trail: body.trail, clicks: body.clicks, readyAt: body.readyAt, touch: body.touch, keyboard: body.keyboard, hold: body.hold, step: body.step, env: body.env, behavior: body.behavior }, { now, nowSec, captcha: false });
   }
 
   // ---- 工作量证明 ----
@@ -918,6 +936,8 @@ export interface PuzzleAnswerBody {
   keyboard?: boolean;
   /** 蓄力题：这一次上报的是按下还是松开，以及客户端对时估计。 */
   hold?: unknown;
+  /** 接力题：这一步是第几步。 */
+  step?: unknown;
   env?: unknown;
   behavior?: unknown;
 }
@@ -968,8 +988,8 @@ async function verifyPuzzle(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor,
   }
 
   // 题刚出就到：题目不可能被看到，更不可能做对。按设计直接判这一次失败（不是「过期」，过期是不算失败的）。
-  // 蓄力题在下面的分支里逐个事件查（它的「出题时刻」每一阶段都不一样）。
-  if (sealed.k !== 'hold' && now.getTime() - sealed.iat < MIN_ANSWER_GAP_MS) {
+  // 蓄力题、接力题在下面的分支里逐个事件查（它们的「出题时刻」每一阶段都不一样）。
+  if (sealed.k !== 'hold' && sealed.k !== 'chain' && now.getTime() - sealed.iat < MIN_ANSWER_GAP_MS) {
     const gap = now.getTime() - sealed.iat;
     const fails = await noteFail();
     return puzzleFailure(deps, rt, visitor, now, {
@@ -989,12 +1009,13 @@ async function verifyPuzzle(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor,
   const priorFails = await currentFails();
   const client = clientSignals(visitor, body, true, { withBehavior: true });
   const extra: Signal[] = [];
+  /** 交卷请求的到达时刻。所有时间判定都只用它（客户端报的时间一概不信）。 */
+  const arrival = now.getTime();
   let ok = false;
   let human = true;
   let summary = '';
   if (sealed.k === 'hold') {
     const event = normalizeHoldEvent(body.hold);
-    const arrival = now.getTime();
     /** 蓄力题的失败：都算一次失败，换一道新的蓄力题（重新从头做三轮）。 */
     const failHold = async (key: string, text: string, why: PuzzleFailure): Promise<Outcome> => {
       const fails = await noteFail();
@@ -1043,6 +1064,65 @@ async function verifyPuzzle(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor,
     ok = true;
     human = true;
     summary = `${detail}；三轮都过`;
+  } else if (sealed.k === 'chain') {
+    // 接力：一步一个目标字。分三层判——有没有点击记录、是不是该答的那一步、时间对不对；
+    // 三层都过了才轮到「点没点中」和「点得像不像人」。
+    const normalized = normalizeClickTrail({ clicks: body.clicks, trail: body.trail, readyAt: body.readyAt });
+    /** 接力的失败：都算一次失败，换一条新链（从第一步重新开始）。 */
+    const failChain = async (key: string, text: string, why: PuzzleFailure): Promise<Outcome> => {
+      const fails = await noteFail();
+      return puzzleFailure(deps, rt, visitor, now, { fails, reasons: ['R_INTERACTIVE_FAIL'], score: 40, stages: [{ stage: 'challenge', verdict: 'fail', summary: text }], signals: [signal(key, 50, true, text)], eventOf, why, captcha, kind: 'chain' });
+    };
+    // 没有点击记录先判：和点字题一样按不像人处理。旧版脚本连 step 都没有，也走这一条，
+    // 免得「少发一个字段」变成绕过整项检查的办法。
+    if (!normalized) return failChain('click.trail', `${NO_CLICK_RECORD}（第 ${sealed.step} 步）`, 'unhuman');
+    // 步骤必须和服务端下发的那一步对上：还没轮到的步骤提前到达、步骤乱序都直接拒，整条链作废。
+    const step = typeof body.step === 'number' && Number.isFinite(body.step) ? Math.round(body.step) : null;
+    if (step !== sealed.step) {
+      return failChain('chain.step', `这一步应该是第 ${sealed.step} 步（共 ${sealed.steps} 步），收到的是${step === null ? '没报步骤' : `第 ${step} 步`}`, 'wrong');
+    }
+    const timing = judgeChainStepTiming({ issuedAt: sealed.iat, arrivedAt: arrival, deadline: sealed.deadline });
+    if (timing.why === 'expired') {
+      // 整条链超时：不算访客的失败，换一条新链（和蓄力题整链过期一样）。
+      return puzzleFailure(deps, rt, visitor, now, { fails: await currentFails(), reasons: ['R_POW_INVALID'], score: 20, stages: [{ stage: 'challenge', verdict: 'fail', summary: `整条链超过 15 秒（第 ${sealed.step} 步到达时已经晚了 ${-timing.chainLeftMs} 毫秒）` }], signals: [], eventOf, why: 'expired', captcha, kind: 'chain' });
+    }
+    if (!timing.ok) {
+      const text = `第 ${sealed.step}/${sealed.steps} 步：${timing.why === 'early' ? `题刚出 ${timing.stepMs} 毫秒就交卷了` : `这一步用了 ${timing.stepMs} 毫秒，超过 ${CHAIN_STEP_MAX_MS} 毫秒`}`;
+      return failChain(timing.why === 'early' ? 'puzzle.early' : 'chain.slow', text, timing.why === 'early' ? 'unhuman' : 'too-slow');
+    }
+    const answer = normalizeClickAnswer(body.answer);
+    if (answer.kind === 'points') {
+      ok = firstClickMiss(answer.points, sealed.targets) === null;
+      summary = ok ? `第 ${sealed.step}/${sealed.steps} 步点对了（到达用了 ${timing.stepMs} 毫秒）` : `第 ${sealed.step}/${sealed.steps} 步没有点在这个字上（点了 ${answer.points.length} 次）`;
+    } else {
+      // 旧版脚本上报的是格子的编号。
+      ok = checkClickOrder(answer.ids, sealed.order);
+      summary = ok ? `第 ${sealed.step}/${sealed.steps} 步点击正确` : `第 ${sealed.step}/${sealed.steps} 步点的不是这个字`;
+    }
+    if (!ok) extra.push(signal('click.wrong', 60, true, summary));
+    // 怎么点的：和点字题同一套检查。每步只点一下，所以能查的只有反应时间（触屏连移动都不查）。
+    const keyboard = body.keyboard === true && normalizeBehavior(body.behavior).key > 0;
+    const touch = body.touch === true && (visitor.mobile || normalizeEnvReport(body.env).touch > 0);
+    const trail = analyzeClickTrail(normalized, { touch, expected: answer.kind === 'points' ? answer.points.length : undefined });
+    human = keyboard || trail.human;
+    void recordClickTrailSample(deps.db, rt.site.id, {
+      human,
+      outcome: ok && human ? 'passed' : 'failed',
+      ...clickTrailFeatures(normalized),
+      touch,
+      keyboard,
+      reasons: [...trail.reasons, ...trail.notes],
+    }).catch(() => undefined);
+    if (!human) {
+      extra.push(signal('click.trail', 50, true, trail.reasons.join('；')));
+      summary += `；${trail.reasons.join('；')}`;
+    }
+    if (ok && human && sealed.step < sealed.steps) {
+      // 这一步过了、还有下一步：由服务端下发下一步（换一套字、换一个新的一次性编号），不算失败、也不记通过。
+      const next = nextChainStep(sealed, deps.pack, rt.puzzleKey, now);
+      if (!next) return { step: blockedStep(MESSAGES.unavailable, now), why: 'blocked' };
+      return { step: { status: 'interactive', challenge: next.challenge }, continued: true };
+    }
   } else if (sealed.k === 'slider') {
     const x = typeof body.answer === 'number' ? body.answer : Number.NaN;
     ok = checkSlider(x, sealed.x, sealed.w);
@@ -1059,7 +1139,16 @@ async function verifyPuzzle(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor,
       summary += `；${trail.reasons.join('；')}`;
     }
   } else {
-    const answer = normalizeClickAnswer(body.answer, sealed);
+    // 点字、闪现：都是「按顺序点在要的字上」+ 看点击方式。闪现多一条：提示消失 4 秒之后才交卷的直接拒。
+    if (sealed.k === 'flash') {
+      const late = judgeFlashTiming({ deadline: sealed.deadline, arrivedAt: arrival });
+      if (!late.ok) {
+        const fails = await noteFail();
+        const text = `提示消失 ${late.lateMs} 毫秒之后才交卷（限 ${FLASH_ANSWER_MS / 1000} 秒）`;
+        return puzzleFailure(deps, rt, visitor, now, { fails, reasons: ['R_INTERACTIVE_FAIL'], score: 40, stages: [{ stage: 'challenge', verdict: 'fail', summary: text }], signals: [signal('flash.late', 50, true, text)], eventOf, why: 'too-slow', captcha, kind: 'flash' });
+      }
+    }
+    const answer = normalizeClickAnswer(body.answer);
     if (answer.kind === 'points') {
       // 新式答案：点击的坐标（题面的逻辑坐标）。逐个判断第 i 次点击有没有落在第 i 个要点的字上。
       const miss = Array.isArray(sealed.targets) ? firstClickMiss(answer.points, sealed.targets) : { index: -1, why: 'count' as const };
@@ -1100,6 +1189,12 @@ async function verifyPuzzle(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor,
     } else if (trail.notes.length > 0) {
       // 判定通过，但「点击间隔几乎一样」这类观察照记进事件，方便事后回看。
       extra.push(signal('click.trail', 0, false, trail.notes.join('；')));
+    }
+    if (sealed.k === 'flash') {
+      // 「再看一次」记在数据库里（每次一个一次性名额），这里把用了几次写进交卷事件：
+      // 事件表的结果只有 passed/failed/timeout，没有「看了提示」这种中间状态，硬塞进任何一档都会把通过率算歪。
+      const used = await revealSlotsUsed(deps, rt, sealed);
+      if (used > 0) extra.push(signal('flash.reveal', 0, false, `提示看了 ${used} 次（每题最多 ${FLASH_MAX_REVEALS} 次）`));
     }
   }
   const signals = [...client, ...extra];
@@ -1149,6 +1244,54 @@ async function puzzleFailure(
   return { step: interactiveStep(issued, now), why: input.why, event };
 }
 
+/**
+ * 「再看一次」的名额标记。每个名额一个一次性标记（键里带着题目编号和序号），
+ * 存在 used_challenges 表里，跟着题目一起过期——不用另外建表和清理。
+ */
+function revealSlotKey(n: string, seq: number): string {
+  return `rv:${n}:${seq}`;
+}
+
+/** 这道闪现题已经用掉几个「再看一次」名额。 */
+async function revealSlotsUsed(deps: EngineDeps, rt: SiteRuntime, sealed: SealedFlash): Promise<number> {
+  const ids = Array.from({ length: FLASH_MAX_REVEALS }, (_, i) => revealSlotKey(sealed.n, i + 1));
+  return (await usedChallenges(deps.db, ids)).size;
+}
+
+/**
+ * 闪现题「再看一次」。这不是交卷：只把「又看了一次提示」记在服务端，并回还剩几次。
+ * 它不改 deadline（总时间预算不变），也不发凭证；客户端拿到回应之后自己再把提示显示 hintMs。
+ *
+ * seq 从 1 开始逐个递增：同一个 seq 重复发（网络重试）不再消耗名额；跳号（还没轮到）直接拒。
+ * 这样「每题最多两次」既挡得住反复重看，又不会因为一次网络抖动把两次机会用光。
+ */
+export async function revealFlash(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor, body: { challengeId: string; seq: number; env?: unknown; behavior?: unknown }, now = new Date()): Promise<{ result: FlashRevealResult }> {
+  const pre = await precheck(deps, rt, visitor, now, { issue: false });
+  if (pre) {
+    const blocked = pre.reasons.some((r) => r === 'R_IP_BLOCKLIST' || r === 'R_ASN_BLOCKLIST' || r === 'R_JA3_TOOL' || r === 'R_CHALLENGE_EXHAUSTED' || r === 'R_SCORE_BLOCK');
+    return { result: { error: blocked ? 'blocked' : 'rate-limited', ...(pre.step.status === 'blocked' && pre.step.retryAfterSec !== undefined ? { retryAfterSec: pre.step.retryAfterSec } : {}) } };
+  }
+  const sealed = openPuzzle(body.challengeId, rt.puzzleKey);
+  if (!sealed || sealed.k !== 'flash') return { result: { error: 'invalid' } };
+  const nowSec = Math.floor(now.getTime() / 1000);
+  if (sealed.exp <= nowSec) return { result: { error: 'expired' } };
+  if (sealed.bind !== powBinding(rt.powKey, visitor.prefix, visitor.uaHash)) return { result: { error: 'expired' } };
+  const state = { revealsMax: FLASH_MAX_REVEALS, deadline: sealed.deadline };
+  if (!judgeFlashTiming({ deadline: sealed.deadline, arrivedAt: now.getTime() }).ok) {
+    return { result: { ...state, revealsLeft: 0, error: 'too-slow' } };
+  }
+  const used = await revealSlotsUsed(deps, rt, sealed);
+  const left = Math.max(0, FLASH_MAX_REVEALS - used);
+  const seq = Math.round(body.seq);
+  if (!Number.isFinite(seq) || seq < 1 || seq > FLASH_MAX_REVEALS) return { result: { ...state, revealsLeft: left, error: 'invalid' } };
+  // 同一个 seq 又来一次：不消耗名额，按当前状态回（幂等）。
+  if (seq <= used) return { result: { ...state, revealsLeft: left } };
+  // 跳号：还没轮到这一次。
+  if (seq > used + 1) return { result: { ...state, revealsLeft: left, error: 'invalid' } };
+  const claimed = await consumeChallenge(deps.db, revealSlotKey(sealed.n, seq), rt.site.id, new Date(sealed.exp * 1000));
+  return { result: { ...state, revealsLeft: Math.max(0, FLASH_MAX_REVEALS - (claimed ? used + 1 : used)) } };
+}
+
 /** 把下一步翻译成人机验证组件的结果形态。 */
 export function captchaResult(out: Outcome, maxAttempts: number): CaptchaVerifyResult {
   const { step, why, event } = out;
@@ -1157,9 +1300,9 @@ export function captchaResult(out: Outcome, maxAttempts: number): CaptchaVerifyR
   const attempts = event?.challenge?.attempts;
   const left = attempts === undefined ? undefined : Math.max(0, maxAttempts - attempts);
   if (step.status === 'interactive') {
-    // 多步题还没做完（蓄力题的第 1、2 轮）：接着做下一阶段，不报错误码、不扣次数。
+    // 多步题还没做完（蓄力题的第 1、2 轮、接力的下一步）：接着做下一阶段，不报错误码、不扣次数。
     if (out.continued) return { success: false, next: step.challenge, ...(left !== undefined ? { attemptsLeft: left } : {}) };
-    const error: CaptchaVerifyResult['error'] = why === 'expired' || why === 'invalid' ? 'expired' : why === 'unhuman' ? 'unhuman' : 'wrong-answer';
+    const error: CaptchaVerifyResult['error'] = why === 'expired' || why === 'invalid' ? 'expired' : why === 'unhuman' ? 'unhuman' : why === 'too-slow' ? 'too-slow' : 'wrong-answer';
     return { success: false, error, retry: step.challenge, ...(left !== undefined ? { attemptsLeft: left } : {}) };
   }
   // 连错到上限的提示语里带着分钟数，不能只靠比对提示语来认；同时看事件里的原因码。

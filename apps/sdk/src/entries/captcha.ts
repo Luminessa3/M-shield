@@ -1,9 +1,9 @@
 import type { CaptchaChallenge, CaptchaKind, CaptchaVerifyResult } from '@mshield/protocol';
-import { ApiError, apiBaseFromScript, apiPost } from '../common/api';
+import { ApiError, apiBaseFromScript, apiPost, askReveal } from '../common/api';
 import { BehaviorTracker } from '../common/behavior';
-import { h, injectStyles } from '../common/dom';
+import { BRAND, h, injectStyles, scriptTag, svgIcon } from '../common/dom';
 import { collectEnv } from '../common/env';
-import { isPuzzleCancelled, renderClickText, renderHold, renderSlider, type PuzzleAnswer } from '../common/puzzle';
+import { isPuzzleCancelled, renderChain, renderClickText, renderFlash, renderHold, renderSlider, type PuzzleAnswer } from '../common/puzzle';
 
 /**
  * 人机验证组件。接入方式和同类产品一样：
@@ -55,6 +55,60 @@ function findSitekey(el: HTMLElement): string {
 }
 
 const api = apiBaseFromScript('/shield/api/v1');
+
+/**
+ * 右下角品牌块里的链接指向哪里。默认是脚本自己所在的网站——脚本从 <root>/shield/cdn/… 加载，就取它的 origin，
+ * 和 apiBaseFromScript 一个思路：不写死域名，换部署地址不用改代码。
+ * 页面上可以用 <script src="…/captcha.js" data-home="https://example.com"> 覆盖（白标、给别的品牌做落地页时用）。
+ */
+function resolveHome(): string {
+  const tag = scriptTag();
+  if (tag) {
+    const override = tag.getAttribute('data-home')?.trim();
+    if (override) {
+      try {
+        const url = new URL(override, location.href);
+        // 这个地址要写进链接的 href，只认 http(s)：javascript: 之类的一律不接。
+        if (url.protocol === 'http:' || url.protocol === 'https:') return `${url.origin}${url.pathname}`.replace(/\/+$/, '');
+      } catch {
+        // 写错的 data-home 当没写，退回脚本自己的 origin。
+      }
+    }
+    try {
+      if (tag.src) return new URL(tag.src).origin;
+    } catch {
+      // 地址解析不了，接着退回当前页面的 origin。
+    }
+  }
+  return location.origin;
+}
+
+const HOME = resolveHome();
+/** 两个链接（logo + 「M-Shield」）是同一块品牌，读屏时念同一句话。 */
+const HOME_LABEL = 'M-Shield 人机验证，由 M-Shield 提供';
+
+/**
+ * 品牌标志：盾牌 + 字母 M。M 用两笔折线画，笔画粗、轮廓简单，24×24 下仍能读出来。
+ * 形状和控制台自己的 logo（apps/console/public/logo.svg、components/BrandMark.tsx）是同一份路径：
+ * 访客在别人网站上看到的标志，和控制台顶栏、登录卡上的必须是同一个，否则「这俩是不是一家」要解释。
+ * 全部写死在常量里（没有任何插值），拼进 DOM 不引入 XSS 面，也不发额外的图片请求。
+ */
+const MARK_SVG = `
+<svg class="ms-captcha-mark" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+  <path d="M16 2.2 27.4 6.7v9.6c0 7.4-4.8 12.9-11.4 14.3C9.4 29.2 4.6 23.7 4.6 16.3V6.7Z" fill="${BRAND}"/>
+  <path d="M10.1 21.8V11.5l5.9 5.7 5.9-5.7v10.3" fill="none" stroke="#fff" stroke-width="3.1" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>`;
+
+/**
+ * 右下角的品牌块：左边 24×24 的盾牌标志，右边两行——「M-Shield」和下面一行小字「隐私 · 帮助」。
+ * 标志和「M-Shield」都指向官网首页（新标签页打开）；「隐私」「帮助」也是真链接，指向官网下的两个页面。
+ */
+function buildBrand(): HTMLElement {
+  const link = (href: string, attrs: Record<string, string> = {}, ...children: Array<Node | string>): HTMLElement =>
+    h('a', { href, target: '_blank', rel: 'noopener noreferrer', ...attrs }, ...children);
+  const brand = link(HOME, { class: 'ms-captcha-brand', 'aria-label': HOME_LABEL }, svgIcon(MARK_SVG), h('b', {}, 'M-Shield'));
+  return h('div', { class: 'ms-captcha-logo' }, brand, h('div', { class: 'ms-captcha-links' }, link(`${HOME}/privacy`, {}, '隐私'), ' · ', link(`${HOME}/help`, {}, '帮助')));
+}
 
 type WidgetState = 'idle' | 'running' | 'done' | 'error' | 'blocked';
 
@@ -112,7 +166,7 @@ function build(el: HTMLElement, options: WidgetOptions & { sitekey: string }): W
   const box = h('div', { class: 'ms-captcha-box' });
   const text = h('div', { class: 'ms-captcha-text' }, TEXT_IDLE);
   const sub = h('div', { class: 'ms-captcha-sub' }, SUB_IDLE);
-  const logo = h('div', { class: 'ms-captcha-logo' }, h('b', {}, 'M-Shield'), '人机验证');
+  const logo = buildBrand();
   const row = h('div', { class: 'ms-captcha-row', role: 'button', tabindex: '0', 'aria-label': TEXT_IDLE }, box, h('div', { class: '', style: 'flex:1' }, text, sub), logo);
   const pop = h('div', { class: 'ms-pop', style: 'display:none' });
   const input = h('input', { type: 'hidden', name: options.responseName ?? 'mshield-captcha-response' });
@@ -139,6 +193,9 @@ function build(el: HTMLElement, options: WidgetOptions & { sitekey: string }): W
   widget.tracker.attach();
   const run = (): void => void verify(widget);
   row.addEventListener('click', run);
+  // 品牌块的链接就在这一行里面：点它（或者用键盘在链接上回车）不该顺带触发验证，所以把冒泡拦在这一层。
+  logo.addEventListener('click', (e) => e.stopPropagation());
+  logo.addEventListener('keydown', (e) => e.stopPropagation());
   row.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
@@ -179,6 +236,8 @@ async function submit(widget: Widget, challenge: CaptchaChallenge, answer: Puzzl
     keyboard: answer.keyboard === true ? true : undefined,
     // 蓄力题：这一次是按下还是松开，以及客户端对时估计（服务端只用来做一致性核对）。
     ...(answer.hold ? { hold: answer.hold } : {}),
+    // 接力题：这一步是第几步（服务端要求它和下发的序号一致）。
+    ...(answer.step !== undefined ? { step: answer.step } : {}),
     env,
     behavior: widget.tracker.report(),
   });
@@ -234,7 +293,9 @@ async function verify(widget: Widget): Promise<void> {
       // 「换一题」= 中止当前这道题（题目还在加载图片时也可以），然后回到循环开头重新取题。不计入失败次数。
       refresh.onclick = (): void => abort.abort();
       // 点字题的标题和「换一题」在这一行；题目自己不再画标题（headless），「撤销」在题面下方。
-      const head = h('div', { class: 'ms-pop-head' }, h('b', {}, challenge.kind === 'slider' ? '拖动滑块完成拼图' : challenge.kind === 'hold' ? '按住按钮，指针进入高亮区时松手' : '点字验证'), refresh);
+      const title =
+        challenge.kind === 'slider' ? '拖动滑块完成拼图' : challenge.kind === 'hold' ? '按住按钮，指针进入高亮区时松手' : challenge.kind === 'chain' ? '按顺序完成每一步' : challenge.kind === 'flash' ? '记住提示，按顺序点击' : '点字验证';
+      const head = h('div', { class: 'ms-pop-head' }, h('b', {}, title), refresh);
       const box = h('div');
       inner.append(head, box);
       const renderPuzzle: Promise<PuzzleAnswer> =
@@ -242,9 +303,18 @@ async function verify(widget: Widget): Promise<void> {
           ? renderSlider(box, challenge.slider, origin, { signal: abort.signal, latencyMs: latency })
           : challenge.kind === 'click-text' && challenge.clickText
             ? renderClickText(box, challenge.clickText, origin, { signal: abort.signal, headless: true })
-            : challenge.kind === 'hold' && challenge.hold
-              ? renderHold(box, challenge.hold, { signal: abort.signal, latencyMs: latency })
-              : Promise.reject(new Error('题目类型不支持'));
+            : challenge.kind === 'chain' && challenge.chain
+              ? renderChain(box, challenge.chain, origin, { signal: abort.signal, headless: true })
+              : challenge.kind === 'flash' && challenge.flash
+                ? renderFlash(box, challenge.flash, origin, {
+                    signal: abort.signal,
+                    headless: true,
+                    // 「再看一次」记在服务端：这里发一个单独的请求，不是交卷。
+                    reveal: (seq) => askReveal({ api, sitekey: widget.options.sitekey, challengeId: challenge.challengeId, seq, behavior: widget.tracker.report() }),
+                  })
+                : challenge.kind === 'hold' && challenge.hold
+                  ? renderHold(box, challenge.hold, { signal: abort.signal, latencyMs: latency })
+                  : Promise.reject(new Error('题目类型不支持'));
       let answer: PuzzleAnswer;
       try {
         answer = await renderPuzzle;

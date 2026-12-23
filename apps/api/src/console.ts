@@ -29,7 +29,14 @@ export function registerConsole(app: FastifyInstance, config: Pick<Config, 'cons
     const path = (req.url ?? '').split('?')[0] ?? '';
     const wantsHtml = /\btext\/html\b/i.test(String(req.headers.accept ?? ''));
     const apiLike = path === '/api' || path.startsWith('/api/') || path.startsWith('/internal') || path.startsWith('/shield/api/') || path.startsWith('/s/') || path.startsWith('/shield/') || path.startsWith('/cdn-cgi');
-    if (req.method === 'GET' && wantsHtml && !apiLike) return sendIndex(req, reply);
+    if (apiLike) return reply.code(404).send({ error: { code: 'NOT_FOUND', message: `没有这个接口：${req.method} ${req.url}` } });
+    // 构建时被复制到 dist 根的静态文件（public/logo.svg 这类）：没有内容哈希，缓存一小时。
+    // 只按「像文件名」的地址试，否则 /privacy 这种前端路由会被这里吃掉。
+    const rel = path.replace(/^\/+/, '');
+    if (req.method === 'GET' && /\.[a-z0-9]{1,8}$/i.test(rel)) {
+      return sendStatic(dir, rel, req, reply, 'public, max-age=3600');
+    }
+    if (req.method === 'GET' && wantsHtml) return sendIndex(req, reply);
     return reply.code(404).send({ error: { code: 'NOT_FOUND', message: `没有这个接口：${req.method} ${req.url}` } });
   });
   return true;

@@ -17,6 +17,7 @@ import { errorMessage } from '../api/client';
 import { useLogout, useOverview, useSites } from '../api/queries';
 import { useSessionValue } from '../auth/SessionContext';
 import { UserAvatar } from '../components/UserAvatar';
+import { BrandMark } from '../components/BrandMark';
 import { rangeFrom } from '../components/range';
 import { useMediaQuery } from '../hooks/useMediaQuery';
 import { SITE_TABS, sitePath, siteTabFromPath, type SiteTabKey } from '../sites/siteNav';
@@ -25,7 +26,7 @@ import { useTheme } from '../theme';
 function Logo({ collapsed }: { collapsed: boolean }) {
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: 10, height: 56, padding: collapsed ? 0 : '0 20px', justifyContent: collapsed ? 'center' : 'flex-start' }}>
-      <div style={{ width: 30, height: 30, borderRadius: 9, background: '#3b6cf6', display: 'grid', placeItems: 'center', color: '#fff', fontWeight: 700, flexShrink: 0 }}>M</div>
+      <BrandMark size={30} />
       {collapsed ? null : (
         <div style={{ lineHeight: 1.15 }}>
           <div style={{ fontWeight: 700, fontSize: 15 }}>M-Shield</div>

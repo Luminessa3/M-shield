@@ -22,7 +22,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Browser, type Page } from 'playwright-core';
-import type { ClickTextPuzzle, HoldPuzzle } from '@mshield/protocol';
+import type { ChainPuzzle, ClickGlyph, ClickTextPuzzle, FlashPuzzle, HoldPuzzle } from '@mshield/protocol';
 import { PNG } from 'pngjs';
 import { holdPointerAt, issueToken, pointInGlyph, verifyToken, type ClickGlyphBox } from '@mshield/shield-core';
 import { openPuzzle } from '../src/shield/puzzles';
@@ -162,6 +162,8 @@ async function main(): Promise<void> {
       '/captcha-demo': `<!doctype html><html><head><meta charset="utf-8"><title>登录</title></head><body style="padding:40px;font-family:sans-serif"><h1>登录</h1><form id="f" method="post" action="/login"><input name="email" placeholder="邮箱"><div class="mshield-captcha" data-sitekey="${sitekey}" data-kind="slider" data-response-name="mshield-captcha-response"></div><button type="submit">登录</button></form>${script}</body></html>`,
       '/captcha-click': `<!doctype html><html><head><meta charset="utf-8"></head><body style="padding:40px;font-family:sans-serif"><div class="mshield-captcha" data-sitekey="${sitekey}" data-kind="click-text"></div>${script}</body></html>`,
       '/captcha-hold': `<!doctype html><html><head><meta charset="utf-8"></head><body style="padding:40px;font-family:sans-serif"><div class="mshield-captcha" data-sitekey="${sitekey}" data-kind="hold"></div>${script}</body></html>`,
+      '/captcha-chain': `<!doctype html><html><head><meta charset="utf-8"></head><body style="padding:40px;font-family:sans-serif"><div class="mshield-captcha" data-sitekey="${sitekey}" data-kind="chain"></div>${script}</body></html>`,
+      '/captcha-flash': `<!doctype html><html><head><meta charset="utf-8"></head><body style="padding:40px;font-family:sans-serif"><div class="mshield-captcha" data-sitekey="${sitekey}" data-kind="flash"></div>${script}</body></html>`,
       '/embed-demo': `<!doctype html><html><head><meta charset="utf-8"></head><body style="padding:40px;font-family:sans-serif"><h1 id="embed-home">网站自己的页面</h1><script src="${shieldApi}/shield/cdn/v/${build}/shield.js" data-sitekey="${sitekey}" data-cookie="__mshield_clearance"></script></body></html>`,
     };
     const assets: Record<string, [string, string]> = {
@@ -217,6 +219,8 @@ async function main(): Promise<void> {
   const emergencyClickText = async (): Promise<void> => setPolicy({ mode: 'emergency', challenge: { ...(await currentChallenge()), interactiveType: 'click-text' } });
   /** 紧急模式 + 只出蓄力题：保证一定会看到蓄力题，方便按住松手来测。 */
   const emergencyHold = async (): Promise<void> => setPolicy({ mode: 'emergency', challenge: { ...(await currentChallenge()), interactiveType: 'hold' } });
+  /** 紧急模式 + 只出接力题：保证一定会看到接力题（走整站代理的验证页，顺带覆盖 flow.ts 那一层）。 */
+  const emergencyChain = async (): Promise<void> => setPolicy({ mode: 'emergency', challenge: { ...(await currentChallenge()), interactiveType: 'chain' } });
   const normalPolicy = async (): Promise<void> => setPolicy({ mode: 'protect', challenge: { ...(await currentChallenge()), interactiveType: 'auto' } });
 
   // 两个浏览器：「真人」用新无头模式（UA、window.chrome 都和有界面的一样），「默认无头」用旧无头模式（很多自动化工具的默认值）。
@@ -226,7 +230,11 @@ async function main(): Promise<void> {
   let lastDiag: Diag | null = null;
   let lastLogs: PageLogs | null = null;
   let lastPage: Page | null = null;
+  /** 只想跑其中几条时设它（子串匹配场景名），其余场景直接跳过。 */
+  const only = process.env.MSHIELD_E2E_ONLY ?? '';
   const run = async (name: string, fn: () => Promise<string | void>): Promise<void> => {
+    // 只想跑其中几条时设 MSHIELD_E2E_ONLY（比如只跑 H2b 排查接力），其余场景直接跳过。
+    if (only && !name.includes(only)) return;
     const started = Date.now();
     try {
       const detail = await fn();
@@ -416,7 +424,7 @@ async function main(): Promise<void> {
     return { x: g.x + g.w / 2 + dx * Math.cos(a) - dy * Math.sin(a), y: g.y + g.h / 2 + dx * Math.sin(a) + dy * Math.cos(a) };
   };
   /** 按顺序点击要点的字的笔画重心（offsets 用来故意点偏）。 */
-  const clickGlyphs = async (page: Page, issued: ClickTextPuzzle, targets: ClickGlyphBox[], offsets: Array<[number, number]> = []): Promise<void> => {
+  const clickGlyphs = async (page: Page, issued: { width: number; glyphs: ClickGlyph[] }, targets: ClickGlyphBox[], offsets: Array<[number, number]> = []): Promise<void> => {
     for (const [i, t] of targets.entries()) {
       const [dx, dy] = offsets[i] ?? [0, 0];
       const glyph = issued.glyphs.find((g) => g.x === t.x && g.y === t.y && g.w === t.w && g.h === t.h && g.r === t.r);
@@ -585,6 +593,60 @@ async function main(): Promise<void> {
     throw new Error('一轮蓄力题转的圈数太多');
   };
 
+  // ---------- 接力题（S6）与闪现题（S4） ----------
+
+  /** 一次取题或交卷的原始回应。 */
+  interface RawChallenge {
+    challengeId: string;
+    kind?: string;
+    clickText?: ClickTextPuzzle;
+    chain?: ChainPuzzle;
+    flash?: FlashPuzzle;
+  }
+  interface CaptchaReply {
+    success: boolean;
+    error?: string;
+    retryAfterSec?: number;
+    /** 没过时换的新题。 */
+    retry?: RawChallenge;
+    /** 多步题还没做完时的下一步。 */
+    next?: RawChallenge;
+  }
+  const nextIssueRaw = (page: Page): Promise<RawChallenge> =>
+    page.waitForResponse((r) => r.url().includes('/captcha/challenge') && r.request().method() === 'POST', { timeout: 10_000 }).then(async (r) => (await r.json()) as RawChallenge);
+  const nextCaptchaReply = (page: Page): Promise<CaptchaReply> =>
+    page.waitForResponse((r) => r.url().includes('/captcha/verify') && r.request().method() === 'POST', { timeout: 20_000 }).then(async (r) => (await r.json()) as CaptchaReply);
+  const nextReveal = (page: Page): Promise<{ revealsLeft?: number; revealsMax?: number; deadline?: number; error?: string }> =>
+    page.waitForResponse((r) => r.url().includes('/captcha/reveal') && r.request().method() === 'POST', { timeout: 15_000 }).then(async (r) => (await r.json()) as { revealsLeft?: number; revealsMax?: number; deadline?: number; error?: string });
+  /** 打开某个题型的组件页面，点开组件，等题面和字都出来（ready 是提示行里会出现的那句话）。 */
+  const openKindCaptcha = async (page: Page, url: string, ready: RegExp): Promise<RawChallenge> => {
+    await page.goto(url, { waitUntil: 'domcontentloaded' });
+    await page.locator('.ms-captcha').waitFor({ timeout: 10_000 });
+    const coming = nextIssueRaw(page);
+    await page.locator('.ms-captcha-row').click();
+    const issue = await coming;
+    await page.locator('.ms-canvas').waitFor({ timeout: 10_000 });
+    await page.waitForFunction((source: string) => new RegExp(source).test(document.querySelector('.ms-click-foot .ms-hint')?.textContent ?? ''), ready.source, { timeout: 10_000 });
+    return issue;
+  };
+  /** 这个编号封存的答案（只给测试看：相当于看图认出了字）。 */
+  const sealedOf = (id: string) => {
+    const sealed = openPuzzle(id, puzzleKey);
+    assert.ok(sealed, `解不开这道题：${id.slice(0, 12)}…`);
+    return sealed!;
+  };
+  const chainTargets = (id: string): ClickGlyphBox[] => {
+    const sealed = sealedOf(id);
+    assert.ok(sealed.k === 'chain', '应为接力题');
+    return sealed.targets;
+  };
+  const flashTargets = (id: string): ClickGlyphBox[] => {
+    const sealed = sealedOf(id);
+    assert.ok(sealed.k === 'flash', '应为闪现题');
+    return sealed.targets;
+  };
+  const boxCenter = (box: ClickGlyphBox): { x: number; y: number } => ({ x: box.x + box.w / 2, y: box.y + box.h / 2 });
+
   try {
     mkdirSync(SHOTS, { recursive: true });
     const base = `${apiOrigin}/s/e2e-demo`;
@@ -680,6 +742,53 @@ async function main(): Promise<void> {
       assertClean(logs);
       await page.context().close();
       return '验证成功，凭证通过 siteverify';
+    });
+
+    await run('C1b 人机验证组件：右下角是 logo + 「M-Shield」链接，指向脚本所在的网站，新标签页打开', async () => {
+      const { page, logs } = await newPage();
+      const calls = countApiCalls(page);
+      await page.goto(`${originUrl}/captcha-click`, { waitUntil: 'domcontentloaded' });
+      await page.locator('.ms-captcha').waitFor({ timeout: 10_000 });
+      const mark = page.locator('.ms-captcha-logo svg.ms-captcha-mark');
+      await mark.waitFor({ timeout: 5_000 });
+      const markBox = (await mark.boundingBox())!;
+      assert.deepEqual([Math.round(markBox.width), Math.round(markBox.height)], [24, 24], 'logo 是 24×24 的内联 SVG');
+      assert.equal(await page.locator('.ms-captcha-logo svg').count(), 1, 'logo 只有一段内联 SVG（不多发一个图片请求）');
+      assert.equal(await page.locator('.ms-captcha-logo img').count(), 0, '没有用外部图片');
+      // 靠右：在整行的右半边。
+      const rowBox = (await page.locator('.ms-captcha-row').boundingBox())!;
+      assert.ok(markBox.x > rowBox.x + rowBox.width / 2, `logo 应在靠右区域：logo 左边 ${markBox.x}，行 ${rowBox.x}+${rowBox.width}`);
+
+      const brand = page.locator('.ms-captcha-logo a.ms-captcha-brand');
+      const href = (await brand.getAttribute('href')) ?? '';
+      assert.equal(new URL(href).origin, new URL(apiOrigin).origin, `「M-Shield」默认指向脚本自己所在的网站：${href}`);
+      assert.equal(await brand.getAttribute('target'), '_blank');
+      assert.equal(await brand.getAttribute('rel'), 'noopener noreferrer');
+      assert.equal((await brand.getAttribute('aria-label')) ?? '', 'M-Shield 人机验证，由 M-Shield 提供', '整块链接要有给读屏的说明');
+      // 小字是真链接（不是 span）：隐私、帮助都在官网下面。
+      const small = page.locator('.ms-captcha-links a');
+      assert.deepEqual(await small.allTextContents(), ['隐私', '帮助']);
+      assert.equal(await small.nth(0).getAttribute('href'), `${href}/privacy`);
+      assert.equal(await small.nth(1).getAttribute('href'), `${href}/help`);
+      assert.equal(await small.nth(0).getAttribute('target'), '_blank');
+      // 点「M-Shield」：新标签页打开官网，而且不该顺带触发人机验证（事件冒泡被拦在品牌块上）。
+      const [popup] = await Promise.all([page.waitForEvent('popup'), brand.click()]);
+      await popup.waitForLoadState('domcontentloaded').catch(() => undefined);
+      assert.equal(popup.url().replace(/\/+$/, ''), href.replace(/\/+$/, ''), `新标签页打开的应是官网首页：${popup.url()}`);
+      await popup.close();
+      assert.equal(calls.challenge, 0, '点品牌链接不该触发验证');
+      assert.equal(await page.locator('.ms-captcha.is-running, .ms-captcha.is-done').count(), 0, '组件还停在初始状态');
+      await shot(page, 'captcha-brand');
+      // 手机宽度：品牌块缩在右边，不压到文字上。
+      await page.setViewportSize({ width: 360, height: 720 });
+      await page.waitForTimeout(150);
+      const textBox = (await page.locator('.ms-captcha-text').boundingBox())!;
+      const logoBox = (await page.locator('.ms-captcha-logo').boundingBox())!;
+      assert.ok(textBox.x + textBox.width <= logoBox.x + 1, `窄屏下文字不该顶到品牌块：文字到 ${textBox.x + textBox.width}，品牌从 ${logoBox.x} 开始`);
+      await shot(page, 'captcha-brand-narrow');
+      assertClean(logs);
+      await page.context().close();
+      return `logo 24×24 靠右，链接指向 ${href}，点开新标签页`;
     });
 
     await run('C2 人机验证组件：点字（壁纸背景、彩色字，按坐标点击）', async () => {
@@ -1104,6 +1213,277 @@ async function main(): Promise<void> {
         assert.ok(token.length > 40, '应拿到凭证');
         assertClean(logs);
         return `只用空格键打完 ${rounds.length} 轮，拿到凭证`;
+      } finally {
+        await page.context().close();
+        await clearFailBlocks();
+      }
+    });
+
+    // ---------- 接力题（S6） ----------
+
+    await run('H1 接力题（真人样）：三步各点一个字，拿到凭证', async () => {
+      const IP = '203.0.113.246';
+      await clearFailBlocks();
+      const { page, logs } = await newPage();
+      await visitorIp(page, IP);
+      try {
+        const issue = await openKindCaptcha(page, `${originUrl}/captcha-chain`, /点出/);
+        assert.equal(issue.kind, 'chain');
+        assert.equal(issue.chain!.steps, 3, '三步');
+        assert.equal(issue.chain!.step, 1, '从第 1 步开始');
+        assert.equal(issue.chain!.glyphs.length, 4, '每一步四个字点一个');
+        await shot(page, 'chain-step-1');
+        let id = issue.challengeId;
+        /** 每一步的题面都要换成这一步的（字的图片和位置每步都不一样）。 */
+        let current = issue.chain!;
+        const played: string[] = [];
+        for (let step = 1; step <= 3; step += 1) {
+          const targets = chainTargets(id);
+          assert.equal(targets.length, 1, '一步一个目标字');
+          // 每一步都要重新看题：等字画出来、像人一样停一下再点。
+          await page.waitForFunction((text: string) => (document.querySelector('.ms-click-foot .ms-hint')?.textContent ?? '').includes(text), `第 ${step}/3 步`, { timeout: 10_000 });
+          await sleep(500 + Math.random() * 300);
+          const replyRun = nextCaptchaReply(page);
+          await clickGlyphs(page, current, targets);
+          const reply = await replyRun;
+          if (step < 3) {
+            assert.equal(reply.error, undefined, `第 ${step} 步过了不该报错：${JSON.stringify(reply)}`);
+            assert.equal(reply.next?.chain?.step, step + 1, `应接着出第 ${step + 1} 步：${JSON.stringify(reply)}`);
+            assert.ok(reply.next?.challengeId);
+            id = reply.next!.challengeId;
+            current = reply.next!.chain!;
+            played.push(`第 ${step} 步过`);
+          } else {
+            assert.equal(reply.success, true, JSON.stringify(reply));
+            played.push('第 3 步过 → 凭证');
+          }
+        }
+        await page.locator('.ms-captcha.is-done').waitFor({ timeout: 10_000 });
+        await shot(page, 'chain-done');
+        const token = await page.evaluate(() => (window as unknown as { mshieldCaptcha: { getResponse: () => string } }).mshieldCaptcha.getResponse());
+        assert.ok(token.length > 40, '应拿到凭证');
+        assert.equal(verifyToken({ token, secret, type: 'captcha', siteKey, ipPrefix: '203.0.113.0/24', uaHash: undefined }).ok, true, '凭证能离线校验');
+        assert.equal(await failCount(IP), 0, '真人样的一次都没失败');
+        assertClean(logs);
+        return `${played.join('，')}（三步共用一个 15 秒的截止时刻）`;
+      } finally {
+        await page.context().close();
+        await clearFailBlocks();
+      }
+    });
+
+    /**
+     * 「延迟 1 秒的代理」：它的每一轮动作都按 1 秒前的画面决定点哪里。
+     * 一步的画面在 1 秒之内是静止的，所以第 1 步它点得对；可步骤切换之后它手上还是上一步的画面
+     * （设计文档 6.3 的「只给它看这么久之前的题目状态」），于是每一步都会点在上一步那个字的位置上——
+     * 而每一步的字都重新摆过，那个位置现在是空白的（或者别的字）。
+     *
+     * 说明：这里不能证明「任何 1 秒延迟的代理都过不去」。一个每步都重新截图、并且认字全对的代理，
+     * 三步各 1 秒多、总共不到 15 秒，是能过的；设计文档把 1 秒档的 25% 通过率归因于每步的识别错误，
+     * 而我们这套模拟代理是全知的（直接读封存的答案），复现不了识别错误。这一条测的是「旧画面必然点空」。
+     */
+    await run('H2 接力题：只按 1 秒前的画面点 → 每步都点在上一步的位置，三次尝试都不过，被限流', async () => {
+      const IP = '203.0.113.247';
+      await clearFailBlocks();
+      const { page, logs } = await newPage();
+      await visitorIp(page, IP);
+      try {
+        const issue = await openKindCaptcha(page, `${originUrl}/captcha-chain`, /点出/);
+        let id = issue.challengeId;
+        /** 它 1 秒前看到的那一屏里，目标字在哪。换了一步之后这个点就作废了。 */
+        let stalePoint: { x: number; y: number } | null = null;
+        const attempts: Array<{ steps: number; error?: string; success: boolean; staleHits: number }> = [];
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+          let steps = 0;
+          let staleHits = 0;
+          let success = false;
+          let error: string | undefined;
+          for (let step = 1; step <= 3; step += 1) {
+            const sealed = sealedOf(id);
+            assert.ok(sealed.k === 'chain', '应为接力题');
+            await page.waitForFunction((text: string) => (document.querySelector('.ms-click-foot .ms-hint')?.textContent ?? '').includes(text), `第 ${step}/3 步`, { timeout: 10_000 });
+            // 延迟 1 秒：这一秒里它用的还是手上那张旧图。
+            const aim = stalePoint ?? boxCenter(sealed.targets[0]!);
+            await sleep(1000);
+            const replyRun = nextCaptchaReply(page);
+            await teleportClick(page, await canvasPoint(page, aim.x, aim.y, 320));
+            const reply = await replyRun;
+            steps = step;
+            if (reply.success) {
+              success = true;
+              break;
+            }
+            if (reply.next) {
+              // 旧坐标点到了这一步的字上：出题时已经保证新目标字不摆在上一步目标字附近，正常不该发生。
+              if (step > 1) staleHits += 1;
+              stalePoint = aim;
+              id = reply.next.challengeId;
+              continue;
+            }
+            error = reply.error;
+            // 没过：换了一条新链，从第 1 步重新开始，旧画面也作废。
+            stalePoint = null;
+            if (reply.retry) id = reply.retry.challengeId;
+            break;
+          }
+          attempts.push({ steps, error, success, staleHits });
+          if (success) break;
+        }
+        const token = await page.evaluate(() => (window as unknown as { mshieldCaptcha: { getResponse: () => string } }).mshieldCaptcha.getResponse());
+        assert.equal(attempts.filter((a) => a.success).length, 0, `1 秒延迟的代理不该拿到凭证：${JSON.stringify(attempts)}`);
+        assert.equal(token, undefined, '没有凭证');
+        assert.equal(attempts.reduce((s, a) => s + a.staleHits, 0), 0, `每一步的字都重新摆过，旧画面里的坐标不该点到新目标字上：${JSON.stringify(attempts)}`);
+        assert.equal(attempts[2]!.error, 'blocked', `第三次应被限流：${JSON.stringify(attempts[2])}`);
+        assert.equal(await failCount(IP), 3);
+        await page.locator('.ms-captcha.is-blocked').waitFor({ timeout: 10_000 });
+        const sub = (await page.locator('.ms-captcha-sub').textContent()) ?? '';
+        assert.match(sub, /^10 分钟后可以重试$|^9 分 \d+ 秒后可以重试$/, `应显示约 10 分钟的倒计时：${sub}`);
+        assertClean(logs);
+        await shot(page, 'chain-agent-blocked');
+        return `三次尝试分别在第 ${attempts.map((a) => a.steps).join('、')} 步失败（旧画面坐标一次都没点到新目标字），界面：验证失败 · ${sub}`;
+      } finally {
+        await page.context().close();
+        await clearFailBlocks();
+      }
+    });
+
+    await run('H2b 整站代理的验证页：接力题也能做完（flow.ts 把 step 带上了）', async () => {
+      await emergencyChain();
+      const { page, logs } = await newPage();
+      try {
+        await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+        await page.locator('.ms-canvas').waitFor({ timeout: 10_000 });
+        const config = JSON.parse((await page.locator('#mshield-config').textContent()) ?? '{}') as { step?: { challenge?: { challengeId?: string; chain?: ChainPuzzle } } };
+        const shown = config.step?.challenge;
+        assert.ok(shown?.challengeId && shown.chain, '页面配置里应有接力题');
+        await page.waitForFunction(() => /点出/.test(document.querySelector('.ms-click-foot .ms-hint')?.textContent ?? ''), undefined, { timeout: 10_000 });
+        let id = shown!.challengeId;
+        /** 每一步的题面都要换成这一步的（字的图片和位置每步都不一样，按上一步的图算不出这一步的笔画重心）。 */
+        let current = shown!.chain!;
+        const played: number[] = [];
+        for (let step = 1; step <= 3; step += 1) {
+          const targets = chainTargets(id);
+          await page.waitForFunction((text: string) => (document.querySelector('.ms-click-foot .ms-hint')?.textContent ?? '').includes(text), `第 ${step}/3 步`, { timeout: 10_000 });
+          await sleep(450 + Math.random() * 250);
+          // 整站代理这条入口回的是一步 ShieldStep：下一阶段也是 status=interactive。等页面进入源站即可，
+          // 中途的下一步由 flow.ts 自己接着画。
+          if (step < 3) {
+            const nextStep = page.waitForResponse((r) => r.url().includes('/shield/verify') && r.request().method() === 'POST', { timeout: 15_000 });
+            await clickGlyphs(page, current, targets);
+            const body = (await (await nextStep).json()) as { status?: string; challenge?: { challengeId?: string; chain?: ChainPuzzle } };
+            assert.equal(body.status, 'interactive', `第 ${step} 步过了应回下一步：${JSON.stringify(body)}`);
+            assert.equal(body.challenge?.chain?.step, step + 1, `应接着出第 ${step + 1} 步：${JSON.stringify(body)}`);
+            id = body.challenge!.challengeId!;
+            current = body.challenge!.chain!;
+          } else {
+            await clickGlyphs(page, current, targets);
+          }
+          played.push(step);
+        }
+        await page.locator('#origin-home').waitFor({ timeout: 20_000 });
+        assertClean(logs);
+        return `三步都过（${played.length} 步），进入源站`;
+      } finally {
+        await page.context().close();
+        await normalPolicy();
+      }
+    });
+
+    // ---------- 闪现题（S4） ----------
+
+    await run('H3 闪现题（真人样）：提示只显示 0.7 秒，凭记忆点完三个字，拿到凭证', async () => {
+      const IP = '203.0.113.248';
+      await clearFailBlocks();
+      const { page, logs } = await newPage();
+      await visitorIp(page, IP);
+      try {
+        const issue = await openKindCaptcha(page, `${originUrl}/captcha-flash`, /看仔细/);
+        assert.equal(issue.kind, 'flash');
+        const flash = issue.flash!;
+        assert.equal(flash.glyphs.length, 6, '题面六个字');
+        assert.equal(flash.prompt.length, 3, '按顺序点三个字');
+        assert.equal(flash.hintMs, 700, '提示只显示 0.7 秒');
+        assert.equal(flash.revealsMax, 2, '最多再看两次');
+        // 提示消失之前，题面上写着要点的三个字。
+        const shown = (await page.locator('.ms-prompt').innerText()).replace(/\s+/g, '');
+        assert.ok(shown.includes(flash.prompt.join('')), `提示里应有「${flash.prompt.join('')}」：${shown}`);
+        await shot(page, 'flash-hint');
+        const targets = flashTargets(issue.challengeId);
+        await sleep(900);
+        // 提示消失：DOM 里不再有那三个字（连起来也找不到），只剩一句「凭记忆」。
+        const hidden = await page.locator('.ms-prompt').innerText();
+        assert.equal(hidden.includes(flash.prompt.join('')), false, `提示消失后界面上不该还有答案：${hidden}`);
+        assert.match(hidden, /提示已隐藏/);
+        await shot(page, 'flash-hidden');
+        const replyRun = nextCaptchaReply(page);
+        await clickGlyphs(page, flash, targets);
+        const reply = await replyRun;
+        assert.equal(reply.success, true, JSON.stringify(reply));
+        await page.locator('.ms-captcha.is-done').waitFor({ timeout: 10_000 });
+        const token = await page.evaluate(() => (window as unknown as { mshieldCaptcha: { getResponse: () => string } }).mshieldCaptcha.getResponse());
+        assert.ok(token.length > 40, '应拿到凭证');
+        assert.equal(await failCount(IP), 0, '真人样的一次都没失败');
+        assertClean(logs);
+        return `提示显示 0.7 秒 → 隐藏 → 按记忆点「${flash.prompt.join('')}」通过`;
+      } finally {
+        await page.context().close();
+        await clearFailBlocks();
+      }
+    });
+
+    await run('H4 闪现题：「再看一次」计次与上限；提示消失后磨蹭超过 4 秒不过；不看提示瞎点不过', async () => {
+      const IP = '203.0.113.249';
+      await clearFailBlocks();
+      const { page, logs } = await newPage();
+      await visitorIp(page, IP);
+      try {
+        const issue = await openKindCaptcha(page, `${originUrl}/captcha-flash`, /看仔细/);
+        const flash = issue.flash!;
+        const targets = flashTargets(issue.challengeId);
+        // ---- 再看一次：最多两次 ----
+        await sleep(900);
+        assert.equal((await page.locator('.ms-reveal').innerText()).includes('剩 2 次'), true);
+        const firstReveal = nextReveal(page);
+        await page.locator('.ms-reveal').click();
+        assert.equal((await firstReveal).revealsLeft, 1, '第一次重看之后还剩 1 次');
+        // 提示又出现了一次（同一道题、同样三个字）。
+        const again = (await page.locator('.ms-prompt').innerText()).replace(/\s+/g, '');
+        assert.ok(again.includes(flash.prompt.join('')), `重看时提示应再次出现：${again}`);
+        await sleep(900);
+        assert.equal((await page.locator('.ms-reveal').innerText()).includes('剩 1 次'), true, `按钮上应写着剩几次：${await page.locator('.ms-reveal').innerText()}`);
+        const secondReveal = nextReveal(page);
+        await page.locator('.ms-reveal').click();
+        assert.equal((await secondReveal).revealsLeft, 0, '两次重看都用完了');
+        await sleep(900);
+        assert.equal(await page.locator('.ms-reveal').isDisabled(), true, '没有机会了，按钮不可用');
+        assert.match((await page.locator('.ms-reveal').innerText()) ?? '', /没有再看一次/);
+        // ---- 磨蹭：一直不点，等组件在截止时刻自动交卷 ----
+        const late = await nextCaptchaReply(page);
+        assert.equal(late.success, false);
+        assert.equal(late.error, 'too-slow', `提示消失 4 秒之后才交卷应报 too-slow：${JSON.stringify(late)}`);
+        assert.ok(late.retry?.flash, '没过时换一道新的闪现题');
+        await shot(page, 'flash-too-slow');
+        // ---- 不看提示、瞎点：拿的不是要点的三个字 ----
+        const nextId = late.retry!.challengeId;
+        const nextFlash = late.retry!.flash!;
+        await page.locator('.ms-canvas').waitFor({ timeout: 10_000 });
+        await page.waitForFunction(() => (document.querySelector('.ms-click-foot .ms-hint')?.textContent ?? '').includes('按记忆'), undefined, { timeout: 10_000 });
+        const nextTargets = flashTargets(nextId);
+        const isTarget = (g: { x: number; y: number; w: number; h: number; r: number }): boolean => nextTargets.some((t) => t.x === g.x && t.y === g.y && t.w === g.w && t.h === g.h && t.r === g.r);
+        const decoys = nextFlash.glyphs.filter((g) => !isTarget(g));
+        assert.ok(decoys.length >= 3, '题面上应有关键的干扰字');
+        await sleep(500);
+        const blindRun = nextCaptchaReply(page);
+        for (const g of decoys.slice(0, 3)) {
+          await humanClick(page, await canvasPoint(page, g.x + g.w / 2, g.y + g.h / 2, nextFlash.width));
+          await sleep(140 + Math.random() * 180);
+        }
+        const blind = await blindRun;
+        assert.equal(blind.success, false, '不看提示瞎点不该通过');
+        assert.equal(blind.error, 'wrong-answer');
+        assert.equal(await failCount(IP), 2, '磨蹭一次、瞎点一次');
+        assertClean(logs);
+        return `重看两次（剩 2 → 1 → 0，按钮变灰）；磨蹭 → ${late.error}；瞎点 → ${blind.error}`;
       } finally {
         await page.context().close();
         await clearFailBlocks();

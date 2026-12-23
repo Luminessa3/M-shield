@@ -1,44 +1,12 @@
 import { Alert, App as AntdApp, Button, Form, Input, Typography } from 'antd';
 import { LockOutlined, MailOutlined } from '@ant-design/icons';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router';
 import { ApiError } from '../api/client';
 import { useAuthSettings, useLogin, useSession } from '../api/queries';
+import { SelfCaptcha } from '../components/SelfCaptcha';
 import { AuthCard } from './auth/AuthCard';
 import { authErrorText } from './auth/authErrors';
-
-/** 人机验证组件暴露到 window 上的接口（apps/sdk 的 captcha.js）。 */
-interface MsCaptchaSdk {
-  render(el: HTMLElement, options: { sitekey: string; callback?: (token: string) => void; 'error-callback'?: (code: string) => void }): string | null;
-  getResponse(id: string): string | undefined;
-  reset(id: string): void;
-}
-declare global {
-  interface Window {
-    mshieldCaptcha?: MsCaptchaSdk;
-  }
-}
-
-const CAPTCHA_SCRIPT_ID = 'mshield-self-captcha';
-
-/** 动态加载组件脚本（只加载一次）。 */
-function loadCaptchaScript(src: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const existing = document.getElementById(CAPTCHA_SCRIPT_ID) as HTMLScriptElement | null;
-    if (existing) {
-      if (window.mshieldCaptcha) resolve();
-      else existing.addEventListener('load', () => resolve(), { once: true });
-      return;
-    }
-    const script = document.createElement('script');
-    script.id = CAPTCHA_SCRIPT_ID;
-    script.src = src;
-    script.async = true;
-    script.onload = () => resolve();
-    script.onerror = () => reject(new Error('人机验证脚本没有加载出来'));
-    document.head.append(script);
-  });
-}
 
 interface LoginForm {
   email: string;
@@ -74,54 +42,26 @@ export function LoginPage() {
   // 设置接口报错或 404（旧版本的控制面）时两个都不显示，登录本身不受影响。
   const registrationOpen = settings.data?.registrationOpen === true;
   const canRegisterOrReset = settings.data !== undefined;
-  // 控制台自己的登录保护：服务端在「失败到门槛」时回 CAPTCHA_REQUIRED，这里把组件亮出来。
+  // 控制台自己启用了人机验证时，设置接口里带着 siteKey：一进来就把组件渲染出来，不再等「连错几次」。
   const selfCaptcha = settings.data?.selfCaptcha ?? null;
-  const [captchaNeeded, setCaptchaNeeded] = useState(false);
   const [captchaToken, setCaptchaToken] = useState('');
+  /** 每加一就清掉组件里的勾（服务端说凭证不能用时用）。 */
+  const [captchaReset, setCaptchaReset] = useState(0);
   const [captchaHint, setCaptchaHint] = useState<string | null>(null);
-  const captchaHost = useRef<HTMLDivElement | null>(null);
-  const captchaWidget = useRef<string | null>(null);
-
-  useEffect(() => {
-    if (!captchaNeeded || !selfCaptcha || !captchaHost.current || captchaWidget.current) return;
-    let cancelled = false;
-    loadCaptchaScript(selfCaptcha.script)
-      .then(() => {
-        if (cancelled || !captchaHost.current || !window.mshieldCaptcha) return;
-        captchaWidget.current = window.mshieldCaptcha.render(captchaHost.current, {
-          sitekey: selfCaptcha.sitekey,
-          callback: (token) => {
-            setCaptchaToken(token);
-            setCaptchaHint(null);
-          },
-          'error-callback': () => setCaptchaHint('验证没有通过，请重新验证'),
-        });
-      })
-      .catch(() => {
-        if (!cancelled) setCaptchaHint('人机验证组件没有加载出来，请刷新页面重试');
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [captchaNeeded, selfCaptcha]);
 
   const onFinish = (values: LoginForm) => {
+    setCaptchaHint(null);
     login.mutate(
-      { email: values.email.trim(), password: values.password, ...(captchaNeeded && captchaToken ? { captcha: captchaToken } : {}) },
+      { email: values.email.trim(), password: values.password, ...(captchaToken ? { captcha: captchaToken } : {}) },
       {
         onSuccess: () => navigate(from, { replace: true }),
         onError: (err) => {
           const code = err instanceof ApiError ? err.code : undefined;
-          // 失败次数到门槛了：不弹错误，直接把组件亮出来；上一次的凭证不能用就重置它。
+          // 凭证被服务端拒了（没带、过期、已经用过）：清掉重来，别让人拿着一个已经作废的凭证反复点。
           if (code === 'CAPTCHA_REQUIRED' || code === 'CAPTCHA_INVALID') {
-            setCaptchaNeeded(true);
-            if (code === 'CAPTCHA_INVALID') {
-              setCaptchaToken('');
-              if (captchaWidget.current) window.mshieldCaptcha?.reset(captchaWidget.current);
-              setCaptchaHint('验证没有通过，请重新验证');
-            } else {
-              setCaptchaHint('登录失败次数较多，请先完成下面的验证');
-            }
+            setCaptchaToken('');
+            setCaptchaReset((n) => n + 1);
+            setCaptchaHint(code === 'CAPTCHA_REQUIRED' ? '请先完成下面的人机验证' : '人机验证没有通过，请重新验证');
             return;
           }
           // 账号被停用时服务端回 403 ACCOUNT_DISABLED，这里给一句明确的中文；其它情况用服务端自己的说明。
@@ -141,9 +81,9 @@ export function LoginPage() {
         <Form.Item name="password" label="密码" rules={[{ required: true, message: '请输入密码' }]}>
           <Input.Password prefix={<LockOutlined />} placeholder="密码" autoComplete="current-password" />
         </Form.Item>
-        {captchaNeeded ? (
+        {selfCaptcha ? (
           <Form.Item label="人机验证" style={{ marginBottom: 12 }}>
-            <div ref={captchaHost} />
+            <SelfCaptcha config={selfCaptcha} resetKey={captchaReset} onToken={setCaptchaToken} />
             {captchaHint ? (
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                 {captchaHint}
@@ -151,7 +91,8 @@ export function LoginPage() {
             ) : null}
           </Form.Item>
         ) : null}
-        <Button type="primary" htmlType="submit" block loading={login.isPending} disabled={captchaNeeded && !captchaToken} style={{ marginTop: 4 }}>
+        {/* 按钮一直可点：组件加载失败、或者服务端没配置时都能直接提交，拦人的事交给服务端。 */}
+        <Button type="primary" htmlType="submit" block loading={login.isPending} style={{ marginTop: 4 }}>
           登录
         </Button>
       </Form>

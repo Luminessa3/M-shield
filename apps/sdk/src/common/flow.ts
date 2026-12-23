@@ -81,6 +81,8 @@ export async function runShieldFlow(opts: FlowOptions): Promise<FlowResult> {
           keyboard: answer.keyboard === true ? true : undefined,
           // 蓄力题：这一次是按下还是松开，以及客户端对时估计（服务端只用来做一致性核对）。
           ...(answer.hold ? { hold: answer.hold } : {}),
+          // 接力题：这一步是第几步（服务端要求它和下发的序号一致）。
+          ...(answer.step !== undefined ? { step: answer.step } : {}),
           ...body(),
         });
         lastLatency = sent.latencyMs;
@@ -99,5 +101,9 @@ export function describeStep(step: ShieldStep): string {
   if (step.status === 'pass') return '验证通过';
   if (step.status === 'blocked') return step.message;
   if (step.status === 'pow') return step.level === 'light' ? '请稍候' : '正在验证';
-  return step.challenge.kind === 'slider' ? '请拖动滑块' : step.challenge.kind === 'hold' ? '请按住按钮，指针进入高亮区时松手' : '请按顺序点击文字';
+  if (step.challenge.kind === 'slider') return '请拖动滑块';
+  if (step.challenge.kind === 'hold') return '请按住按钮，指针进入高亮区时松手';
+  if (step.challenge.kind === 'chain') return '请按顺序完成每一步';
+  if (step.challenge.kind === 'flash') return '请记住提示，然后按顺序点击';
+  return '请按顺序点击文字';
 }

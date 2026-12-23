@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="M-Shield">
+  <!-- 盾牌 + M 字标。故意用「粗笔画、笔直路径、两点圆角」构造：缩到 24px（组件右下角那个位置）时仍然清楚，
+       细节（渐变、内阴影、字母里的小缺口）在 24px 下只会糊成一团，所以一个都不要。 -->
+  <path d="M16 2.2 27.4 6.7v9.6c0 7.4-4.8 12.9-11.4 14.3C9.4 29.2 4.6 23.7 4.6 16.3V6.7Z" fill="#3b6cf6" />
+  <path d="M10.1 21.8V11.5l5.9 5.7 5.9-5.7v10.3" fill="none" stroke="#fff" stroke-width="3.1" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

@@ -3,10 +3,23 @@ import { describe, it } from 'node:test';
 import {
   analyzeClickTrail,
   analyzeSliderTrail,
+  CHAIN_STEPS,
+  CHAIN_STEP_MAX_MS,
+  CHAIN_STEP_MIN_MS,
+  CHAIN_TTL_MS,
   checkClickOrder,
   checkClickPoints,
   firstClickMiss,
   fixedRhythm,
+  FLASH_ANSWER_MS,
+  FLASH_GLYPHS,
+  FLASH_HINT_MS,
+  FLASH_MAX_REVEALS,
+  FLASH_TARGETS,
+  flashDeadline,
+  flashHintHiddenAt,
+  judgeChainStepTiming,
+  judgeFlashTiming,
   holdInZone,
   holdNextEntry,
   holdPointerAt,
@@ -1000,6 +1013,145 @@ describe('蓄力题（S3）', () => {
     // 300 毫秒档不设拦截目标（设计文档 6.5 的附注）：窗口要吸收真人的反应时间和网络，就一定放得过这个档。
     // 这里只把它记下来，别让它悄悄变成「意外通过 100%」还没人知道。
     assert.ok(midPass / mid >= 0.5, `300 毫秒档本来就该大多过得去，量出来的却是 ${pct(midPass, mid)}`);
+  });
+});
+
+describe('接力题（S6）', () => {
+  /** 可重复的伪随机，和别的用例同一个写法。 */
+  const seeded = (seed: number): (() => number) => {
+    let s = seed;
+    return () => ((s = (s * 1103515245 + 12345) % 2147483648) / 2147483648);
+  };
+  const T = 1_700_000_000_000;
+
+  it('一步要落在下发后 150 毫秒到 5 秒之间；整链 15 秒；太早、太慢、整链过期分开报', () => {
+    const deadline = T + CHAIN_TTL_MS;
+    const judge = (stepMs: number, chainDeadline = deadline) => judgeChainStepTiming({ issuedAt: T, arrivedAt: T + stepMs, deadline: chainDeadline });
+    assert.deepEqual([judge(150).ok, judge(150).why], [true, null], '刚好 150 毫秒算过');
+    assert.deepEqual([judge(CHAIN_STEP_MAX_MS).ok, judge(CHAIN_STEP_MAX_MS).why], [true, null], '刚好 5 秒算过');
+    assert.deepEqual([judge(149).ok, judge(149).why], [false, 'early']);
+    assert.deepEqual([judge(CHAIN_STEP_MIN_MS - 1).ok, judge(CHAIN_STEP_MIN_MS - 1).why], [false, 'early']);
+    assert.deepEqual([judge(5001).ok, judge(5001).why], [false, 'too-slow']);
+    // 整链过期优先于「这一步慢」：过期是换一道新题、不算访客失败，判定的次序要保证它能被单独认出来。
+    const expired = judge(4000, T + 3000);
+    assert.deepEqual([expired.ok, expired.why, expired.chainLeftMs], [false, 'expired', -1000]);
+    assert.equal(judge(4000).chainLeftMs, CHAIN_TTL_MS - 4000);
+  });
+
+  /**
+   * 合成分布：三步都过关才算整条链通过。
+   *   真人：看到题面停 250 毫秒、认字 + 移过去按（对数正态，中位 900 毫秒）。
+   *   只按旧画面答的代理（设计文档 6.3 的「只给它看这么久之前的题目状态」）：每一步都拿上一步的字框中心去点。
+   *   这里用的是「随便摆」的几何，量的是「旧坐标蒙中一个字的概率」本身；真正出题时还会保证下一步的目标字
+   *   不摆在上一步目标字附近（见 puzzles.ts 的 CHAIN_STEP_AVOID_PX，api 那边的测试连着 40 条链核对），
+   *   所以线上的蒙中概率比这里的还低。
+   */
+  it('通过率：合成真人 ≥ 95%；拿旧画面坐标点的代理几乎全灭', () => {
+    let humanPass = 0;
+    let humanAll = 0;
+    let stalePass = 0;
+    let staleAll = 0;
+    let staleStepHit = 0;
+    let staleSteps = 0;
+    for (let seed = 1; seed <= 500; seed += 1) {
+      const random = seeded(seed);
+      // 真人：三步的耗时。
+      let at = T;
+      let ok = true;
+      for (let step = 1; step <= CHAIN_STEPS; step += 1) {
+        const reaction = 250 + Math.round(-Math.log(1 - random()) * 900);
+        at += reaction;
+        if (!judgeChainStepTiming({ issuedAt: at - reaction, arrivedAt: at, deadline: T + CHAIN_TTL_MS }).ok) ok = false;
+      }
+      humanAll += 1;
+      if (ok) humanPass += 1;
+
+      // 只按旧画面答的代理：每步都点「上一屏那个字的中心」。
+      let previous: ClickGlyphBox | null = null;
+      let allHit = true;
+      for (let step = 1; step <= CHAIN_STEPS; step += 1) {
+        const boxes = layoutClickGlyphs(4, { width: 320, height: 200, size: 54, random });
+        const target = boxes[0]!;
+        if (previous) {
+          const hit = pointInGlyph(previous.x + previous.w / 2, previous.y + previous.h / 2, target);
+          staleSteps += 1;
+          if (hit) staleStepHit += 1;
+          if (!hit) allHit = false;
+        }
+        previous = target;
+      }
+      staleAll += 1;
+      if (allHit) stalePass += 1;
+    }
+    const pct = (pass: number, all: number): string => `${((pass / all) * 100).toFixed(1)}%（${pass}/${all}）`;
+    console.log(`      整链通过率：合成真人 ${pct(humanPass, humanAll)}，只按旧画面坐标点的代理 ${pct(stalePass, staleAll)}（单步蒙中 ${pct(staleStepHit, staleSteps)}）`);
+    console.log(`      同一代理连做三次尝试（失败换新链，每题最多三次）：${((1 - (1 - stalePass / staleAll) ** 3) * 100).toFixed(2)}%`);
+    assert.ok(humanPass / humanAll >= 0.95, `合成真人整链通过率只有 ${pct(humanPass, humanAll)}`);
+    // 单步蒙中就在一成上下（四选一里蒙中目标字框的概率），整链要三步全中，所以只有百分之一二。
+    // 设计文档 6.5 给 1 秒档代理的上限是 25%，这里留一点余量按 3% 卡住；量出来更高就说明字摆得太挤或者步骤没换位置。
+    assert.ok(stalePass / staleAll <= 0.03, `旧画面坐标不该蒙得中：${pct(stalePass, staleAll)}`);
+  });
+
+  it('步骤数量：三步；单步预算 × 三步 = 整链预算', () => {
+    assert.equal(CHAIN_STEPS, 3);
+    assert.equal(CHAIN_STEP_MAX_MS * CHAIN_STEPS, CHAIN_TTL_MS, '单步的最慢值刚好等于整链预算');
+  });
+});
+
+describe('闪现题（S4）', () => {
+  const seeded = (seed: number): (() => number) => {
+    let s = seed;
+    return () => ((s = (s * 1103515245 + 12345) % 2147483648) / 2147483648);
+  };
+  const T = 1_700_000_000_000;
+
+  it('截止时刻 = 出题 + 0.7 秒提示 + 4 秒；晚 1 毫秒就拒', () => {
+    const deadline = flashDeadline(T);
+    assert.equal(deadline, T + FLASH_HINT_MS + FLASH_ANSWER_MS);
+    assert.equal(flashHintHiddenAt(T), T + FLASH_HINT_MS);
+    assert.deepEqual(judgeFlashTiming({ deadline, arrivedAt: deadline }), { ok: true, why: null, lateMs: 0 }, '刚好压线算过');
+    assert.deepEqual(judgeFlashTiming({ deadline, arrivedAt: deadline + 1 }), { ok: false, why: 'late', lateMs: 1 });
+    assert.equal(judgeFlashTiming({ deadline, arrivedAt: deadline + 2500 }).lateMs, 2500);
+  });
+
+  /**
+   * 合成分布：提示消失之后才允许交卷（客户端在提示显示期间不给交），
+   * 真人从提示消失到点完三个字：对数正态，中位 1.8 秒、对数标准差 0.4（背三个字、找到它们、点完）。
+   * 这个分布里有百分之二点几的人会超过 4 秒——这正是设计文档 6.5 允许的代价（真人一次通过 ≥ 97%），
+   * 所以断言写成「≥ 97% 且确实有人在 4 秒之外」，免得把分布改窄之后测试变成永远通过。
+   */
+  it('通过率：合成真人 ≥ 97%（也确实有人被 4 秒卡掉）；提示消失后磨蹭 4 秒以上的过不去', () => {
+    const gauss = (random: () => number): number => {
+      let sum = 0;
+      for (let i = 0; i < 12; i += 1) sum += random();
+      return sum - 6;
+    };
+    let humanPass = 0;
+    const humanAll = 2000;
+    let slowPass = 0;
+    const slowAll = 500;
+    for (let seed = 1; seed <= humanAll; seed += 1) {
+      const random = seeded(seed);
+      const deadline = flashDeadline(T);
+      const human = Math.round(1800 * Math.exp(0.4 * gauss(random)));
+      if (judgeFlashTiming({ deadline, arrivedAt: T + FLASH_HINT_MS + human }).ok) humanPass += 1;
+      if (seed <= slowAll) {
+        // 磨蹭：提示消失后 4.3–6 秒才交卷。
+        const slow = 4300 + Math.round(random() * 1700);
+        if (judgeFlashTiming({ deadline, arrivedAt: T + FLASH_HINT_MS + slow }).ok) slowPass += 1;
+      }
+    }
+    const pct = (pass: number, all: number): string => `${((pass / all) * 100).toFixed(1)}%（${pass}/${all}）`;
+    console.log(`      交卷通过率：合成真人 ${pct(humanPass, humanAll)}，磨蹭 4.3–6 秒的 ${pct(slowPass, slowAll)}`);
+    assert.ok(humanPass / humanAll >= 0.97, `合成真人交卷通过率只有 ${pct(humanPass, humanAll)}`);
+    assert.ok(humanPass < humanAll, '这条阈值必须真的卡掉一些人，否则测试说明不了什么');
+    assert.equal(slowPass, 0, '超过 4 秒一律不过');
+  });
+
+  it('每题最多两次「再看一次」；题面六个字、点三个', () => {
+    assert.equal(FLASH_MAX_REVEALS, 2);
+    assert.equal(FLASH_TARGETS, 3);
+    assert.equal(FLASH_GLYPHS, 6);
   });
 });
 

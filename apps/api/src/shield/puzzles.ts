@@ -2,6 +2,13 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { CaptchaChallenge, HoldPuzzle } from '@mshield/protocol';
 import {
+  CHAIN_STEP_AVOID_PX,
+  CHAIN_STEPS,
+  CHAIN_TTL_MS,
+  FLASH_HINT_MS,
+  FLASH_MAX_REVEALS,
+  FLASH_TARGETS,
+  flashDeadline,
   HOLD_MIN_HOLD_MS,
   HOLD_ROUNDS,
   holdWindowMs,
@@ -270,15 +277,58 @@ export interface SealedHold extends SealedCommon {
   track: HoldTrackParams;
 }
 
-export type SealedPuzzle = SealedSlider | SealedClickText | SealedHold;
+export type SealedPuzzle = SealedSlider | SealedClickText | SealedHold | SealedChain | SealedFlash;
 
 /**
- * 滑块、点字这类一眼能看完的题有效期。设计文档给限时题写的是 10–20 秒，这里只对蓄力题收紧到 20 秒；
- * 滑块和点字保留 60 秒：点字要看图、点三下，慢网络和老人被卡在 20 秒里会误伤（原来是 180 秒，顺手收紧）。
+ * 接力题（S6）一步的封印。每一步一份、各有自己的编号（一次性消费），但整条链共用一个起点和截止时刻。
+ * 序号、整链时刻都封在里面：客户端改不了「这是第几步」，也没法把过期的时间往后挪。
  */
+export interface SealedChain extends SealedCommon {
+  k: 'chain';
+  /** 这一条链的编号。三步都一样，客户端靠它认出「还是同一条链」。 */
+  rid: string;
+  /** 第几步（从 1 开始）、一共几步。 */
+  step: number;
+  steps: number;
+  /** 整条链的出题时刻和截止时刻（服务端毫秒）。 */
+  cstart: number;
+  deadline: number;
+  width: number;
+  height: number;
+  /** 这一步要点的那个字（就一个）。 */
+  targets: ClickGlyphBox[];
+  /** 顺序还是按字形的编号记（旧式答案用它比）。 */
+  order: string[];
+}
+
+/**
+ * 闪现题（S4）的封印。提示显示多久、什么时候截止、答案是哪三个字，全在服务端。
+ * 「再看一次」不重签这份封印：次数记在数据库里（见 engine.ts），截止时刻不会因为重看而变。
+ */
+export interface SealedFlash extends SealedCommon {
+  k: 'flash';
+  /** 这一道题的编号，「再看一次」前后不变。 */
+  rid: string;
+  /** 交卷截止时刻（服务端毫秒）= 出题时刻 + 提示显示时长 + 4 秒。 */
+  deadline: number;
+  width: number;
+  height: number;
+  targets: ClickGlyphBox[];
+  order: string[];
+}
+
+/** 滑块、点字这类一眼能看完的题有效期。设计文档给限时题写的是 10–20 秒，这里只对蓄力题收紧到 20 秒；
+ *  滑块和点字保留 60 秒：点字要看图、点三下，慢网络和老人被卡在 20 秒里会误伤（原来是 180 秒，顺手收紧）。 */
 export const CHALLENGE_TTL_SEC = 60;
 /** 蓄力题整条链（三轮）的有效期。按下、松开都在链内发生，中途过期就换一道新题，不算失败。 */
 export const HOLD_CHAIN_TTL_SEC = 20;
+/**
+ * 接力题封印的有效期在整链截止时刻之后再多几秒：这几秒里交卷会被判成「过期」（换新链，不算失败），
+ * 而不是先被通用有效期拦掉。再往后的请求就直接按「题目过期」处理。
+ */
+const CHAIN_EXP_SLACK_SEC = 3;
+/** 闪现题同理：截止之后留几秒，让「提示消失 4 秒后才交卷」这条规则先说清楚原因。 */
+const FLASH_EXP_SLACK_SEC = 5;
 
 export interface SliderClientView {
   bgUrl: string;
@@ -326,7 +376,7 @@ export function openSlider(token: string, puzzleKey: Buffer): SealedSlider | nul
   return opened && opened.k === 'slider' ? opened : null;
 }
 
-// ---------- 点字题 ----------
+// ---------- 点字类题面的摆字 ----------
 
 const CLICK_WIDTH = 320;
 const CLICK_HEIGHT = 200;
@@ -337,7 +387,6 @@ const CLICK_DECOYS = 3;
 /** 字的颜色。字形图是纯白的遮罩，出题时随机指定一个，客户端染色。都是亮色，压在照片上配描边才看得清。 */
 const CLICK_COLORS = ['#ffd23f', '#ff6b6b', '#4fd1ff', '#7dfc9b', '#ffa94d', '#c79bff', '#ff8fce', '#b3f461', '#ffffff'] as const;
 
-/** 出一道点字题：几个目标字加几个干扰字，摆放在一张壁纸背景上。客户端只拿到每个字的位置、颜色和变形后的字形图，答案封在 sealed 里。 */
 /**
  * 把变形后的字迹缩成 32×32 的墨迹遮罩：一格一位，有足够多不透明像素的格子算「笔画」。
  * 判分从「点在字框里」改成「点在笔画附近」——原来点在框的空角上也能过（2026-12-23 用户反馈）。
@@ -363,11 +412,37 @@ function inkMaskBase64(img: AlphaImage): string {
   return Buffer.from(bits).toString('base64');
 }
 
-export function issueClickText(pack: AssetPack, puzzleKey: Buffer, binding: string, now: Date): { challenge: CaptchaChallenge; sealed: SealedClickText } | null {
-  const targets = pack.randomChars(CLICK_TARGETS);
-  if (targets.length < Math.min(2, CLICK_TARGETS)) return null;
+interface ClickGlyphView {
+  img: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  r: number;
+  color: string;
+}
+
+/** 一次摆字的结果。点字、接力每一步、闪现都用这一套：目标字若干个 + 干扰字若干个，摆在干净壁纸上。 */
+interface ClickLayout {
+  background: PuzzleBackground;
+  /** 给客户端的字形，顺序已打乱（免得前几个就是目标字）。 */
+  glyphs: ClickGlyphView[];
+  /** 目标字，按要点的顺序。 */
+  targets: GlyphItem[];
+  /** 目标字的范围（旋转后的框 + 笔画遮罩），和 targets 一一对应。 */
+  targetBoxes: ClickGlyphBox[];
+}
+
+/**
+ * 摆一道「点字类」题面：目标字 targetCount 个、干扰字 decoyCount 个。
+ * 每个字现场做一次随机变形，图片直接放进题目；不再发图集地址和格子坐标——那样同一个字每次都是同一张图，按图查表就能解。
+ * 变形只动像素、不动字的位置和大小（x、y、w、h、r）：判分用的是封存的字框，和题面上画的位置必须一致。
+ */
+function buildClickLayout(pack: AssetPack, targetCount: number, decoyCount: number): ClickLayout | null {
+  const targets = pack.randomChars(targetCount);
+  if (targets.length < Math.min(2, targetCount)) return null;
   // 干扰字不能和目标字相同，否则题面里会出现两个一样的字。
-  const decoys = pack.randomChars(CLICK_DECOYS, targets);
+  const decoys = pack.randomChars(decoyCount, targets);
   const background = pack.randomCleanBackground();
   if (!background) return null;
   const targetsPicked: GlyphItem[] = [];
@@ -377,17 +452,14 @@ export function issueClickText(pack: AssetPack, puzzleKey: Buffer, binding: stri
     targetsPicked.push(glyph);
   }
   const decoysPicked: GlyphItem[] = decoys.map((char) => pack.randomGlyph(char)).filter((g): g is GlyphItem => g !== null);
-  if (decoysPicked.length < Math.min(2, CLICK_DECOYS)) return null;
+  if (decoysPicked.length < Math.min(2, decoyCount)) return null;
   const picked = [...targetsPicked, ...decoysPicked];
   const boxes = layoutClickGlyphs(picked.length, { width: CLICK_WIDTH, height: CLICK_HEIGHT, size: CLICK_GLYPH, random: Math.random });
-  // 输出给客户端的顺序打乱，免得前几个就是目标字。
   const order = picked.map((_, i) => i);
   for (let i = order.length - 1; i > 0; i -= 1) {
     const j = Math.floor(Math.random() * (i + 1));
     [order[i], order[j]] = [order[j]!, order[i]!];
   }
-  // 每个字都现场做一次随机变形，图片直接放进题目。不再发图集地址和格子坐标：那样同一个字每次都是同一张图，按图查表就能解。
-  // 变形只动像素，不动字的位置和大小（x、y、w、h、r）：判分用的是封存的字框，和题面上画的位置必须一致。
   const images = new Map<GlyphItem, string>();
   const inks = new Map<GlyphItem, string>();
   for (const g of picked) {
@@ -400,26 +472,35 @@ export function issueClickText(pack: AssetPack, puzzleKey: Buffer, binding: stri
   const glyphs = order.map((i) => {
     const g = picked[i]!;
     const box = boxes[i]!;
-    return {
-      img: images.get(g)!,
-      x: box.x,
-      y: box.y,
-      w: box.w,
-      h: box.h,
-      r: box.r,
-      color: CLICK_COLORS[Math.floor(Math.random() * CLICK_COLORS.length)]!,
-    };
+    return { img: images.get(g)!, x: box.x, y: box.y, w: box.w, h: box.h, r: box.r, color: CLICK_COLORS[Math.floor(Math.random() * CLICK_COLORS.length)]! };
   });
+  return {
+    background,
+    glyphs,
+    targets: targetsPicked,
+    // 每个要点的字：范围（旋转后的框）加上 32×32 的墨迹遮罩。交卷时点必须落在笔画附近，点在框的空角上不算。
+    targetBoxes: targetsPicked.map((g, i) => ({ ...boxes[i]!, ink: inks.get(g)! })),
+  };
+}
+
+/** 点字类题面的背景地址。 */
+function clickBackgroundView(background: PuzzleBackground): { url: string; w: number; h: number } {
+  return { url: `${PUZZLE_ASSET_PATH}/puzzles/${background.file}`, w: background.w, h: background.h };
+}
+
+/** 出一道点字题：几个目标字加几个干扰字，摆放在一张壁纸背景上。客户端只拿到每个字的位置、颜色和变形后的字形图，答案封在 sealed 里。 */
+export function issueClickText(pack: AssetPack, puzzleKey: Buffer, binding: string, now: Date): { challenge: CaptchaChallenge; sealed: SealedClickText } | null {
+  const layout = buildClickLayout(pack, CLICK_TARGETS, CLICK_DECOYS);
+  if (!layout) return null;
   const sealed: SealedClickText = {
     k: 'click',
     n: randomId(12),
     exp: Math.floor(now.getTime() / 1000) + CHALLENGE_TTL_SEC,
     iat: now.getTime(),
     bind: binding,
-    order: targetsPicked.map((g) => g.id),
+    order: layout.targets.map((g) => g.id),
     // 目标字的范围，按要点击的顺序。客户端上报的点击坐标逐个和它比。
-    // 每个要点的字：范围（旋转后的框）加上 32×32 的墨迹遮罩。交卷时点必须落在笔画附近，点在框的空角上不算。
-    targets: targetsPicked.map((g, i) => ({ ...boxes[i]!, ink: inks.get(g)! })),
+    targets: layout.targetBoxes,
     width: CLICK_WIDTH,
     height: CLICK_HEIGHT,
   };
@@ -428,7 +509,7 @@ export function issueClickText(pack: AssetPack, puzzleKey: Buffer, binding: stri
     challenge: {
       challengeId: seal(sealed, puzzleKey),
       kind: 'click-text',
-      clickText: { prompt: targets, width: CLICK_WIDTH, height: CLICK_HEIGHT, background: { url: `${PUZZLE_ASSET_PATH}/puzzles/${background.file}`, w: background.w, h: background.h }, glyphs },
+      clickText: { prompt: layout.targets.map((g) => g.char), width: CLICK_WIDTH, height: CLICK_HEIGHT, background: clickBackgroundView(layout.background), glyphs: layout.glyphs },
     },
   };
 }
@@ -436,6 +517,148 @@ export function issueClickText(pack: AssetPack, puzzleKey: Buffer, binding: stri
 export function openClickText(token: string, puzzleKey: Buffer): SealedClickText | null {
   const opened = unseal<SealedPuzzle>(token, puzzleKey);
   return opened && opened.k === 'click' ? opened : null;
+}
+
+// ---------- 接力题（三步链式点字） ----------
+
+/** 每一步几个干扰字。目标 1 个 + 干扰 3 个 = 每步四个字。 */
+const CHAIN_DECOYS = 3;
+/** 闪现题：3 个目标 + 3 个干扰 = 六个字。 */
+const FLASH_DECOYS = 3;
+
+/**
+ * 出接力题的一步。每步都重新摆字、重新变形：位置和字形全换，所以「上一屏的坐标」在这一步基本点不空才怪，
+ * 这正是它比一道点字难的地方（代理每步都要重新感知一次）。
+ * avoid 是上一步目标字的中心：新目标字不摆在它附近（见 CHAIN_STEP_AVOID_PX），
+ * 让「按 1 秒前的画面点」的代理必定点空，而不是偶尔白捡一次。
+ */
+function chainStep(
+  pack: AssetPack,
+  puzzleKey: Buffer,
+  binding: string,
+  chain: { rid: string; step: number; cstart: number; deadline: number },
+  now: Date,
+  avoid: { x: number; y: number } | null = null,
+): { challenge: CaptchaChallenge; sealed: SealedChain } | null {
+  const targetCenter = (layout: ClickLayout): { x: number; y: number } => {
+    const box = layout.targetBoxes[0]!;
+    return { x: box.x + box.w / 2, y: box.y + box.h / 2 };
+  };
+  let layout = buildClickLayout(pack, 1, CHAIN_DECOYS);
+  if (!layout) return null;
+  for (let attempt = 0; avoid && attempt < 8; attempt += 1) {
+    const center = targetCenter(layout);
+    if (Math.hypot(center.x - avoid.x, center.y - avoid.y) >= CHAIN_STEP_AVOID_PX) break;
+    const next = buildClickLayout(pack, 1, CHAIN_DECOYS);
+    if (!next) break;
+    layout = next;
+  }
+  const sealed: SealedChain = {
+    k: 'chain',
+    n: randomId(12),
+    // 有效期比整链截止再多几秒：截止之后的那一下要能说清是「过期」，而不是笼统的「题目过期」。
+    exp: Math.floor(chain.deadline / 1000) + CHAIN_EXP_SLACK_SEC,
+    iat: now.getTime(),
+    bind: binding,
+    rid: chain.rid,
+    step: chain.step,
+    steps: CHAIN_STEPS,
+    cstart: chain.cstart,
+    deadline: chain.deadline,
+    width: CLICK_WIDTH,
+    height: CLICK_HEIGHT,
+    targets: layout.targetBoxes,
+    order: layout.targets.map((g) => g.id),
+  };
+  return {
+    sealed,
+    challenge: {
+      challengeId: seal(sealed, puzzleKey),
+      kind: 'chain',
+      chain: {
+        roundId: sealed.rid,
+        step: sealed.step,
+        steps: sealed.steps,
+        deadline: sealed.deadline,
+        serverNow: Date.now(),
+        prompt: layout.targets.map((g) => g.char),
+        width: CLICK_WIDTH,
+        height: CLICK_HEIGHT,
+        background: clickBackgroundView(layout.background),
+        // 协议里的 chain.glyphs 不允许别的数量：四字一目标。
+        glyphs: layout.glyphs,
+      },
+    },
+  };
+}
+
+/** 出一道接力题（第 1 步）。整条链的 15 秒从这里开始算。 */
+export function issueChain(pack: AssetPack, puzzleKey: Buffer, binding: string, now: Date): { challenge: CaptchaChallenge; sealed: SealedChain } | null {
+  const cstart = now.getTime();
+  return chainStep(pack, puzzleKey, binding, { rid: randomId(9), step: 1, cstart, deadline: cstart + CHAIN_TTL_MS }, now);
+}
+
+/** 这一步答对了：接着出下一步。链编号、起点、截止时刻都不变，只换一套字和一张新的一次性编号。 */
+export function nextChainStep(sealed: SealedChain, pack: AssetPack, puzzleKey: Buffer, now: Date): { challenge: CaptchaChallenge; sealed: SealedChain } | null {
+  const previous = sealed.targets[0];
+  const avoid = previous ? { x: previous.x + previous.w / 2, y: previous.y + previous.h / 2 } : null;
+  return chainStep(pack, puzzleKey, sealed.bind, { rid: sealed.rid, step: sealed.step + 1, cstart: sealed.cstart, deadline: sealed.deadline }, now, avoid);
+}
+
+export function openChain(token: string, puzzleKey: Buffer): SealedChain | null {
+  const opened = unseal<SealedPuzzle>(token, puzzleKey);
+  return opened && opened.k === 'chain' ? opened : null;
+}
+
+// ---------- 闪现题（提示只显示 0.7 秒） ----------
+
+/**
+ * 出一道闪现题。题面六个字、其中三个按顺序点。提示显示多久、什么时候截止都封在 sealed 里，
+ * 客户端只是照着画：它报什么时间都不影响判定。
+ */
+export function issueFlash(pack: AssetPack, puzzleKey: Buffer, binding: string, now: Date): { challenge: CaptchaChallenge; sealed: SealedFlash } | null {
+  const layout = buildClickLayout(pack, FLASH_TARGETS, FLASH_DECOYS);
+  if (!layout) return null;
+  const issuedAt = now.getTime();
+  const deadline = flashDeadline(issuedAt);
+  const sealed: SealedFlash = {
+    k: 'flash',
+    n: randomId(12),
+    exp: Math.floor(deadline / 1000) + FLASH_EXP_SLACK_SEC,
+    iat: issuedAt,
+    bind: binding,
+    rid: randomId(9),
+    deadline,
+    width: CLICK_WIDTH,
+    height: CLICK_HEIGHT,
+    targets: layout.targetBoxes,
+    order: layout.targets.map((g) => g.id),
+  };
+  return {
+    sealed,
+    challenge: {
+      challengeId: seal(sealed, puzzleKey),
+      kind: 'flash',
+      flash: {
+        roundId: sealed.rid,
+        width: CLICK_WIDTH,
+        height: CLICK_HEIGHT,
+        background: clickBackgroundView(layout.background),
+        glyphs: layout.glyphs,
+        prompt: layout.targets.map((g) => g.char),
+        hintMs: FLASH_HINT_MS,
+        deadline,
+        // 和蓄力题一样：serverNow 取响应发出前的「现在」，客户端拿它估计时差，只影响倒计时的起点。
+        serverNow: Date.now(),
+        revealsMax: FLASH_MAX_REVEALS,
+      },
+    },
+  };
+}
+
+export function openFlash(token: string, puzzleKey: Buffer): SealedFlash | null {
+  const opened = unseal<SealedPuzzle>(token, puzzleKey);
+  return opened && opened.k === 'flash' ? opened : null;
 }
 
 // ---------- 蓄力题（按住，指针进入高亮区时松手） ----------
@@ -518,9 +741,9 @@ export function openHold(token: string, puzzleKey: Buffer): SealedHold | null {
   return opened && opened.k === 'hold' ? opened : null;
 }
 
-/** 解开一道题。三种题型都试。 */
+/** 解开一道题。各题型都试。 */
 export function openPuzzle(token: string, puzzleKey: Buffer): SealedPuzzle | null {
-  return openSlider(token, puzzleKey) ?? openClickText(token, puzzleKey) ?? openHold(token, puzzleKey);
+  return openSlider(token, puzzleKey) ?? openClickText(token, puzzleKey) ?? openHold(token, puzzleKey) ?? openChain(token, puzzleKey) ?? openFlash(token, puzzleKey);
 }
 
 /** 供离线素材脚本生成稳定的文件名。 */

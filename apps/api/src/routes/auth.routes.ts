@@ -30,8 +30,8 @@ import {
 import { codeEmail, generateEmailCode } from '../modules/email';
 import { EMAIL_CODE_RESEND_SEC, issueEmailCode, verifyEmailCode, withdrawEmailCode, type EmailCodePurpose } from '../modules/emailCodes';
 import { checkRegistrationGate, getPlatformSettings } from '../modules/platform';
-import { clearLoginFailures, loginNeedsCaptcha, noteLoginFailure, selfCaptchaEnabled, selfCaptchaScript, selfCaptchaSiteKey, verifySelfCaptcha } from '../modules/selfCaptcha';
-import { SESSION_COOKIE, authOf, clearSessionCookie, clientIpOf, requireAuth, sessionMetaOf, setSessionCookie } from '../plugins/auth';
+import { selfCaptchaEnabled, selfCaptchaGate, selfCaptchaScript, selfCaptchaSiteKey } from '../modules/selfCaptcha';
+import { SESSION_COOKIE, authOf, clearSessionCookie, requireAuth, sessionMetaOf, setSessionCookie } from '../plugins/auth';
 
 export function toSessionDto(auth: AuthContext): SessionDto {
   return {
@@ -126,7 +126,7 @@ export const authRoutes: FastifyPluginAsyncTypebox = async (app) => {
       registrationOpen,
       inviteRequired,
       emailConfigured: app.email.configured,
-      // 控制台自己启用了「登录失败要过人机验证」时，告诉登录页怎么渲染组件（siteKey 是公开信息）。
+      // 控制台自己启用了人机验证组件时，告诉登录页怎么渲染它（siteKey 是公开信息）。登录页和注册页一进来就展示。
       ...(selfCaptchaEnabled() ? { selfCaptcha: { sitekey: selfCaptchaSiteKey(), script: selfCaptchaScript() } } : {}),
     };
   });
@@ -139,35 +139,14 @@ export const authRoutes: FastifyPluginAsyncTypebox = async (app) => {
       config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
     },
     async (req, reply) => {
-      const ip = clientIpOf(req);
-      const email = normalizeEmail(req.body.email);
-      // 失败到一定次数之后，这个「访客 + 邮箱」必须再过一次人机验证（控制台保护自己，见 modules/selfCaptcha.ts）。
-      if (loginNeedsCaptcha(email, ip)) {
-        const checked = await verifySelfCaptcha(app, req, req.body.captcha);
-        if (!checked.ok) {
-          const message =
-            checked.reason === 'missing'
-              ? '请先完成人机验证'
-              : checked.reason === 'expired'
-                ? '人机验证过期了，请重新验证'
-                : checked.reason === 'replay'
-                  ? '这个验证结果用过了，请重新验证'
-                  : checked.reason === 'site-missing'
-                    ? '人机验证配置有误（站点不存在），请联系管理员'
-                    : '人机验证没有通过，请重试';
-          throw new AppError(403, checked.reason === 'missing' ? 'CAPTCHA_REQUIRED' : 'CAPTCHA_INVALID', message);
-        }
-      }
+      // 控制台保护自己：配置了组件就一定要先过验证（见 modules/selfCaptcha.ts）。
+      // 放在验密码之前、也不管这次密码对不对：否则「要验证」本身就成了密码猜对没猜对的探测口。
+      const captchaCheck = await selfCaptchaGate(app, req, req.body.captcha);
+      if (!captchaCheck.ok) throw new AppError(403, captchaCheck.code, captchaCheck.message);
       const user = await verifyLogin(app.db, req.body.email, req.body.password);
-      if (!user) {
-        // 失败到门槛时直接回「要验证」，登录页据此把组件亮出来，用户下一次提交就带上凭证。
-        const needsNow = noteLoginFailure(email, ip);
-        if (needsNow) throw new AppError(403, 'CAPTCHA_REQUIRED', '登录失败次数较多，请先完成人机验证');
-        throw new AppError(401, 'LOGIN_FAILED', '邮箱或密码不对');
-      }
+      if (!user) throw new AppError(401, 'LOGIN_FAILED', '邮箱或密码不对');
       // 先验密码再说停用：只有拿着正确密码的人才会知道「这个账号被停用了」。
       if (user.disabled_at) throw new AppError(403, 'ACCOUNT_DISABLED', '这个账号已被停用，如有疑问请联系管理员');
-      clearLoginFailures(email, ip);
       const token = await createSession(app.db, user.id, app.config.sessionTtlHours, sessionMetaOf(req), { markLogin: true });
       setSessionCookie(reply, token, app.config);
       const ctx = await getSession(app.db, token);
@@ -214,6 +193,11 @@ export const authRoutes: FastifyPluginAsyncTypebox = async (app) => {
       assertEmailLooksValid(email);
       const gate = await checkRegistrationGate(app.db, req.body.inviteCode);
       if (gate) throw new AppError(403, gate, GATE_MESSAGES[gate]);
+      // 注册也要过人机验证（和登录同一套门槛）。放在邀请码之后：先让人知道是邀请码不对，别对着「请先完成人机验证」猜。
+      // captcha 这个字段还没进协议的 RegisterBody（packages 那边另一路在改），这里按可选字段读，校验逻辑和登录一致。
+      const captcha = (req.body as typeof req.body & { captcha?: string }).captcha;
+      const captchaCheck = await selfCaptchaGate(app, req, captcha);
+      if (!captchaCheck.ok) throw new AppError(403, captchaCheck.code, captchaCheck.message);
       if (await findUserByEmail(app.db, email)) throw conflict('EMAIL_TAKEN', '这个邮箱已经注册过了');
       // 邮件服务配置好之后，必须带着邮箱里收到的验证码，证明这个邮箱真的是他的。没配置时只凭邀请码。
       if (app.email.configured) {

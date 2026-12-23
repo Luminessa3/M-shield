@@ -268,6 +268,11 @@ export async function accountChecks({ page, loggedOut, check, apiGet, shotPage }
       check(open ? '注册页：开放注册时显示表单' : '注册页：没开放注册（或接口不可用）时显示说明', open ? (await guest.locator('button[type=submit]', { hasText: /注\s*册/ }).isVisible()) : blocked.some((t) => text.includes(t)), text.slice(0, 60));
       if (open && authSettings.json.inviteRequired) check('注册页：要邀请码时有邀请码输入框', await guest.getByLabel('邀请码').isVisible());
       if (open && authSettings.json.emailConfigured) check('注册页：邮件服务可用时有「发送验证码」按钮', await sendButton.isVisible());
+      // 注册页和登录页用同一个组件：配置了的话一进来就在表单里。
+      if (open) {
+        if (authSettings.json.selfCaptcha) check('注册页：配置了人机验证时一进来就渲染组件', await guest.locator('.ms-captcha-row').first().isVisible());
+        else checkPending('注册页：配置了人机验证时一进来就渲染组件', '冒烟环境没有配 MESHIELD_SELF_CAPTCHA_SITEKEY');
+      }
     } else {
       const usable = settingsOk && authSettings.json.emailConfigured === true;
       check(usable ? '找回密码页：邮件服务可用时显示表单' : '找回密码页：邮件服务不可用时显示说明', usable ? (await sendButton.isVisible()) : blocked.some((t) => text.includes(t)), text.slice(0, 60));
@@ -770,10 +775,36 @@ async function main() {
     if (authSettings.status === 200 && authSettings.json) {
       check(`登录页：注册入口${authSettings.json.registrationOpen ? '显示' : '不显示'}（registrationOpen=${authSettings.json.registrationOpen}）`, (await page.getByRole('button', { name: /注册/ }).count()) === (authSettings.json.registrationOpen ? 1 : 0));
       check('登录页：有「忘记密码」入口', await page.getByRole('button', { name: '忘记密码？' }).isVisible());
+      // 控制台自己挂了人机验证组件时（settings 里有 selfCaptcha），登录页一进来就该渲染它，不是连错几次才出现。
+      if (authSettings.json.selfCaptcha) {
+        await page.locator('.ms-captcha').first().waitFor({ timeout: 15_000 }).catch(() => undefined);
+        check('登录页：配置了人机验证时一进来就渲染组件', await page.locator('.ms-captcha-row').first().isVisible());
+        await shot(page, '01b-login-captcha.png', false);
+        // 冒烟测试解不出我们自己的题（要真人拖/点），所以冒烟环境不配 siteKey；配了的话下面登录会失败。
+        console.log('  注意：这个控制面配置了 MESHIELD_SELF_CAPTCHA_SITEKEY，登录要过人机验证，冒烟里的登录步骤会失败。');
+      } else {
+        checkPending('登录页：配置了人机验证时一进来就渲染组件', '冒烟环境没有配 MESHIELD_SELF_CAPTCHA_SITEKEY');
+      }
     } else {
       check(`登录页：设置接口不可用（${authSettings.status}）时不显示注册和忘记密码`, (await page.getByRole('button', { name: /注册|忘记密码/ }).count()) === 0);
     }
     await shot(page, '01-login.png', false);
+
+    // /privacy 和 /help 是人机验证组件右下角那两个链接的落地页。点进来的访客没登录、也可能不是我们的用户，
+    // 所以必须能匿名打开；被重定向到登录页就说明路由挂错了位置。
+    for (const [path, heading] of [
+      ['/privacy', '隐私说明'],
+      ['/help', '帮助'],
+    ]) {
+      const doc = await context.newPage();
+      watch(doc, `文档页 ${path}`);
+      await doc.goto(`${BASE}${path}`, { waitUntil: 'networkidle' });
+      const h1 = (await doc.locator('h1').first().innerText().catch(() => '')).trim();
+      check(`文档页 ${path} 匿名可打开且标题是「${heading}」`, h1 === heading, h1 || '没有 h1');
+      check(`文档页 ${path} 没有被跳到登录页`, !doc.url().includes('/login'), doc.url());
+      await shotPage(doc, `doc-${path.slice(1)}.png`);
+      await doc.close();
+    }
 
     const t0 = Date.now();
     await login(page);
@@ -1135,21 +1166,47 @@ async function main() {
     } else {
       const alertValue = alertBefore === 'smoke-alert@example.com' ? 'smoke-alert-b@example.com' : 'smoke-alert@example.com';
       await alertInput.fill(alertValue);
+      // 用 CSS 定位「主按钮」而不是按可访问名找：这张卡里的两个按钮都带中文单字间隔（「保 存」「清 空」），
+      // 按名字匹配在这台机器的无头 Edge 上偶发匹配不到（报 waiting for locator），但元素一直都在。
+      const alertSaveButton = () => alertCard.locator('button.ant-btn-primary').first();
       const alertSaveDone = page.waitForResponse((r) => r.request().method() === 'PATCH' && /\/api\/v1\/sites\/[^/]+$/.test(r.url()), { timeout: 15_000 });
-      await alertCard.getByRole('button', { name: /^保\s*存$/ }).click();
+      await alertSaveButton().click();
       const alertSaveRes = await alertSaveDone;
       const alertSaveBody = await alertSaveRes.json().catch(() => null);
       await messageText(page, '告警邮箱已保存').waitFor({ timeout: 10_000 }).catch(() => undefined);
       // 等站点缓存刷新回来（卡片下面那句「当前：…」用的是服务端存下的值），再清空，否则会被当成「没有改动」。
-      await alertCard.getByText(`当前：${alertValue}`, { exact: false }).first().waitFor({ timeout: 10_000 }).catch(() => undefined);
+      const cardShowsSaved = await alertCard
+        .getByText(`当前：${alertValue}`, { exact: false })
+        .first()
+        .waitFor({ timeout: 10_000 })
+        .then(() => true)
+        .catch(() => false);
       const siteNow = (await apiGet(`/api/v1/sites/${siteId}`)).json;
       check('设置：告警邮箱保存后接口里读得到', alertSaveRes.ok() && (siteNow?.alertEmail ?? '') === alertValue, alertSaveRes.ok() ? `接口里是 ${siteNow?.alertEmail ?? '（空）'}` : `PATCH 回 ${alertSaveRes.status()}：${JSON.stringify(alertSaveBody ?? {}).slice(0, 240)}`);
-      // 留空保存要能清掉。
+      check('设置：保存后卡片上的「当前：」跟着变（不是还显示旧值）', cardShowsSaved, cardShowsSaved ? '' : '卡片没有刷新到新值');
+      // 留空保存要能清掉。先等上一条提示消失：它挂在页面顶部，刚出现的那几秒里点下面的按钮偶尔会被它挡住（实测偶发，点不到就没有请求）。
+      await page.locator('.ant-message-notice').first().waitFor({ state: 'detached', timeout: 8_000 }).catch(() => undefined);
       await alertInput.fill('');
-      const clearDone = page.waitForResponse((r) => r.request().method() === 'PATCH' && /\/api\/v1\/sites\/[^/]+$/.test(r.url()), { timeout: 15_000 });
-      await alertCard.getByRole('button', { name: /^保\s*存$/ }).click();
-      const clearRes = await clearDone;
-      check('设置：留空保存能清掉告警邮箱', clearRes.ok() && ((await apiGet(`/api/v1/sites/${siteId}`)).json?.alertEmail ?? '') === '');
+      await alertCard.scrollIntoViewIfNeeded().catch(() => undefined);
+      // 这里曾经两次稳定失败，报的却是「等待 PATCH 超时」——真正失败的是点击（被提示条之类的东西挡住），
+      // 而没被 await 的 waitForResponse 先拒绝、把真正的原因盖住了。所以点击失败要单独接住并写进结果里。
+      const waitClearPatch = () => page.waitForResponse((r) => r.request().method() === 'PATCH' && /\/api\/v1\/sites\/[^/]+$/.test(r.url()), { timeout: 8_000 });
+      let clearRes = null;
+      let clickError = '';
+      for (let attempt = 0; attempt < 2 && !clearRes; attempt++) {
+        const waiting = waitClearPatch().catch(() => null);
+        try {
+          await alertSaveButton().click({ timeout: 10_000 });
+        } catch (e) {
+          clickError = e.message.split('\n').slice(0, 3).join(' ');
+        }
+        clearRes = await waiting;
+      }
+      check(
+        '设置：留空保存能清掉告警邮箱',
+        Boolean(clearRes?.ok()) && ((await apiGet(`/api/v1/sites/${siteId}`)).json?.alertEmail ?? '') === '',
+        clearRes ? `PATCH ${clearRes.status()}` : `点了保存但没有发出 PATCH${clickError ? `；点击失败：${clickError}` : ''}`,
+      );
     }
     await shotPage(page, 'settings-alert-email.png');
 
