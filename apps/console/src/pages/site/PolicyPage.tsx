@@ -60,7 +60,7 @@ const INTERACTIVE_TYPES: { value: PolicyDocument['challenge']['interactiveType']
   { value: 'click-text', label: '点字' },
   { value: 'hold', label: '按住松手（蓄力）' },
   { value: 'chain', label: '三步接力（每步一个字）' },
-  { value: 'flash', label: '闪现（提示只显示 0.7 秒）' },
+  { value: 'flash', label: '闪现（提示只显示一小会儿）' },
 ];
 
 /**
@@ -205,6 +205,9 @@ export function PolicyPage() {
                 </Field>
                 <Field label="连错后的限流时长（分钟）" hint="连错到上限后，这个访客多少分钟内不能再验证。0 表示只拒到当前这一分钟结束。">
                   <InputNumber min={0} max={1440} value={doc.challenge.failBlockMinutes} onChange={(v) => edit((d) => ({ ...d, challenge: { ...d.challenge, failBlockMinutes: num(v) } }))} style={{ width: '100%' }} aria-label="连错后的限流时长" />
+                </Field>
+                <Field label="闪现提示时长（毫秒）" hint="提示显示多久。放宽它不影响安全性：判定看的是「提示隐藏后再 6 秒」，不是这一段；看得清比看得快重要。">
+                  <InputNumber min={500} max={3000} step={100} value={doc.challenge.flashHintMs} onChange={(v) => edit((d) => ({ ...d, challenge: { ...d.challenge, flashHintMs: num(v) } }))} style={{ width: '100%' }} aria-label="闪现提示时长" />
                 </Field>
                 <Field label="搜索引擎蜘蛛" hint="验证通过指反向 DNS 确认是搜索蜘蛛">
                   <Radio.Group

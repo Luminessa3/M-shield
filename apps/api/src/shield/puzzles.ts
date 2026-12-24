@@ -314,7 +314,9 @@ export interface SealedFlash extends SealedCommon {
   k: 'flash';
   /** 这一道题的编号，「再看一次」前后不变。 */
   rid: string;
-  /** 交卷截止时刻（服务端毫秒）= 出题时刻 + 提示显示时长 + 4 秒。 */
+  /** 提示显示多久（毫秒）。时间预算按它算：提示隐藏后再给 6 秒。 */
+  hintMs: number;
+  /** 交卷截止时刻（服务端毫秒）= 出题时刻 + 提示显示时长 + 6 秒。 */
   deadline: number;
   width: number;
   height: number;
@@ -332,7 +334,7 @@ export const HOLD_CHAIN_TTL_SEC = 20;
  * 而不是先被通用有效期拦掉。再往后的请求就直接按「题目过期」处理。
  */
 const CHAIN_EXP_SLACK_SEC = 3;
-/** 闪现题同理：截止之后留几秒，让「提示消失 4 秒后才交卷」这条规则先说清楚原因。 */
+/** 闪现题同理：截止之后留几秒，让「提示消失 6 秒后才交卷」这条规则先说清楚原因。 */
 const FLASH_EXP_SLACK_SEC = 5;
 
 export interface SliderClientView {
@@ -616,17 +618,18 @@ export function openChain(token: string, puzzleKey: Buffer): SealedChain | null 
   return opened && opened.k === 'chain' ? opened : null;
 }
 
-// ---------- 闪现题（提示只显示 0.7 秒） ----------
+// ---------- 闪现题（提示只显示一小会儿） ----------
 
 /**
  * 出一道闪现题。题面六个字、其中三个按顺序点。提示显示多久、什么时候截止都封在 sealed 里，
  * 客户端只是照着画：它报什么时间都不影响判定。
+ * hintMs 由站点策略给（默认 1.2 秒）：提示时长只影响「看不看得清」，截止时刻才是判定依据。
  */
-export function issueFlash(pack: AssetPack, puzzleKey: Buffer, binding: string, now: Date): { challenge: CaptchaChallenge; sealed: SealedFlash } | null {
+export function issueFlash(pack: AssetPack, puzzleKey: Buffer, binding: string, now: Date, hintMs: number = FLASH_HINT_MS): { challenge: CaptchaChallenge; sealed: SealedFlash } | null {
   const layout = buildClickLayout(pack, FLASH_TARGETS, FLASH_DECOYS);
   if (!layout) return null;
   const issuedAt = now.getTime();
-  const deadline = flashDeadline(issuedAt);
+  const deadline = flashDeadline(issuedAt, hintMs);
   const sealed: SealedFlash = {
     k: 'flash',
     n: randomId(12),
@@ -634,6 +637,7 @@ export function issueFlash(pack: AssetPack, puzzleKey: Buffer, binding: string, 
     iat: issuedAt,
     bind: binding,
     rid: randomId(9),
+    hintMs,
     deadline,
     width: CLICK_WIDTH,
     height: CLICK_HEIGHT,
@@ -652,7 +656,7 @@ export function issueFlash(pack: AssetPack, puzzleKey: Buffer, binding: string, 
         background: clickBackgroundView(layout.background),
         glyphs: layout.glyphs,
         prompt: layout.targets.map((g) => g.char),
-        hintMs: FLASH_HINT_MS,
+        hintMs: sealed.hintMs,
         deadline,
         // 和蓄力题一样：serverNow 取响应发出前的「现在」，客户端拿它估计时差，只影响倒计时的起点。
         serverNow: Date.now(),

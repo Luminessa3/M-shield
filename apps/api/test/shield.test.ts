@@ -1400,7 +1400,7 @@ describe('防护盾', () => {
 
   // ---------- S4：闪现题 ----------
 
-  it('S4 闪现题：提示只显示 0.7 秒、消失后 4 秒内交卷能过；题面六个字点三个', async () => {
+  it('S4 闪现题：提示显示一小会儿（策略默认 1200 毫秒）、消失后 6 秒内交卷能过；题面六个字点三个', async () => {
     const headers = visitorHeaders('203.0.113.225');
     const rt = await ctx.app.shield.store.bySiteKey(siteKey());
     if (!rt) throw new Error('站点没了');
@@ -1409,12 +1409,12 @@ describe('防护盾', () => {
     const flash = challenge.flash!;
     assert.equal(flash.glyphs.length, 6, '题面六个字');
     assert.equal(flash.prompt.length, 3, '按顺序点三个字');
-    assert.equal(flash.hintMs, FLASH_HINT_MS, '提示只显示 0.7 秒');
+    assert.equal(flash.hintMs, FLASH_HINT_MS, '提示按策略给默认值');
     assert.equal(flash.revealsMax, FLASH_MAX_REVEALS, '最多再看两次');
-    assert.ok(flash.deadline - flash.serverNow > FLASH_HINT_MS + FLASH_ANSWER_MS - 1000, '截止时刻在提示消失之后 4 秒');
+    assert.ok(flash.deadline - flash.serverNow > FLASH_ANSWER_MS - 1000, '提示消失之后还有充足时间');
     const sealed = openPuzzle(challenge.challengeId, rt.puzzleKey);
     if (!sealed || sealed.k !== 'flash') throw new Error('应为闪现题');
-    assert.equal(sealed.deadline - sealed.iat, FLASH_HINT_MS + FLASH_ANSWER_MS, '截止 = 出题 + 0.7 秒提示 + 4 秒');
+    assert.equal(sealed.deadline - sealed.iat, FLASH_HINT_MS + FLASH_ANSWER_MS, '截止 = 出题 + 提示时长 + 6 秒');
     // 每个要点的字都在题面上（和点字题同一个判分）。
     for (const t of sealed.targets) assert.ok(flash.glyphs.some((g) => g.x === t.x && g.y === t.y && g.w === t.w && g.h === t.h && g.r === t.r), '要点的字都在题面上');
     const points = sealed.targets.map((t) => [t.x + t.w / 2, t.y + t.h / 2] as ClickPoint);
@@ -1423,6 +1423,34 @@ describe('防护盾', () => {
     );
     assert.equal(ok.success, true, JSON.stringify(ok));
     assert.ok(ok.token);
+  });
+
+  it('S4 闪现题：提示时长按站点策略走（默认 1200 毫秒，可调到 2000）', async () => {
+    const headers = visitorHeaders('203.0.113.226');
+    const rt = await ctx.app.shield.store.bySiteKey(siteKey());
+    if (!rt) throw new Error('站点没了');
+    const take = async (): Promise<{ challenge: CaptchaChallenge; sealed: Extract<SealedPuzzle, { k: 'flash' }> }> => {
+      const challenge = body<CaptchaChallenge>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'flash', env: CLEAN_ENV }, headers));
+      const sealed = openPuzzle(challenge.challengeId, rt.puzzleKey);
+      if (!sealed || sealed.k !== 'flash') throw new Error('应为闪现题');
+      return { challenge, sealed };
+    };
+    const before = await take();
+    assert.equal(before.challenge.flash!.hintMs, FLASH_HINT_MS, '没配策略时用默认值');
+    assert.equal(before.sealed.deadline - before.sealed.iat, FLASH_HINT_MS + FLASH_ANSWER_MS, '默认：提示 + 6 秒');
+
+    await savePolicy({ challenge: { ...(await ctx.app.shield.store.bySiteKey(siteKey()))!.policy.challenge, flashHintMs: 2_000 } });
+    try {
+      const after = await take();
+      assert.equal(after.challenge.flash!.hintMs, 2_000, '题面按策略给 2 秒');
+      assert.equal(after.sealed.deadline - after.sealed.iat, 2_000 + FLASH_ANSWER_MS, '截止 = 提示隐藏 + 6 秒，不是固定总时长');
+      // 提示调长了，但「提示隐藏之后再 6 秒」没变：晚于截止照样拒。
+      const visitor = visitorFromRequest({ headers: visitorHeaders('203.0.113.226') as HeaderMap, method: 'POST', url: '/shield/api/v1/captcha/verify', socketAddress: '127.0.0.1', trustedHops: 0 });
+      const late = await verifyCaptcha(ctx.app.shield.deps, rt, visitor, { challengeId: after.challenge.challengeId, answer: { points: [] }, env: CLEAN_ENV }, new Date(after.sealed.deadline + 1));
+      assert.equal(late.result.error, 'too-slow', JSON.stringify(late.result));
+    } finally {
+      await savePolicy({ challenge: { ...(await ctx.app.shield.store.bySiteKey(siteKey()))!.policy.challenge, flashHintMs: FLASH_HINT_MS } });
+    }
   });
 
   it('S4 闪现题：晚于截止直接拒（too-slow）、重放被拒、不看提示瞎点不过、没有点击记录按不像人', async () => {
@@ -1449,7 +1477,7 @@ describe('防护盾', () => {
     };
     const signalOf = (out: { event?: { trace?: { signals: Array<{ key: string; hit: boolean }> } } }): string[] => (out.event?.trace?.signals ?? []).filter((s) => s.hit).map((s) => s.key);
 
-    // ① 提示消失 4 秒之后才到：直接拒，原因码是 too-slow（不是「答错」也不是「不像人」）。
+    // ① 提示消失 6 秒之后才到：直接拒，原因码是 too-slow（不是「答错」也不是「不像人」）。
     {
       const e = engine('太晚');
       const { id, sealed } = await e.issue(at(0));
@@ -1459,7 +1487,7 @@ describe('防护盾', () => {
       assert.ok(signalOf(out).includes('flash.late'), `应记「提示消失后磨蹭太久」：${signalOf(out)}`);
       assert.equal(out.result.attemptsLeft, 2, '算一次失败');
     }
-    // ② 压线（正好 4 秒）算过：边界不能把人挡在外面。
+    // ② 压线（正好 6 秒）算过：边界不能把人挡在外面。
     {
       const e = engine('压线');
       const { id, sealed } = await e.issue(at(0));

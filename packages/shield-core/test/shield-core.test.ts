@@ -1105,10 +1105,13 @@ describe('闪现题（S4）', () => {
   };
   const T = 1_700_000_000_000;
 
-  it('截止时刻 = 出题 + 0.7 秒提示 + 4 秒；晚 1 毫秒就拒', () => {
+  it('截止时刻 = 出题 + 提示时长（默认 1.2 秒）+ 6 秒；晚 1 毫秒就拒', () => {
     const deadline = flashDeadline(T);
     assert.equal(deadline, T + FLASH_HINT_MS + FLASH_ANSWER_MS);
     assert.equal(flashHintHiddenAt(T), T + FLASH_HINT_MS);
+    // 站点把提示调长到 2 秒：截止跟着后移，但「提示隐藏之后再给 6 秒」不变。
+    assert.equal(flashDeadline(T, 2_000), T + 2_000 + FLASH_ANSWER_MS);
+    assert.equal(flashHintHiddenAt(T, 2_000), T + 2_000);
     assert.deepEqual(judgeFlashTiming({ deadline, arrivedAt: deadline }), { ok: true, why: null, lateMs: 0 }, '刚好压线算过');
     assert.deepEqual(judgeFlashTiming({ deadline, arrivedAt: deadline + 1 }), { ok: false, why: 'late', lateMs: 1 });
     assert.equal(judgeFlashTiming({ deadline, arrivedAt: deadline + 2500 }).lateMs, 2500);
@@ -1117,10 +1120,10 @@ describe('闪现题（S4）', () => {
   /**
    * 合成分布：提示消失之后才允许交卷（客户端在提示显示期间不给交），
    * 真人从提示消失到点完三个字：对数正态，中位 1.8 秒、对数标准差 0.4（背三个字、找到它们、点完）。
-   * 这个分布里有百分之二点几的人会超过 4 秒——这正是设计文档 6.5 允许的代价（真人一次通过 ≥ 97%），
-   * 所以断言写成「≥ 97% 且确实有人在 4 秒之外」，免得把分布改窄之后测试变成永远通过。
+   * 作答预算放宽到 6 秒之后，这个分布里几乎没有人被卡掉（真人一次通过 ≥ 99.9%），
+   * 所以「阈值还在起作用」靠的是磨蹭组：提示消失 6.3–9 秒才交卷的一个都过不了。
    */
-  it('通过率：合成真人 ≥ 97%（也确实有人被 4 秒卡掉）；提示消失后磨蹭 4 秒以上的过不去', () => {
+  it('通过率：合成真人 ≥ 99%（6 秒预算不误伤）；提示消失 6.3 秒以上才交卷的过不去', () => {
     const gauss = (random: () => number): number => {
       let sum = 0;
       for (let i = 0; i < 12; i += 1) sum += random();
@@ -1136,16 +1139,15 @@ describe('闪现题（S4）', () => {
       const human = Math.round(1800 * Math.exp(0.4 * gauss(random)));
       if (judgeFlashTiming({ deadline, arrivedAt: T + FLASH_HINT_MS + human }).ok) humanPass += 1;
       if (seed <= slowAll) {
-        // 磨蹭：提示消失后 4.3–6 秒才交卷。
-        const slow = 4300 + Math.round(random() * 1700);
+        // 磨蹭：提示消失后 6.3–9 秒才交卷。
+        const slow = 6300 + Math.round(random() * 2700);
         if (judgeFlashTiming({ deadline, arrivedAt: T + FLASH_HINT_MS + slow }).ok) slowPass += 1;
       }
     }
     const pct = (pass: number, all: number): string => `${((pass / all) * 100).toFixed(1)}%（${pass}/${all}）`;
-    console.log(`      交卷通过率：合成真人 ${pct(humanPass, humanAll)}，磨蹭 4.3–6 秒的 ${pct(slowPass, slowAll)}`);
-    assert.ok(humanPass / humanAll >= 0.97, `合成真人交卷通过率只有 ${pct(humanPass, humanAll)}`);
-    assert.ok(humanPass < humanAll, '这条阈值必须真的卡掉一些人，否则测试说明不了什么');
-    assert.equal(slowPass, 0, '超过 4 秒一律不过');
+    console.log(`      交卷通过率：合成真人 ${pct(humanPass, humanAll)}，磨蹭 6.3–9 秒的 ${pct(slowPass, slowAll)}`);
+    assert.ok(humanPass / humanAll >= 0.99, `合成真人交卷通过率只有 ${pct(humanPass, humanAll)}`);
+    assert.equal(slowPass, 0, '超过 6 秒一律不过');
   });
 
   it('每题最多两次「再看一次」；题面六个字、点三个', () => {

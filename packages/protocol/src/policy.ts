@@ -224,10 +224,16 @@ export const PolicyDocument = Type.Object(
          */
         allowChain: Type.Boolean({ default: true }),
         /**
-         * auto 时是否把闪现题（提示只显示 0.7 秒）算进去。默认开。
+         * auto 时是否把闪现题（提示只显示一小会儿）算进去。默认开。
          * 它要凭记忆，读屏用户和记性不好的老人做不了，可以把比例让给点字。
          */
         allowFlash: Type.Boolean({ default: true }),
+        /**
+         * 闪现题里提示显示多久（毫秒）。默认 1200：比最早的 700 好读，又不至于让人盯着抄。
+         * 放宽它几乎不削弱它——答案本来就在下发的数据里，藏起来只对「看屏幕」的代理有意义；
+         * 真正管住时间的是截止时刻（提示隐藏后再给 6 秒）。
+         */
+        flashHintMs: Type.Integer({ minimum: 500, maximum: 3000, default: 1200 }),
         /** 同一个访客最多验证几次。用尽后拒绝，避免死循环。 */
         maxAttempts: Type.Integer({ minimum: 1, maximum: 10, default: 3 }),
         /** 连错到上限之后，这个访客多少分钟内不能再验证。0 表示只到当前计数窗结束。 */
@@ -265,6 +271,7 @@ export function defaultPolicyDocument(mode: SiteMode = 'observe'): PolicyDocumen
       allowHold: true,
       allowChain: true,
       allowFlash: true,
+      flashHintMs: 1200,
       maxAttempts: 3,
       failBlockMinutes: 10,
       appearance: { title: '正在验证您的访问', description: '为了保护网站安全，请稍等片刻，完成验证后自动进入。', brandColor: '#3b6cf6' },

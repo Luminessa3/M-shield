@@ -489,7 +489,7 @@ export function issueInteractive(rt: SiteRuntime, deps: EngineDeps, visitor: Vis
     'click-text': () => issueClickText(deps.pack, rt.puzzleKey, binding, now),
     hold: () => issueHold(rt.puzzleKey, binding, now),
     chain: () => issueChain(deps.pack, rt.puzzleKey, binding, now),
-    flash: () => issueFlash(deps.pack, rt.puzzleKey, binding, now),
+    flash: () => issueFlash(deps.pack, rt.puzzleKey, binding, now, rt.policy.challenge.flashHintMs),
   };
   // 三个开关默认都开（老策略里没有这几个字段时也当成开）。
   const allowed = (kind: CaptchaKind): boolean =>
@@ -1139,7 +1139,7 @@ async function verifyPuzzle(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor,
       summary += `；${trail.reasons.join('；')}`;
     }
   } else {
-    // 点字、闪现：都是「按顺序点在要的字上」+ 看点击方式。闪现多一条：提示消失 4 秒之后才交卷的直接拒。
+    // 点字、闪现：都是「按顺序点在要的字上」+ 看点击方式。闪现多一条：提示消失 6 秒之后才交卷的直接拒。
     if (sealed.k === 'flash') {
       const late = judgeFlashTiming({ deadline: sealed.deadline, arrivedAt: arrival });
       if (!late.ok) {

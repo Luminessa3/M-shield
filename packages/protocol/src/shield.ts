@@ -189,7 +189,7 @@ export const ChainPuzzleSchema = Type.Object(
 export type ChainPuzzle = Static<typeof ChainPuzzleSchema>;
 
 /**
- * 闪现题（S4）：题面上六个变形字，「按顺序点这三个字」的提示只显示 hintMs（0.7 秒）就消失，
+ * 闪现题（S4）：题面上六个变形字，「按顺序点这三个字」的提示只显示 hintMs（默认 1.2 秒，站点可配）就消失，
  * 凭记忆点完。可以「再看一次」，次数由服务端记（revealsMax）；每次重看都不延长 deadline：
  * 截止时刻 = 出题时刻 + hintMs + 4 秒，交卷到达晚于它直接拒。
  * 提示文字本身由客户端在 hintMs 之后从 DOM 里移除，所以「不显示提示时」界面上没有答案。
@@ -202,7 +202,7 @@ export const FlashPuzzleSchema = Type.Object(
     height: Type.Integer({ minimum: 1 }),
     background: Type.Object({ url: Type.String(), w: Type.Integer({ minimum: 1 }), h: Type.Integer({ minimum: 1 }) }, { additionalProperties: false }),
     glyphs: Type.Array(ClickGlyphSchema, { minItems: 6, maxItems: 6 }),
-    /** 要按顺序点的三个字。只在提示显示的那 0.7 秒里出现在界面上。 */
+    /** 要按顺序点的三个字。只在提示显示的那一小会儿里出现在界面上。 */
     prompt: Type.Array(Type.String({ minLength: 1, maxLength: 8 }), { minItems: 2, maxItems: 3 }),
     /** 提示显示多久（毫秒）。 */
     hintMs: Type.Integer({ minimum: 1 }),
@@ -287,7 +287,7 @@ export const CaptchaErrorCodeSchema = Type.Union([
   Type.Literal('expired'),
   Type.Literal('wrong-answer'),
   Type.Literal('unhuman'),
-  /** 限时题（闪现）交卷太晚：提示消失之后超过 4 秒才送来。和「答错」「不像人」分开，界面能说清楚。 */
+  /** 限时题（闪现）交卷太晚：提示消失之后超过 6 秒才送来。和「答错」「不像人」分开，界面能说清楚。 */
   Type.Literal('too-slow'),
   Type.Literal('rate-limited'),
   Type.Literal('blocked'),

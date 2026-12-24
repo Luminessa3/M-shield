@@ -1391,7 +1391,7 @@ async function main(): Promise<void> {
 
     // ---------- 闪现题（S4） ----------
 
-    await run('H3 闪现题（真人样）：提示只显示 0.7 秒，凭记忆点完三个字，拿到凭证', async () => {
+    await run('H3 闪现题（真人样）：提示只显示一小会儿（默认 1200 毫秒），凭记忆点完三个字，拿到凭证', async () => {
       const IP = '203.0.113.248';
       await clearFailBlocks();
       const { page, logs } = await newPage();
@@ -1402,14 +1402,14 @@ async function main(): Promise<void> {
         const flash = issue.flash!;
         assert.equal(flash.glyphs.length, 6, '题面六个字');
         assert.equal(flash.prompt.length, 3, '按顺序点三个字');
-        assert.equal(flash.hintMs, 700, '提示只显示 0.7 秒');
+        assert.ok(flash.hintMs >= 500 && flash.hintMs <= 3000, '提示时长在策略允许的范围内');
         assert.equal(flash.revealsMax, 2, '最多再看两次');
         // 提示消失之前，题面上写着要点的三个字。
         const shown = (await page.locator('.ms-prompt').innerText()).replace(/\s+/g, '');
         assert.ok(shown.includes(flash.prompt.join('')), `提示里应有「${flash.prompt.join('')}」：${shown}`);
         await shot(page, 'flash-hint');
         const targets = flashTargets(issue.challengeId);
-        await sleep(900);
+        await sleep(flash.hintMs + 250);
         // 提示消失：DOM 里不再有那三个字（连起来也找不到），只剩一句「凭记忆」。
         const hidden = await page.locator('.ms-prompt').innerText();
         assert.equal(hidden.includes(flash.prompt.join('')), false, `提示消失后界面上不该还有答案：${hidden}`);
@@ -1424,14 +1424,14 @@ async function main(): Promise<void> {
         assert.ok(token.length > 40, '应拿到凭证');
         assert.equal(await failCount(IP), 0, '真人样的一次都没失败');
         assertClean(logs);
-        return `提示显示 0.7 秒 → 隐藏 → 按记忆点「${flash.prompt.join('')}」通过`;
+        return `提示显示 ${flash.hintMs} 毫秒 → 隐藏 → 按记忆点「${flash.prompt.join('')}」通过`;
       } finally {
         await page.context().close();
         await clearFailBlocks();
       }
     });
 
-    await run('H4 闪现题：「再看一次」计次与上限；提示消失后磨蹭超过 4 秒不过；不看提示瞎点不过', async () => {
+    await run('H4 闪现题：「再看一次」计次与上限；提示消失后磨蹭超过 6 秒不过；不看提示瞎点不过', async () => {
       const IP = '203.0.113.249';
       await clearFailBlocks();
       const { page, logs } = await newPage();
@@ -1440,8 +1440,14 @@ async function main(): Promise<void> {
         const issue = await openKindCaptcha(page, `${originUrl}/captcha-flash`, /看仔细/);
         const flash = issue.flash!;
         const targets = flashTargets(issue.challengeId);
+        // 提示时长是策略给的（默认 1.2 秒），别写死等待：等「再看一次」从不可点变成可点，就说明提示已经藏起来了。
+        const waitHintHidden = () =>
+          page.waitForFunction(() => {
+            const b = document.querySelector('.ms-reveal');
+            return b instanceof HTMLButtonElement && !b.disabled;
+          }, undefined, { timeout: 10_000 });
         // ---- 再看一次：最多两次 ----
-        await sleep(900);
+        await waitHintHidden();
         assert.equal((await page.locator('.ms-reveal').innerText()).includes('剩 2 次'), true);
         const firstReveal = nextReveal(page);
         await page.locator('.ms-reveal').click();
@@ -1449,18 +1455,17 @@ async function main(): Promise<void> {
         // 提示又出现了一次（同一道题、同样三个字）。
         const again = (await page.locator('.ms-prompt').innerText()).replace(/\s+/g, '');
         assert.ok(again.includes(flash.prompt.join('')), `重看时提示应再次出现：${again}`);
-        await sleep(900);
+        await waitHintHidden();
         assert.equal((await page.locator('.ms-reveal').innerText()).includes('剩 1 次'), true, `按钮上应写着剩几次：${await page.locator('.ms-reveal').innerText()}`);
         const secondReveal = nextReveal(page);
         await page.locator('.ms-reveal').click();
         assert.equal((await secondReveal).revealsLeft, 0, '两次重看都用完了');
-        await sleep(900);
-        assert.equal(await page.locator('.ms-reveal').isDisabled(), true, '没有机会了，按钮不可用');
-        assert.match((await page.locator('.ms-reveal').innerText()) ?? '', /没有再看一次/);
+        await page.waitForFunction(() => (document.querySelector('.ms-prompt')?.textContent ?? '').includes('提示已隐藏'), undefined, { timeout: 10_000 });
+        assert.equal(await page.locator('.ms-reveal').isDisabled(), true, '没有机会了，按钮不可用');        assert.match((await page.locator('.ms-reveal').innerText()) ?? '', /没有再看一次/);
         // ---- 磨蹭：一直不点，等组件在截止时刻自动交卷 ----
         const late = await nextCaptchaReply(page);
         assert.equal(late.success, false);
-        assert.equal(late.error, 'too-slow', `提示消失 4 秒之后才交卷应报 too-slow：${JSON.stringify(late)}`);
+        assert.equal(late.error, 'too-slow', `提示消失 6 秒之后才交卷应报 too-slow：${JSON.stringify(late)}`);
         assert.ok(late.retry?.flash, '没过时换一道新的闪现题');
         await shot(page, 'flash-too-slow');
         // ---- 不看提示、瞎点：拿的不是要点的三个字 ----
