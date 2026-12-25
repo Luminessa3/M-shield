@@ -15,6 +15,7 @@ import { sitePath } from '../../sites/siteNav';
 import { useOutletContext } from 'react-router';
 import type { SiteOutletContext } from './SiteLayout';
 import { fmtInt, fmtPct, fmtRelative } from '../../components/fmt';
+import { useT } from '../../i18n';
 
 const REFRESH_MS = 2_000;
 /** 排行卡片比事件流刷得慢：被攻击时来源排行不会一秒一变，5 秒足够看出趋势。 */
@@ -28,6 +29,7 @@ const CHALLENGED_COLOR = TRAFFIC_COLORS.light;
  * 被攻击的时候最先在这里看出来。
  */
 export function RealtimePage() {
+  const t = useT();
   const { site } = useOutletContext<SiteOutletContext>();
   const navigate = useNavigate();
   const [opened, setOpened] = useState<EventDto | null>(null);
@@ -55,50 +57,77 @@ export function RealtimePage() {
         <Alert
           type="error"
           showIcon
-          message="疑似正在被攻击"
-          description={`最近 5 分钟 ${fmtInt(req5)} 个请求里有 ${fmtInt(flagged)} 个被挑战或拒绝。确认是攻击的话，可以把处置模式切到「紧急」，或者临时调低阈值。`}
-          action={
-            <a onClick={() => navigate(sitePath(site.id, 'policy'))}>去调整策略</a>
-          }
+          message={t('疑似正在被攻击')}
+          description={t('最近 5 分钟 {total} 个请求里有 {flagged} 个被挑战或拒绝。确认是攻击的话，可以把处置模式切到「紧急」，或者临时调低阈值。', {
+            total: fmtInt(req5),
+            flagged: fmtInt(flagged),
+          })}
+          action={<a onClick={() => navigate(sitePath(site.id, 'policy'))}>{t('去调整策略')}</a>}
         />
       ) : (
-        <Alert type="info" showIcon message={`最近 5 分钟没有明显的攻击迹象。当前是「${SITE_MODE_LABELS[site.mode]}」模式，页面每 2 秒自动刷新。`} />
+        <Alert
+          type="info"
+          showIcon
+          message={t('最近 5 分钟没有明显的攻击迹象。当前是「{mode}」模式，页面每 2 秒自动刷新。', { mode: t(SITE_MODE_LABELS[site.mode]) })}
+        />
       )}
 
       <Row gutter={[12, 12]}>
         <Col xs={12} xl={6}>
-          <KpiCard title="最近一分钟" tip="最新一个完整分钟里的请求数" value={fmtInt(last?.requests ?? 0)} sub={previous ? `上一分钟 ${fmtInt(previous.requests)}` : '还在等第一分钟的数据'} />
+          <KpiCard
+            title={t('最近一分钟')}
+            tip={t('最新一个完整分钟里的请求数')}
+            value={fmtInt(last?.requests ?? 0)}
+            sub={previous ? t('上一分钟 {n}', { n: fmtInt(previous.requests) }) : t('还在等第一分钟的数据')}
+          />
         </Col>
         <Col xs={12} xl={6}>
-          <KpiCard title="最近 5 分钟被挑战" tip="无感、轻量、交互三类验证之和" value={fmtInt(challenged5)} tone={challenged5 > 0 ? 'warning' : 'normal'} sub={`占 ${fmtPct(req5 > 0 ? challenged5 / req5 : null)}`} />
+          <KpiCard
+            title={t('最近 5 分钟被挑战')}
+            tip={t('无感、轻量、交互三类验证之和')}
+            value={fmtInt(challenged5)}
+            tone={challenged5 > 0 ? 'warning' : 'normal'}
+            sub={t('占 {pct}', { pct: fmtPct(req5 > 0 ? challenged5 / req5 : null) })}
+          />
         </Col>
         <Col xs={12} xl={6}>
-          <KpiCard title="最近 5 分钟被拒绝" tip="被直接拒绝的请求" value={fmtInt(blocked5)} tone={blocked5 > 0 ? 'danger' : 'normal'} sub={`占 ${fmtPct(req5 > 0 ? blocked5 / req5 : null)}`} />
+          <KpiCard
+            title={t('最近 5 分钟被拒绝')}
+            tip={t('被直接拒绝的请求')}
+            value={fmtInt(blocked5)}
+            tone={blocked5 > 0 ? 'danger' : 'normal'}
+            sub={t('占 {pct}', { pct: fmtPct(req5 > 0 ? blocked5 / req5 : null) })}
+          />
         </Col>
         <Col xs={12} xl={6}>
-          <KpiCard title="最近 5 分钟通过验证" tip="验证通过的人次数" value={fmtInt(sum5((p) => p.challengePassed))} sub={`失败 ${fmtInt(sum5((p) => p.challengeFailed))}`} />
+          <KpiCard
+            title={t('最近 5 分钟通过验证')}
+            tip={t('验证通过的人次数')}
+            value={fmtInt(sum5((p) => p.challengePassed))}
+            sub={t('失败 {n}', { n: fmtInt(sum5((p) => p.challengeFailed)) })}
+          />
         </Col>
       </Row>
 
-      <Card size="small" title="最近 15 分钟的请求" extra={<Typography.Text type="secondary" style={{ fontSize: 12 }}>每分钟一格，每 5 秒刷新</Typography.Text>}>
+      <Card size="small" title={t('最近 15 分钟的请求')} extra={<Typography.Text type="secondary" style={{ fontSize: 12 }}>{t('每分钟一格，每 5 秒刷新')}</Typography.Text>}>
         <TrafficChart points={points} bucket="1m" height={260} loading={series.isPending} />
         {series.error ? <div style={{ color: '#cf1322', fontSize: 13 }}>{errorMessage(series.error)}</div> : null}
       </Card>
 
       <Row gutter={[12, 12]}>
         <Col xs={24} xl={12}>
-          <TopCard siteId={site.id} kind="ip" from={from} title="请求来源 Top 10（IP）" />
+          <TopCard siteId={site.id} kind="ip" from={from} title={t('请求来源 Top 10（IP）')} />
         </Col>
         <Col xs={24} xl={12}>
-          <TopCard siteId={site.id} kind="path" from={from} title="访问路径 Top 10" />
+          <TopCard siteId={site.id} kind="path" from={from} title={t('访问路径 Top 10')} />
         </Col>
       </Row>
 
-      <Card size="small" title="事件流" extra={<Typography.Text type="secondary" style={{ fontSize: 12 }}>最新 30 条，每 2 秒刷新</Typography.Text>} styles={{ body: { padding: 0 } }}>
+      <Card size="small" title={t('事件流')} extra={<Typography.Text type="secondary" style={{ fontSize: 12 }}>{t('最新 30 条，每 2 秒刷新')}</Typography.Text>} styles={{ body: { padding: 0 } }}>
         {events.error ? (
           <div style={{ padding: 16, color: '#cf1322' }}>{errorMessage(events.error)}</div>
         ) : items.length === 0 ? (
-          <div style={{ padding: 24, textAlign: 'center', opacity: 0.55 }}>最近 15 分钟没有请求。用无痕窗口访问一下受保护的地址试试。</div>
+          <div style={{ padding: 24, textAlign: 'center', opacity: 0.55 }}>{t('最近 15 分钟没有请求。用无痕窗口访问一下受保护的地址试试。')}</div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column' }}>
             {items.map((e) => (
@@ -114,7 +143,11 @@ export function RealtimePage() {
                   {e.ip || '—'}
                 </span>
                 <span className="mshield-mono" style={{ fontSize: 12, opacity: 0.7, flex: 1, minWidth: 80, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {e.kind === 'request' ? `${e.method ?? ''} ${e.path ?? ''}`.trim() : `验证 · ${e.challenge?.type ?? ''} · ${e.challenge?.outcome === 'passed' ? '通过' : e.challenge?.outcome === 'failed' ? '失败' : '超时'}`}
+                  {e.kind === 'request'
+                    ? `${e.method ?? ''} ${e.path ?? ''}`.trim()
+                    : `${t('验证')} · ${e.challenge?.type ?? ''} · ${
+                        e.challenge?.outcome === 'passed' ? t('通过') : e.challenge?.outcome === 'failed' ? t('失败') : t('超时')
+                      }`}
                 </span>
                 <ReasonTags reasons={e.reasons} max={1} />
                 {e.score >= 65 ? (
@@ -143,6 +176,7 @@ const FLAGGED_OPTIONS = [
  * 点 IP 去 IP 查询（地址栏带上这个 IP，过去就自动查），点路径去安全事件（带上关键词筛选，事件页本来就从地址栏读它）。
  */
 function TopCard({ siteId, kind, from, title }: { siteId: string; kind: 'ip' | 'path'; from: string; title: string }) {
+  const t = useT();
   const navigate = useNavigate();
   const [flaggedOnly, setFlaggedOnly] = useState(false);
   const top = useTop(siteId, kind, from, { flaggedOnly, limit: 10, refetchInterval: TOP_REFRESH_MS });
@@ -157,13 +191,19 @@ function TopCard({ siteId, kind, from, title }: { siteId: string; kind: 'ip' | '
     <Card size="small" title={title} styles={{ body: { padding: 0 } }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', padding: '10px 16px 8px' }}>
         <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-          最近 15 分钟，每 5 秒刷新 ·
+          {t('最近 15 分钟，每 5 秒刷新 ·')}
           <span className="mshield-dot" style={{ background: TRAFFIC_COLORS.block }} />
-          拒绝
+          {t('拒绝')}
           <span className="mshield-dot" style={{ background: CHALLENGED_COLOR }} />
-          挑战（占该行请求的比例）
+          {t('挑战（占该行请求的比例）')}
         </Typography.Text>
-        <Segmented size="small" value={flaggedOnly ? 'flagged' : 'all'} options={FLAGGED_OPTIONS} onChange={(v) => setFlaggedOnly(v === 'flagged')} aria-label={`${title}的统计范围`} />
+        <Segmented
+          size="small"
+          value={flaggedOnly ? 'flagged' : 'all'}
+          options={FLAGGED_OPTIONS.map((o) => ({ value: o.value, label: t(o.label) }))}
+          onChange={(v) => setFlaggedOnly(v === 'flagged')}
+          aria-label={t('{title}的统计范围', { title })}
+        />
       </div>
       {top.isPending ? (
         <div style={{ padding: 24, textAlign: 'center' }}>
@@ -172,7 +212,7 @@ function TopCard({ siteId, kind, from, title }: { siteId: string; kind: 'ip' | '
       ) : top.error ? (
         <div style={{ padding: 16, color: '#cf1322' }}>{errorMessage(top.error)}</div>
       ) : items.length === 0 ? (
-        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={flaggedOnly ? '最近 15 分钟没有被挑战或拒绝的请求' : '最近 15 分钟没有请求'} style={{ padding: 24 }} />
+        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={flaggedOnly ? t('最近 15 分钟没有被挑战或拒绝的请求') : t('最近 15 分钟没有请求')} style={{ padding: 24 }} />
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column' }}>
           {items.map((item, index) => (
@@ -185,6 +225,7 @@ function TopCard({ siteId, kind, from, title }: { siteId: string; kind: 'ip' | '
 }
 
 function TopRow({ item, rank, onOpen }: { item: TopItemDto; rank: number; onOpen: (key: string) => void }) {
+  const t = useT();
   // 占比按这个键自己的请求数算。「只看被挑战或拒绝」时请求数就是两者之和，条子是满的；「全部」时能看出它有多大部分被处置了。
   const share = (part: number): number => (item.requests > 0 ? Math.min(100, (part / item.requests) * 100) : 0);
   return (
@@ -200,15 +241,21 @@ function TopRow({ item, rank, onOpen }: { item: TopItemDto; rank: number; onOpen
       </span>
       <span className="mshield-mono" style={{ flexShrink: 0, width: 84, textAlign: 'right', fontSize: 13 }}>
         {fmtInt(item.requests)}
-        <span style={{ opacity: 0.55, fontSize: 12 }}> 次</span>
+        <span style={{ opacity: 0.55, fontSize: 12 }}> {t('次')}</span>
       </span>
-      <span style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }} title={`拒绝 ${fmtPct(item.requests > 0 ? item.blocked / item.requests : null)} · 挑战 ${fmtPct(item.requests > 0 ? item.challenged / item.requests : null)}`}>
+      <span
+        style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}
+        title={t('拒绝 {blocked} · 挑战 {challenged}', {
+          blocked: fmtPct(item.requests > 0 ? item.blocked / item.requests : null),
+          challenged: fmtPct(item.requests > 0 ? item.challenged / item.requests : null),
+        })}
+      >
         <span className="mshield-topbar" aria-hidden>
           <span style={{ width: `${share(item.blocked)}%`, background: TRAFFIC_COLORS.block }} />
           <span style={{ width: `${share(item.challenged)}%`, background: CHALLENGED_COLOR }} />
         </span>
         <span className="mshield-mono" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
-          拒绝 {fmtInt(item.blocked)} · 挑战 {fmtInt(item.challenged)}
+          {t('拒绝 {blocked} · 挑战 {challenged}', { blocked: fmtInt(item.blocked), challenged: fmtInt(item.challenged) })}
         </span>
       </span>
     </button>

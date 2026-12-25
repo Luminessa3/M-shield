@@ -12,6 +12,7 @@ export const SIGNAL_REASON: Record<string, string> = {
   no_token: 'R_NO_TOKEN',
   'rate.ip': 'R_RATE_IP',
   'rate.prefix': 'R_RATE_PREFIX',
+  'rate.take': 'R_RATE_IP',
   'rate.token': 'R_TOKEN_BUDGET',
   'env.webdriver': 'R_AUTOMATION_ARTIFACT',
   'env.cdp': 'R_AUTOMATION_ARTIFACT',
@@ -25,6 +26,7 @@ export const SIGNAL_REASON: Record<string, string> = {
   'env.mobile_without_touch': 'R_ENV_INCONSISTENT',
   'env.weird_dpr': 'R_ENV_INCONSISTENT',
   'env.ua_mismatch': 'R_ENV_INCONSISTENT',
+  'env.hdr': 'R_HEADERS_IMPLAUSIBLE',
   'env.missing': 'R_NOJS_TIMEOUT',
   'behavior.synthetic': 'R_BEHAVIOR_LOW',
   'behavior.none': 'R_NO_BEHAVIOR',
@@ -38,6 +40,16 @@ export const SIGNAL_REASON: Record<string, string> = {
   'slider.miss': 'R_INTERACTIVE_FAIL',
   'trail.bot': 'R_BEHAVIOR_LOW',
   'click.wrong': 'R_INTERACTIVE_FAIL',
+  'click.serverGap': 'R_BEHAVIOR_LOW',
+  'puzzle.early': 'R_BEHAVIOR_LOW',
+  // 跨站信誉（apps/api 与 shield-core 的 reputation.ts）：反复失败按「验证次数用尽」这一类原因记，
+  // 原因码目录（packages/protocol/src/reasonCodes.ts）和控制在别人手上，这里不新增码，只复用最接近的那个。
+  'rep.farm': 'R_CHALLENGE_EXHAUSTED',
+  'rep.rate': 'R_RATE_IP',
+  // 公开名单（intel.ts）：数据中心/云厂商、Tor 出口、扫描器 UA。都是「网段/来源可疑」这一类。
+  'net.hosting': 'R_ASN_BLOCKLIST',
+  'net.tor': 'R_ASN_BLOCKLIST',
+  'ua.scan': 'R_UA_KNOWN_LIB',
   'list.block': 'R_IP_BLOCKLIST',
   'list.asn': 'R_ASN_BLOCKLIST',
   path: 'R_PATH_RULE_BLOCK',

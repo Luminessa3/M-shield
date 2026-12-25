@@ -1,6 +1,7 @@
 import { Card, Dropdown, Tooltip, theme as antdTheme, type MenuProps } from 'antd';
 import { QuestionCircleOutlined } from '@ant-design/icons';
 import type { ReactNode } from 'react';
+import { useT } from '../i18n';
 
 interface Props {
   title: ReactNode;
@@ -23,6 +24,7 @@ interface Props {
  * 两种去向：onClick 直接跳转；menu 先弹菜单再选。两个都不传就是纯展示。
  */
 export function KpiCard({ title, value, sub, tip, tone = 'normal', onClick, menu, loading }: Props) {
+  const t = useT();
   const { token } = antdTheme.useToken();
   const color = tone === 'danger' ? token.colorError : tone === 'warning' ? token.colorWarning : undefined;
   const interactive = Boolean(onClick || menu);
@@ -34,7 +36,7 @@ export function KpiCard({ title, value, sub, tip, tone = 'normal', onClick, menu
         {tip ? (
           <Tooltip title={tip}>
             <span style={{ cursor: 'help', opacity: 0.55 }}>
-              <QuestionCircleOutlined aria-label="说明" />
+              <QuestionCircleOutlined aria-label={t('说明')} />
             </span>
           </Tooltip>
         ) : null}

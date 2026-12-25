@@ -24,6 +24,8 @@ M-Shield 打的是**最难伪造的那一层：时间**。其中三种题按**�
 
 另外还有：自定义规则（每站 50 条、按顺序命中）、按路径的每 IP 限速、攻击告警邮件、每个请求的判定过程、原始事件 10 天 / 分钟聚合 90 天。
 
+还包括：**10 种界面语言**（zh-CN、zh-TW、en、ja、ko、es、pt-BR、fr、de、ru），按 `navigator.language` / `data-lang` / `setLang()` 选择；按题型的**服务端到达时间下限**；可选的逐击上报（服务端记录的到达间隔 vs 客户端声称的时间轴）；以及零预算版信誉层（跨站点失败记忆、Tor/云厂商/扫描器 UA 子集、请求头顺序指纹）。
+
 ## 它不是什么
 
 - 不是 CDN、不做 L3/L4 DDoS 清洗、不是 WAF 规则市场。
@@ -102,9 +104,9 @@ pnpm seed                         # 演示站点 + 两小时流量 + 一段攻�
 
 | 命令 | 内容 |
 |---|---|
-| `pnpm test` | 核心 69 + API 270 |
-| `pnpm e2e` | 30 个真实浏览器场景（先 `pnpm sdk`） |
-| `pnpm smoke` | 控制台界面 209 项（先 `build`、`preview`、`seed`） |
+| `pnpm test` | 核心 91 + API 276 |
+| `pnpm e2e` | 35 个真实浏览器场景（先 `pnpm sdk`） |
+| `pnpm smoke` | 控制台界面 226 项（先 `build`、`preview`、`seed`） |
 | `pnpm examples` | 20 项：Node / Python / Go 的令牌校验 |
 | `pnpm verify` | 上面全部串起来，每步一行结论 |
 

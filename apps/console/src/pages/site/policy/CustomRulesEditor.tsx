@@ -3,6 +3,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { ArrowDownOutlined, ArrowUpOutlined, DeleteOutlined, EditOutlined, PlusOutlined } from '@ant-design/icons';
 import { useState } from 'react';
 import type { RuleAction, RuleMethods } from '@mshield/protocol';
+import { useT } from '../../../i18n';
 import {
   CUSTOM_RULE_ACTION_META,
   CUSTOM_RULE_LIMIT,
@@ -20,6 +21,7 @@ type RuleMethod = RuleMethods;
  * 改动实时写进草稿，和页面其它策略一样，点「保存为新版本」才生效。
  */
 export function CustomRulesEditor({ rules, onChange }: { rules: readonly CustomRule[]; onChange: (next: CustomRule[]) => void }) {
+  const t = useT();
   const [editing, setEditing] = useState<CustomRule | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   // 抽屉里的表单是就地编辑的，换一条规则时要重新挂载，否则会带着上一条的内容。
@@ -56,16 +58,16 @@ export function CustomRulesEditor({ rules, onChange }: { rules: readonly CustomR
       render: (_, __, index) => <span className="mshield-mono">{index + 1}</span>,
     },
     {
-      title: '条件',
+      title: t('条件'),
       key: 'conditions',
       render: (_, rule) => {
-        const texts = conditionTexts(rule);
+        const texts = conditionTexts(rule, t);
         return (
           <Space direction="vertical" size={4} style={{ maxWidth: 460 }}>
             <Space size={4} wrap>
-              {texts.map((t) => (
-                <Tag key={t} bordered={false} className="mshield-mono" style={{ marginInlineEnd: 0 }}>
-                  {t}
+              {texts.map((text) => (
+                <Tag key={text} bordered={false} className="mshield-mono" style={{ marginInlineEnd: 0 }}>
+                  {text}
                 </Tag>
               ))}
             </Space>
@@ -79,21 +81,21 @@ export function CustomRulesEditor({ rules, onChange }: { rules: readonly CustomR
       },
     },
     {
-      title: '动作',
+      title: t('动作'),
       dataIndex: 'action',
       width: 132,
       render: (_, rule) => (
         <Tag color={CUSTOM_RULE_ACTION_META[rule.action].color} bordered={false}>
-          {CUSTOM_RULE_ACTION_META[rule.action].label}
+          {t(CUSTOM_RULE_ACTION_META[rule.action].label)}
         </Tag>
       ),
     },
     {
-      title: '启用',
+      title: t('启用'),
       dataIndex: 'enabled',
       width: 72,
       render: (_, rule, index) => (
-        <Switch size="small" checked={rule.enabled} onChange={(enabled) => update(index, { enabled })} aria-label={`启用第 ${index + 1} 条规则`} />
+        <Switch size="small" checked={rule.enabled} onChange={(enabled) => update(index, { enabled })} aria-label={t('启用第 {n} 条规则', { n: index + 1 })} />
       ),
     },
     {
@@ -102,11 +104,11 @@ export function CustomRulesEditor({ rules, onChange }: { rules: readonly CustomR
       width: 152,
       render: (_, rule, index) => (
         <Space size={0}>
-          <Button size="small" type="text" icon={<ArrowUpOutlined />} disabled={index === 0} onClick={() => move(index, -1)} aria-label="上移规则" />
-          <Button size="small" type="text" icon={<ArrowDownOutlined />} disabled={index === rules.length - 1} onClick={() => move(index, 1)} aria-label="下移规则" />
-          <Button size="small" type="text" icon={<EditOutlined />} onClick={() => open(rule)} aria-label="编辑规则" />
-          <Popconfirm title="删除这条规则？" okText="删除" cancelText="取消" okButtonProps={{ danger: true }} onConfirm={() => onChange(rules.filter((r) => r.id !== rule.id))}>
-            <Button size="small" type="text" danger icon={<DeleteOutlined />} aria-label="删除规则" />
+          <Button size="small" type="text" icon={<ArrowUpOutlined />} disabled={index === 0} onClick={() => move(index, -1)} aria-label={t('上移规则')} />
+          <Button size="small" type="text" icon={<ArrowDownOutlined />} disabled={index === rules.length - 1} onClick={() => move(index, 1)} aria-label={t('下移规则')} />
+          <Button size="small" type="text" icon={<EditOutlined />} onClick={() => open(rule)} aria-label={t('编辑规则')} />
+          <Popconfirm title={t('删除这条规则？')} okText={t('删除')} cancelText={t('取消')} okButtonProps={{ danger: true }} onConfirm={() => onChange(rules.filter((r) => r.id !== rule.id))}>
+            <Button size="small" type="text" danger icon={<DeleteOutlined />} aria-label={t('删除规则')} />
           </Popconfirm>
         </Space>
       ),
@@ -122,18 +124,18 @@ export function CustomRulesEditor({ rules, onChange }: { rules: readonly CustomR
         dataSource={[...rules]}
         pagination={false}
         scroll={{ x: 760 }}
-        locale={{ emptyText: '没有自定义规则。所有请求都按上面的阈值统一处置。' }}
+        locale={{ emptyText: t('没有自定义规则。所有请求都按上面的阈值统一处置。') }}
       />
       <Space style={{ marginTop: 12 }} wrap>
         <Button size="small" icon={<PlusOutlined />} disabled={rules.length >= CUSTOM_RULE_LIMIT} onClick={() => open(newCustomRule())}>
-          添加规则
+          {t('添加规则')}
         </Button>
         <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-          最多 {CUSTOM_RULE_LIMIT} 条，已用 {rules.length} 条。从上到下匹配，命中第一条就停。
+          {t('最多 {limit} 条，已用 {used} 条。从上到下匹配，命中第一条就停。', { limit: CUSTOM_RULE_LIMIT, used: rules.length })}
         </Typography.Text>
       </Space>
 
-      <Drawer open={drawerOpen} onClose={() => setDrawerOpen(false)} width={520} title={rules.some((r) => r.id === editing?.id) ? '编辑规则' : '新增规则'}>
+      <Drawer open={drawerOpen} onClose={() => setDrawerOpen(false)} width={520} title={rules.some((r) => r.id === editing?.id) ? t('编辑规则') : t('新增规则')}>
         {editing ? <RuleForm key={`form-${drawerKey}`} initial={editing} onSave={save} onCancel={() => setDrawerOpen(false)} /> : null}
       </Drawer>
     </>
@@ -145,6 +147,7 @@ export function CustomRulesEditor({ rules, onChange }: { rules: readonly CustomR
  * 不能放到抽屉的 footer 上（footer 拿不到表单里的临时值）。
  */
 function RuleForm({ initial, onSave, onCancel }: { initial: CustomRule; onSave: (rule: CustomRule) => void; onCancel: () => void }) {
+  const t = useT();
   const initialConditions = initial.conditions;
   const [action, setAction] = useState<RuleAction>(initial.action);
   const [pathMode, setPathMode] = useState<'prefix' | 'regex'>(initialConditions.path?.type ?? 'prefix');
@@ -171,31 +174,31 @@ function RuleForm({ initial, onSave, onCancel }: { initial: CustomRule; onSave: 
     },
     ...(note.trim() ? { note: note.trim() } : {}),
   };
-  const problems = ruleProblems(draft);
+  const problems = ruleProblems(draft, t);
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      <Field label="命中后" hint={CUSTOM_RULE_ACTION_META[action].hint}>
+      <Field label={t('命中后')} hint={t(CUSTOM_RULE_ACTION_META[action].hint)}>
         <Select
           value={action}
           onChange={setAction}
-          options={(Object.keys(CUSTOM_RULE_ACTION_META) as RuleAction[]).map((a) => ({ value: a, label: CUSTOM_RULE_ACTION_META[a].label }))}
+          options={(Object.keys(CUSTOM_RULE_ACTION_META) as RuleAction[]).map((a) => ({ value: a, label: t(CUSTOM_RULE_ACTION_META[a].label) }))}
           style={{ width: '100%' }}
-          aria-label="命中后的动作"
+          aria-label={t('命中后的动作')}
         />
       </Field>
 
-      <Field label="路径" hint="前缀按开头比；正则按整条路径匹配，例如 ^/api/v[12]/。">
+      <Field label={t('路径')} hint={t('前缀按开头比；正则按整条路径匹配，例如 ^/api/v[12]/。')}>
         <Space.Compact style={{ width: '100%' }}>
           <Select
             value={pathMode}
             onChange={setPathMode}
             options={[
-              { value: 'prefix', label: '前缀' },
-              { value: 'regex', label: '正则' },
+              { value: 'prefix', label: t('前缀') },
+              { value: 'regex', label: t('正则') },
             ]}
             style={{ width: 96 }}
-            aria-label="路径匹配方式"
+            aria-label={t('路径匹配方式')}
           />
           <Input
             className="mshield-mono"
@@ -203,13 +206,13 @@ function RuleForm({ initial, onSave, onCancel }: { initial: CustomRule; onSave: 
             onChange={(e) => setPathValue(e.target.value)}
             placeholder={pathMode === 'prefix' ? '/admin' : '^/api/v[12]/'}
             maxLength={512}
-            aria-label="路径条件"
+            aria-label={t('路径条件')}
           />
         </Space.Compact>
       </Field>
 
-      <Field label="方法" hint="不选表示所有方法。">
-        <Checkbox.Group value={methods} onChange={(values) => setMethods(values as string[])} style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }} aria-label="限制方法">
+      <Field label={t('方法')} hint={t('不选表示所有方法。')}>
+        <Checkbox.Group value={methods} onChange={(values) => setMethods(values as string[])} style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }} aria-label={t('限制方法')}>
           {HTTP_METHODS.map((m) => (
             <Checkbox key={m} value={m} className="mshield-mono">
               {m}
@@ -218,27 +221,27 @@ function RuleForm({ initial, onSave, onCancel }: { initial: CustomRule; onSave: 
         </Checkbox.Group>
       </Field>
 
-      <Field label="User-Agent" hint="包含：UA 里带上这段就命中；不包含：没带才命中。">
+      <Field label="User-Agent" hint={t('包含：UA 里带上这段就命中；不包含：没带才命中。')}>
         <Space.Compact style={{ width: '100%' }}>
           <Select
             value={uaMode}
             onChange={setUaMode}
             options={[
-              { value: 'include', label: '包含' },
-              { value: 'exclude', label: '不包含' },
+              { value: 'include', label: t('包含') },
+              { value: 'exclude', label: t('不包含') },
             ]}
             style={{ width: 96 }}
-            aria-label="UA 匹配方式"
+            aria-label={t('UA 匹配方式')}
           />
-          <Input value={uaValue} onChange={(e) => setUaValue(e.target.value)} placeholder="curl 或 python-requests" maxLength={200} aria-label="UA 条件" />
+          <Input value={uaValue} onChange={(e) => setUaValue(e.target.value)} placeholder="curl 或 python-requests" maxLength={200} aria-label={t('UA 条件')} />
         </Space.Compact>
       </Field>
 
       <Space wrap size={16} style={{ width: '100%' }}>
-        <Field label="IP 或网段" hint="单个地址或 CIDR，例如 203.0.113.7、203.0.113.0/24。">
-          <Input className="mshield-mono" value={ip} onChange={(e) => setIp(e.target.value)} placeholder="203.0.113.0/24" maxLength={64} style={{ width: 200 }} aria-label="IP 条件" />
+        <Field label={t('IP 或网段')} hint={t('单个地址或 CIDR，例如 203.0.113.7、203.0.113.0/24。')}>
+          <Input className="mshield-mono" value={ip} onChange={(e) => setIp(e.target.value)} placeholder="203.0.113.0/24" maxLength={64} style={{ width: 200 }} aria-label={t('IP 条件')} />
         </Field>
-        <Field label="国家" hint="两位代码，例如 CN、US。">
+        <Field label={t('国家')} hint={t('两位代码，例如 CN、US。')}>
           <Input
             className="mshield-mono"
             value={country}
@@ -246,23 +249,23 @@ function RuleForm({ initial, onSave, onCancel }: { initial: CustomRule; onSave: 
             placeholder="CN"
             maxLength={2}
             style={{ width: 96 }}
-            aria-label="国家条件"
+            aria-label={t('国家条件')}
           />
         </Field>
-        <Field label="ASN" hint="自治系统号，例如 13335。">
-          <InputNumber value={asn} onChange={(v) => setAsn(v ?? null)} min={0} max={4294967295} placeholder="13335" style={{ width: 140 }} aria-label="ASN 条件" />
+        <Field label="ASN" hint={t('自治系统号，例如 13335。')}>
+          <InputNumber value={asn} onChange={(v) => setAsn(v ?? null)} min={0} max={4294967295} placeholder="13335" style={{ width: 140 }} aria-label={t('ASN 条件')} />
         </Field>
       </Space>
 
-      <Field label="备注" hint="会记在列表里，方便以后想起来为什么加这条。">
-        <Input value={note} onChange={(e) => setNote(e.target.value)} maxLength={200} placeholder="可选" aria-label="规则备注" />
+      <Field label={t('备注')} hint={t('会记在列表里，方便以后想起来为什么加这条。')}>
+        <Input value={note} onChange={(e) => setNote(e.target.value)} maxLength={200} placeholder={t('可选')} aria-label={t('规则备注')} />
       </Field>
 
       {problems.length > 0 ? (
         <Alert
           type="info"
           showIcon
-          message="还不能保存"
+          message={t('还不能保存')}
           description={
             <ul style={{ paddingInlineStart: 18, margin: 0 }}>
               {problems.map((p) => (
@@ -275,12 +278,12 @@ function RuleForm({ initial, onSave, onCancel }: { initial: CustomRule; onSave: 
 
       <Space>
         <Button type="primary" disabled={problems.length > 0} onClick={() => onSave(draft)}>
-          保存这条规则
+          {t('保存这条规则')}
         </Button>
-        <Button onClick={onCancel}>取消</Button>
+        <Button onClick={onCancel}>{t('取消')}</Button>
       </Space>
       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-        和上面的策略一样，点页面底部的「保存为新版本」才会真正生效。
+        {t('和上面的策略一样，点页面底部的「保存为新版本」才会真正生效。')}
       </Typography.Text>
     </Space>
   );

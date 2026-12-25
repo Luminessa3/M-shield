@@ -238,6 +238,13 @@ export const PolicyDocument = Type.Object(
         maxAttempts: Type.Integer({ minimum: 1, maximum: 10, default: 3 }),
         /** 连错到上限之后，这个访客多少分钟内不能再验证。0 表示只到当前计数窗结束。 */
         failBlockMinutes: Type.Integer({ minimum: 0, maximum: 1440, default: 10 }),
+        /**
+         * 同一个访客 10 分钟内最多取多少道题（跨站点累计，按 UA 哈希 + 网段认人）。
+         * 超过它先加 30 分（相当于把无感抬成轻量挑战），超过两倍直接拒绝。
+         * 默认 20：正常访客一小时内也就取一两道；打码平台 / 真人代打是每分钟十几道地刷。
+         * 可选字段：老策略里没有它时按默认值处理（normalizePolicyDocument 会补上）。
+         */
+        takePer10Min: Type.Optional(Type.Integer({ minimum: 1, maximum: 1000, default: 20 })),
         appearance: ChallengeAppearance,
       },
       { additionalProperties: false },
@@ -274,6 +281,7 @@ export function defaultPolicyDocument(mode: SiteMode = 'observe'): PolicyDocumen
       flashHintMs: 1200,
       maxAttempts: 3,
       failBlockMinutes: 10,
+      takePer10Min: 20,
       appearance: { title: '正在验证您的访问', description: '为了保护网站安全，请稍等片刻，完成验证后自动进入。', brandColor: '#3b6cf6' },
     },
     searchEngineBots: 'allow-verified',

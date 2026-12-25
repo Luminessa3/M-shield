@@ -1,5 +1,6 @@
 import type { ChainPuzzle, ClickGlyph, ClickTextPuzzle, FlashPuzzle, HoldPuzzle, SliderPuzzle } from '@mshield/protocol';
 import { h, injectStyles } from '../common/dom';
+import { currentLang, translator, type Lang, type T } from '../common/i18n';
 /**
  * 三种交互题：滑块拼图、点字类（点字、接力每一步、闪现）、蓄力。
  *
@@ -54,6 +55,11 @@ export interface PuzzleOptions {
   latencyMs?: number;
   /** 题面上方那行标题（默认「点字验证」）。 */
   title?: string;
+  /**
+   * 题面文案用哪种语言。宿主（组件、嵌入式防护盾、拦截页）把自己定好的语言传进来，
+   * 保证外壳标题和题面提示是同一句话的语言；不传就按 ①data-lang ②setLang ③navigator.language 自己定。
+   */
+  lang?: Lang;
 }
 
 /** 闪现题额外要一个「再看一次」的回调：组件和防护盾的接口不同，由调用方发请求。 */
@@ -102,6 +108,7 @@ function watchAbort(options: PuzzleOptions, cleanup: () => void, reject: (err: u
 
 export function renderSlider(container: HTMLElement, puzzle: SliderPuzzle, assetBase: string, options: PuzzleOptions = {}): Promise<PuzzleAnswer> {
   injectStyles();
+  const t = translator(options.lang ?? currentLang());
   return new Promise((resolve, reject) => {
     const displayWidth = Math.max(220, Math.min(container.clientWidth || 320, puzzle.bw));
     // scale 是「显示像素 → 背景图像素」的比率：交卷时把显示坐标换算成背景坐标用它乘；把背景尺寸换算成显示尺寸用它除。
@@ -127,9 +134,9 @@ export function renderSlider(container: HTMLElement, puzzle: SliderPuzzle, asset
     piece.style.backgroundImage = `url("${assetUrl(puzzle.pieceUrl, assetBase)}")`;
     piece.style.backgroundSize = `${(puzzle.pieceSheetW * pieceScale).toFixed(3)}px ${(puzzle.pieceSheetH * pieceScale).toFixed(3)}px`;
     piece.style.backgroundPosition = `${-(puzzle.pieceSx * pieceScale).toFixed(3)}px ${-(puzzle.pieceSy * pieceScale).toFixed(3)}px`;
-    const thumb = h('div', { class: 'ms-thumb', role: 'slider', tabindex: '0', 'aria-label': '拖动滑块完成验证', 'aria-valuemin': '0', 'aria-valuemax': String(Math.round(maxLeft)), 'aria-valuenow': '0' }, '⟨⟩');
+    const thumb = h('div', { class: 'ms-thumb', role: 'slider', tabindex: '0', 'aria-label': t('sliderAria'), 'aria-valuemin': '0', 'aria-valuemax': String(Math.round(maxLeft)), 'aria-valuenow': '0' }, '⟨⟩');
     const track = h('div', { class: 'ms-track' }, thumb);
-    const hint = h('div', { class: 'ms-hint', 'aria-live': 'polite' }, '拖动滑块，把拼块移到缺口处');
+    const hint = h('div', { class: 'ms-hint', 'aria-live': 'polite' }, t('sliderHint'));
     container.replaceChildren(h('div', { class: 'ms-slider' }, bg, piece), track, hint);
 
     const draw = (): void => {
@@ -233,7 +240,7 @@ function loadOnce(url: string): Promise<HTMLImageElement> {
   return new Promise<HTMLImageElement>((resolve, reject) => {
     const img = new Image();
     img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error('题目图片没有加载出来'));
+    img.onerror = () => reject(new Error('puzzle image failed to load'));
     img.src = url;
   });
 }
@@ -389,6 +396,7 @@ interface GlyphCanvasSpec {
 
 function renderGlyphCanvas(container: HTMLElement, spec: GlyphCanvasSpec, assetBase: string, options: PuzzleOptions): Promise<PuzzleAnswer> {
   injectStyles();
+  const t = translator(options.lang ?? currentLang());
   return new Promise((resolve, reject) => {
     const displayWidth = Math.max(240, Math.min(container.clientWidth || 320, spec.width));
     // scale：题面的逻辑像素 → 屏幕像素。交卷的坐标按逻辑像素上报。
@@ -403,13 +411,13 @@ function renderGlyphCanvas(container: HTMLElement, spec: GlyphCanvasSpec, assetB
     canvas.height = Math.round(displayHeight * dpr);
     const ctx = canvas.getContext('2d');
     if (!ctx) {
-      reject(new Error('这个浏览器不支持画布，没法显示点字题'));
+      reject(new Error(t('errCanvas')));
       return;
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const undo = h('button', { type: 'button', 'aria-label': '撤销上一个', disabled: true }, '撤销');
-    const hint = h('div', { class: 'ms-hint', 'aria-live': 'polite' }, '正在加载题目…');
+    const undo = h('button', { type: 'button', 'aria-label': t('undoAria'), disabled: true }, t('undo'));
+    const hint = h('div', { class: 'ms-hint', 'aria-live': 'polite' }, t('loading'));
     const foot = h('div', { class: 'ms-click-foot' }, hint, ...(spec.extraButtons ?? []), undo);
     // 题面（画布 + 下面一行提示和按钮）占的宽度和画布一样，居中放，提示语的中心和画布对齐。
     const body = h('div', { class: 'ms-click-body', style: `width:${displayWidth}px` }, canvas, foot);
@@ -475,7 +483,7 @@ function renderGlyphCanvas(container: HTMLElement, spec: GlyphCanvasSpec, assetB
     const submit = (): void => {
       if (finished) return;
       finished = true;
-      hint.textContent = '正在确认…';
+      hint.textContent = t('confirming');
       if (ticker) clearInterval(ticker);
       ticker = null;
       // 让最后一个圆圈先画出来。
@@ -623,25 +631,28 @@ function renderGlyphCanvas(container: HTMLElement, spec: GlyphCanvasSpec, assetB
         if (finished) return;
         finished = true;
         cleanup();
-        reject(err instanceof Error ? err : new Error('题目没有加载出来'));
+        // 图片没加载出来和「题本身画不出来」分开说：前者多半是网络，后者是浏览器不支持。
+        const failed = err instanceof Error && err.message === 'puzzle-image-load-failed';
+        reject(new Error(failed ? t('errImage') : t('errPuzzle')));
       });
   });
 }
 
 /** 「再看一次」剩下的次数写成一句话。 */
-function revealsLabel(left: number): string {
-  return left > 0 ? `再看一次提示（剩 ${left} 次）` : '没有再看一次的机会了';
+function revealsLabel(left: number, t: T): string {
+  return left > 0 ? t('revealLeft', { n: left }) : t('revealNone');
 }
 
 /** 把倒计时拼进提示行。 */
-function withLeft(text: string, leftMs: number | null): string {
+function withLeft(text: string, leftMs: number | null, t: T): string {
   if (leftMs === null) return text;
   const seconds = Math.max(0, leftMs / 1000);
-  return `${text} · 剩 ${seconds.toFixed(1)} 秒`;
+  return `${text}${t('leftSec', { sec: seconds.toFixed(1) })}`;
 }
 
 export function renderClickText(container: HTMLElement, puzzle: ClickTextPuzzle, assetBase: string, options: PuzzleOptions = {}): Promise<PuzzleAnswer> {
-  const prompt = h('div', { class: 'ms-prompt' }, h('span', { style: 'background:none;color:#666;font-weight:400' }, '请依次点击'), ...puzzle.prompt.map((c: string) => h('span', {}, c)));
+  const t = translator(options.lang ?? currentLang());
+  const prompt = h('div', { class: 'ms-prompt' }, h('span', { style: 'background:none;color:#666;font-weight:400' }, t('clickIntro')), ...puzzle.prompt.map((c: string) => h('span', {}, c)));
   return renderGlyphCanvas(
     container,
     {
@@ -650,10 +661,10 @@ export function renderClickText(container: HTMLElement, puzzle: ClickTextPuzzle,
       background: puzzle.background,
       glyphs: puzzle.glyphs,
       wanted: puzzle.prompt.length,
-      head: options.headless ? null : h('div', { class: 'ms-pop-head' }, h('b', {}, options.title ?? '点字验证')),
+      head: options.headless ? null : h('div', { class: 'ms-pop-head' }, h('b', {}, options.title ?? t('titleClickText'))),
       prompt,
-      hintText: ({ clicked, wanted }) => (clicked === 0 ? `按顺序点击 ${wanted} 个字或符号` : `已点击 ${clicked} / ${wanted}`),
-      ariaLabel: '点字验证。按提示的顺序点击文字或符号；也可以用方向键移动光标、按回车落点。',
+      hintText: ({ clicked, wanted }) => (clicked === 0 ? t('clickHintIdle', { n: wanted }) : t('clickHintProgress', { c: clicked, w: wanted })),
+      ariaLabel: t('clickAria'),
     },
     assetBase,
     options,
@@ -665,8 +676,9 @@ export function renderClickText(container: HTMLElement, puzzle: ClickTextPuzzle,
  * 交卷时额外带 step（第几步），服务端要求它和下发的那一步一致。
  */
 export function renderChain(container: HTMLElement, puzzle: ChainPuzzle, assetBase: string, options: PuzzleOptions = {}): Promise<PuzzleAnswer> {
-  const stepText = `第 ${puzzle.step}/${puzzle.steps} 步`;
-  const prompt = h('div', { class: 'ms-prompt' }, h('span', { style: 'background:none;color:#666;font-weight:400' }, '请点出'), ...puzzle.prompt.map((c: string) => h('span', {}, c)));
+  const t = translator(options.lang ?? currentLang());
+  const stepText = t('chainStep', { step: puzzle.step, steps: puzzle.steps });
+  const prompt = h('div', { class: 'ms-prompt' }, h('span', { style: 'background:none;color:#666;font-weight:400' }, t('chainIntro')), ...puzzle.prompt.map((c: string) => h('span', {}, c)));
   return renderGlyphCanvas(
     container,
     {
@@ -675,12 +687,12 @@ export function renderChain(container: HTMLElement, puzzle: ChainPuzzle, assetBa
       background: puzzle.background,
       glyphs: puzzle.glyphs,
       wanted: 1,
-      head: options.headless ? null : h('div', { class: 'ms-pop-head' }, h('b', {}, `${stepText}：请点字`)),
+      head: options.headless ? null : h('div', { class: 'ms-pop-head' }, h('b', {}, t('chainTitle', { step: stepText }))),
       prompt,
-      hintText: ({ clicked, leftMs }) => withLeft(clicked === 0 ? `${stepText}，点出提示里的那个字` : `${stepText} 已点击，正在确认`, leftMs),
+      hintText: ({ clicked, leftMs }) => withLeft(clicked === 0 ? t('chainHintIdle', { step: stepText }) : t('chainHintClicked', { step: stepText }), leftMs, t),
       deadline: puzzle.deadline,
       serverNow: puzzle.serverNow,
-      ariaLabel: `接力验证${stepText}。按提示点出那个字；也可以用方向键移动光标、按回车落点。`,
+      ariaLabel: t('chainAria', { step: stepText }),
     },
     assetBase,
     options,
@@ -694,25 +706,26 @@ export function renderChain(container: HTMLElement, puzzle: ChainPuzzle, assetBa
  */
 export function renderFlash(container: HTMLElement, puzzle: FlashPuzzle, assetBase: string, options: FlashOptions = {}): Promise<PuzzleAnswer> {
   injectStyles();
+  const t = translator(options.lang ?? currentLang());
   let revealsLeft = puzzle.revealsMax;
   let seq = 0;
   let hiding: ReturnType<typeof setTimeout> | null = null;
   let hintVisible = false;
   const prompt = h('div', { class: 'ms-prompt' });
   // 字还没画出来（提示还没开始显示）时不能点「再看一次」：那会把一次机会浪费在「还没看到第一个提示」上。
-  const revealButton = h('button', { type: 'button', class: 'ms-reveal', disabled: true }, revealsLabel(revealsLeft));
+  const revealButton = h('button', { type: 'button', class: 'ms-reveal', disabled: true }, revealsLabel(revealsLeft, t));
 
   const showPrompt = (): void => {
     hintVisible = true;
-    prompt.replaceChildren(h('span', { style: 'background:none;color:#666;font-weight:400' }, '请依次点击'), ...puzzle.prompt.map((ch: string) => h('span', {}, ch)));
+    prompt.replaceChildren(h('span', { style: 'background:none;color:#666;font-weight:400' }, t('clickIntro')), ...puzzle.prompt.map((ch: string) => h('span', {}, ch)));
     // 只有提示在显示的时候才关掉「再看一次」：这会儿没必要再要一次。
     revealButton.disabled = true;
   };
   const hidePrompt = (): void => {
     hintVisible = false;
     // 整个换掉，DOM 里不留答案。
-    prompt.replaceChildren(h('span', { style: 'background:none;color:#666;font-weight:400' }, '提示已隐藏，凭记忆点出刚才那三个字'));
-    revealButton.textContent = revealsLabel(revealsLeft);
+    prompt.replaceChildren(h('span', { style: 'background:none;color:#666;font-weight:400' }, t('flashHidden')));
+    revealButton.textContent = revealsLabel(revealsLeft, t);
     revealButton.disabled = revealsLeft <= 0;
   };
   const showForAWhile = (): void => {
@@ -729,7 +742,7 @@ export function renderFlash(container: HTMLElement, puzzle: FlashPuzzle, assetBa
       .then((res) => {
         if (typeof res.revealsLeft === 'number') revealsLeft = res.revealsLeft;
         if (res.error) {
-          revealButton.textContent = '再看一次不可用';
+          revealButton.textContent = t('revealUnavailable');
           revealButton.disabled = true;
           return;
         }
@@ -737,7 +750,7 @@ export function renderFlash(container: HTMLElement, puzzle: FlashPuzzle, assetBa
         showForAWhile();
       })
       .catch(() => {
-        revealButton.textContent = '再看一次不可用';
+        revealButton.textContent = t('revealUnavailable');
         revealButton.disabled = true;
       });
   });
@@ -750,15 +763,16 @@ export function renderFlash(container: HTMLElement, puzzle: FlashPuzzle, assetBa
       background: puzzle.background,
       glyphs: puzzle.glyphs,
       wanted: puzzle.prompt.length,
-      head: options.headless ? null : h('div', { class: 'ms-pop-head' }, h('b', {}, '闪现验证')),
+      head: options.headless ? null : h('div', { class: 'ms-pop-head' }, h('b', {}, t('flashHead'))),
       prompt,
       extraButtons: [revealButton],
-      hintText: ({ clicked, wanted, leftMs }) => withLeft(clicked === 0 ? (hintVisible ? '看仔细，提示马上消失' : `按记忆点出那 ${wanted} 个字`) : `已点击 ${clicked} / ${wanted}`, leftMs),
+      hintText: ({ clicked, wanted, leftMs }) =>
+        withLeft(clicked === 0 ? (hintVisible ? t('flashWatching') : t('flashMemory', { n: wanted })) : t('clickHintProgress', { c: clicked, w: wanted }), leftMs, t),
       deadline: puzzle.deadline,
       serverNow: puzzle.serverNow,
       // 提示从字画出来那一刻开始计时：图片还没加载完就先扣时间，真人会觉得提示一闪而过。
       onReady: () => showForAWhile(),
-      ariaLabel: '闪现验证。提示只显示很短的时间，之后凭记忆按顺序点击那三个字；也可以用方向键移动光标、按回车落点。',
+      ariaLabel: t('flashAria'),
     },
     assetBase,
     options,
@@ -836,7 +850,7 @@ function endHoldSession(session: HoldSession): void {
   if (holdSessions.get(session.puzzle.roundId) === session) holdSessions.delete(session.puzzle.roundId);
 }
 
-function createHoldSession(container: HTMLElement, puzzle: HoldPuzzle, options: PuzzleOptions): HoldSession {
+function createHoldSession(container: HTMLElement, puzzle: HoldPuzzle, options: PuzzleOptions, t: T): HoldSession {
   // 题面是服务端生成的，serverNow 记的是「响应发出前后」的服务端时刻。往返时间里有一半算作回程，
   // 但服务端的处理时间（冷启动查库时可能几百毫秒）也在这个往返里，不能全算成网络延迟：
   // 估多了的话画出来的指针会跑到服务端时间前面，真人照着画面松手反而被判「没进区」。所以这里封顶 60 毫秒。
@@ -851,8 +865,8 @@ function createHoldSession(container: HTMLElement, puzzle: HoldPuzzle, options: 
   track.style.width = `${Math.round(logical * scale)}px`;
   zone.style.left = `${(puzzle.track.zoneFrom * scale).toFixed(1)}px`;
   zone.style.width = `${(puzzle.track.zoneWidth * scale).toFixed(1)}px`;
-  const button = h('button', { type: 'button', class: 'ms-hold-btn' }, '按住不放');
-  const hint = h('div', { class: 'ms-hint', 'aria-live': 'polite' }, `第 ${puzzle.step}/${puzzle.rounds} 轮：按住下面的按钮，指针进入高亮区时松手`);
+  const button = h('button', { type: 'button', class: 'ms-hold-btn' }, t('holdButton'));
+  const hint = h('div', { class: 'ms-hint', 'aria-live': 'polite' }, t('holdHint', { step: puzzle.step, rounds: puzzle.rounds }));
   // data-hold-round / data-pos 是给自动化脚本和排查用的：当前指针在轨道上的逻辑位置。
   const root = h('div', { class: 'ms-hold', 'data-hold-round': puzzle.roundId, 'data-pos': '', 'data-at': '' }, hint, track, button);
   const session: HoldSession = {
@@ -955,12 +969,14 @@ function createHoldSession(container: HTMLElement, puzzle: HoldPuzzle, options: 
  */
 export function renderHold(container: HTMLElement, puzzle: HoldPuzzle, options: PuzzleOptions = {}): Promise<PuzzleAnswer> {
   injectStyles();
-  const session = holdSessions.get(puzzle.roundId) ?? createHoldSession(container, puzzle, options);
+  const t = translator(options.lang ?? currentLang());
+  const session = holdSessions.get(puzzle.roundId) ?? createHoldSession(container, puzzle, options, t);
   session.phase = puzzle.phase;
   // 同一轮续接时把原来的节点搬过来：指针位置连续，按下的状态也还在。
   container.replaceChildren(session.root);
   session.button.classList.toggle('is-armed', puzzle.phase === 'armed');
-  session.hint.textContent = puzzle.phase === 'armed' ? '指针进入高亮区时松手' : `第 ${puzzle.step}/${puzzle.rounds} 轮：按住下面的按钮，指针进入高亮区时松手`;
+  session.button.textContent = t('holdButton');
+  session.hint.textContent = puzzle.phase === 'armed' ? t('holdHintArmed') : t('holdHint', { step: puzzle.step, rounds: puzzle.rounds });
 
   return new Promise<PuzzleAnswer>((resolve, reject) => {
     let detached = false;

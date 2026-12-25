@@ -4,7 +4,8 @@ import { useMemo } from 'react';
 import type { BarSeriesOption } from 'echarts/charts';
 import type { SeriesBucket, SeriesPointDto } from '@mshield/protocol';
 import { EChart, type EChartOption } from './EChart';
-import { bucketLabelFormat } from './range';
+import { useBucketLabelFormat } from './range';
+import { useT } from '../i18n';
 
 /** 五种处置在所有图表里的固定配色，和标签颜色保持一致。 */
 export const TRAFFIC_COLORS = { pass: '#52c41a', silent: '#1677ff', light: '#faad14', interactive: '#722ed1', block: '#f5222d' } as const;
@@ -47,6 +48,8 @@ interface Props {
 
 /** 请求量堆叠柱状图：放行、无感验证、轻量挑战、交互验证、拒绝。 */
 export function TrafficChart({ points, bucket, height = 300, loading = false }: Props) {
+  const t = useT();
+  const labelFormat = useBucketLabelFormat();
   const { token } = antdTheme.useToken();
 
   const option = useMemo<EChartOption>(() => {
@@ -65,7 +68,7 @@ export function TrafficChart({ points, bucket, height = 300, loading = false }: 
       grid: { left: 8, right: 8, top: 40, bottom: 8, containLabel: true },
       xAxis: {
         type: 'category',
-        data: points.map((p) => dayjs(p.bucket).format(bucketLabelFormat(bucket))),
+        data: points.map((p) => dayjs(p.bucket).format(labelFormat(bucket))),
         axisLabel: { color: token.colorTextSecondary, hideOverlap: true },
         axisLine: { lineStyle: { color: token.colorBorderSecondary } },
         axisTick: { show: false },
@@ -77,14 +80,14 @@ export function TrafficChart({ points, bucket, height = 300, loading = false }: 
         splitLine: { lineStyle: { color: token.colorBorderSecondary, type: 'dashed' } },
       },
       series: [
-        series('放行', 'pass', (p) => p.passed),
-        series('无感验证', 'silent', (p) => p.silent),
-        series('轻量挑战', 'light', (p) => p.light),
-        series('交互验证', 'interactive', (p) => p.interactive),
-        series('拒绝', 'block', (p) => p.blocked),
+        series(t('放行'), 'pass', (p) => p.passed),
+        series(t('无感验证'), 'silent', (p) => p.silent),
+        series(t('轻量挑战'), 'light', (p) => p.light),
+        series(t('交互验证'), 'interactive', (p) => p.interactive),
+        series(t('拒绝'), 'block', (p) => p.blocked),
       ],
     };
-  }, [points, bucket, token]);
+  }, [points, bucket, token, t, labelFormat]);
 
   const empty = points.every((p) => p.requests === 0);
   if (loading) {
@@ -94,5 +97,5 @@ export function TrafficChart({ points, bucket, height = 300, loading = false }: 
       </div>
     );
   }
-  return <EChart option={option} height={height} emptyText={empty ? '这段时间没有流量' : undefined} />;
+  return <EChart option={option} height={height} emptyText={empty ? t('这段时间没有流量') : undefined} />;
 }

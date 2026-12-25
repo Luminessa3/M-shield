@@ -164,6 +164,12 @@ async function main(): Promise<void> {
       '/captcha-hold': `<!doctype html><html><head><meta charset="utf-8"></head><body style="padding:40px;font-family:sans-serif"><div class="mshield-captcha" data-sitekey="${sitekey}" data-kind="hold"></div>${script}</body></html>`,
       '/captcha-chain': `<!doctype html><html><head><meta charset="utf-8"></head><body style="padding:40px;font-family:sans-serif"><div class="mshield-captcha" data-sitekey="${sitekey}" data-kind="chain"></div>${script}</body></html>`,
       '/captcha-flash': `<!doctype html><html><head><meta charset="utf-8"></head><body style="padding:40px;font-family:sans-serif"><div class="mshield-captcha" data-sitekey="${sitekey}" data-kind="flash"></div>${script}</body></html>`,
+      // 多语言：<script> 上的 data-lang 决定组件用什么语言（外壳文案和题面提示同一种）。
+      // 用两个题面来测：点字题看「换一题 / 按顺序点击」，闪现题看「再看一次」，蓄力题看「按住」。
+      '/captcha-en': `<!doctype html><html><head><meta charset="utf-8"></head><body style="padding:40px;font-family:sans-serif"><div class="mshield-captcha" data-sitekey="${sitekey}" data-kind="click-text"></div><script src="${shieldApi}/shield/cdn/v/${build}/captcha.js" data-lang="en" async defer></script></body></html>`,
+      '/captcha-flash-en': `<!doctype html><html><head><meta charset="utf-8"></head><body style="padding:40px;font-family:sans-serif"><div class="mshield-captcha" data-sitekey="${sitekey}" data-kind="flash"></div><script src="${shieldApi}/shield/cdn/v/${build}/captcha.js" data-lang="en" async defer></script></body></html>`,
+      '/captcha-hold-en': `<!doctype html><html><head><meta charset="utf-8"></head><body style="padding:40px;font-family:sans-serif"><div class="mshield-captcha" data-sitekey="${sitekey}" data-kind="hold"></div><script src="${shieldApi}/shield/cdn/v/${build}/captcha.js" data-lang="en" async defer></script></body></html>`,
+      '/captcha-ja': `<!doctype html><html><head><meta charset="utf-8"></head><body style="padding:40px;font-family:sans-serif"><div class="mshield-captcha" data-sitekey="${sitekey}" data-kind="click-text"></div><script src="${shieldApi}/shield/cdn/v/${build}/captcha.js" data-lang="ja" async defer></script></body></html>`,
       '/embed-demo': `<!doctype html><html><head><meta charset="utf-8"></head><body style="padding:40px;font-family:sans-serif"><h1 id="embed-home">网站自己的页面</h1><script src="${shieldApi}/shield/cdn/v/${build}/shield.js" data-sitekey="${sitekey}" data-cookie="__mshield_clearance"></script></body></html>`,
     };
     const assets: Record<string, [string, string]> = {
@@ -424,13 +430,24 @@ async function main(): Promise<void> {
     return { x: g.x + g.w / 2 + dx * Math.cos(a) - dy * Math.sin(a), y: g.y + g.h / 2 + dx * Math.sin(a) + dy * Math.cos(a) };
   };
   /** 按顺序点击要点的字的笔画重心（offsets 用来故意点偏）。 */
-  const clickGlyphs = async (page: Page, issued: { width: number; glyphs: ClickGlyph[] }, targets: ClickGlyphBox[], offsets: Array<[number, number]> = []): Promise<void> => {
+  const clickGlyphs = async (
+    page: Page,
+    issued: { width: number; glyphs: ClickGlyph[] },
+    targets: ClickGlyphBox[],
+    /**
+     * readPauseMs：动第一下之前的「看题」时间。服务端对点字/接力/闪现有 900 毫秒的到达下限
+     * （见 shield-core 的 answerTiming.ts），真人会先看清题面再动手，所以默认停一下；
+     * 想复现「不看就点」的脚本时传 0。
+     */
+    opts: { readPauseMs?: number } = {},
+  ): Promise<void> => {
+    const pause = opts.readPauseMs ?? 320 + Math.random() * 260;
+    if (pause > 0) await sleep(pause);
     for (const [i, t] of targets.entries()) {
-      const [dx, dy] = offsets[i] ?? [0, 0];
       const glyph = issued.glyphs.find((g) => g.x === t.x && g.y === t.y && g.w === t.w && g.h === t.h && g.r === t.r);
       const aim = glyph ? inkAim(glyph) : { x: t.x + t.w / 2, y: t.y + t.h / 2 };
-      await humanClick(page, await canvasPoint(page, aim.x + dx, aim.y + dy, issued.width));
-      await sleep(140 + Math.random() * 220);
+      await humanClick(page, await canvasPoint(page, aim.x, aim.y, issued.width));
+      if (i < targets.length - 1) await sleep(140 + Math.random() * 220);
     }
   };
   /** 找 3 个肯定不在任何要点的字的范围里的位置（用和服务端同一个判定函数挑），用来故意点错。 */
@@ -1638,6 +1655,227 @@ async function main(): Promise<void> {
       assertClean(logs);
       await page.context().close();
       return '取题就被拒绝';
+    });
+
+    // ---------- 多语言（组件这一面） ----------
+
+    await run('I1 人机验证组件 data-lang="en"：外壳、题面、按钮全英文', async () => {
+      const { page, logs } = await newPage();
+      await page.goto(`${originUrl}/captcha-en`, { waitUntil: 'domcontentloaded' });
+      await page.locator('.ms-captcha').waitFor({ timeout: 10_000 });
+      const text = ((await page.locator('.ms-captcha-text').textContent()) ?? '').trim();
+      const sub = ((await page.locator('.ms-captcha-sub').textContent()) ?? '').trim();
+      assert.match(text, /^I'm not a robot$/, `主文案应是英文：${text}`);
+      assert.match(sub, /human/i, `副文案应是英文：${sub}`);
+      assert.deepEqual(await page.locator('.ms-captcha-links a').allTextContents(), ['Privacy', 'Help'], '右下角「隐私 · 帮助」也要翻');
+      assert.equal(await page.locator('.ms-captcha-row').getAttribute('aria-label'), text, '整行的读屏说明跟主文案一致');
+      assert.match((await page.locator('.ms-captcha-brand').getAttribute('aria-label')) ?? '', /^M-Shield human verification/, '品牌块的读屏说明要翻');
+      assert.deepEqual(await page.getByText('点击进行人机验证').allTextContents(), [], '页面上不该再出现中文外壳文案');
+      await shot(page, 'captcha-en-idle');
+      // 点开：标题、换一题、题面提示、撤销都应是英文。
+      await page.locator('.ms-captcha-row').click();
+      await page.locator('.ms-canvas').waitFor({ timeout: 10_000 });
+      const head = ((await page.locator('.ms-pop-head b').textContent()) ?? '').trim();
+      const refreshText = ((await page.locator('.ms-pop-head button').textContent()) ?? '').trim();
+      assert.equal(head, 'Click the characters', `题面标题应是英文：${head}`);
+      assert.equal(refreshText, 'New puzzle', `「换一题」应是英文：${refreshText}`);
+      assert.equal(((await page.locator('.ms-click-foot button').last().textContent()) ?? '').trim(), 'Undo', '「撤销」应是英文');
+      assert.match((await page.locator('.ms-prompt').innerText()) ?? '', /^Click in order:/, '提示行前缀应是英文');
+      await page.waitForFunction(() => /^Click the \d+ characters or symbols in order$/.test(document.querySelector('.ms-click-foot .ms-hint')?.textContent ?? ''), undefined, { timeout: 10_000 });
+      const hint = ((await page.locator('.ms-click-foot .ms-hint').textContent()) ?? '').trim();
+      // 要点的字本身不变（还是那几个字），只有周围的说明文字是英文。
+      assert.match(hint, /^Click the 3 characters or symbols in order$/, `题面提示应是英文：${hint}`);
+      await shot(page, 'captcha-en-click');
+      assertClean(logs);
+      await page.context().close();
+      return `主文案「${text}」，题面「${head}」，按钮「${refreshText}」/「Undo」`;
+    });
+
+    await run('I2 闪现题的「再看一次」、蓄力题的「按住松手」也是英文', async () => {
+      // 闪现：提示只显示一会儿，之后「再看一次」才可点。
+      let reveal = '';
+      const flashPage = await newPage();
+      try {
+        await flashPage.page.goto(`${originUrl}/captcha-flash-en`, { waitUntil: 'domcontentloaded' });
+        await flashPage.page.locator('.ms-captcha').waitFor({ timeout: 10_000 });
+        await flashPage.page.locator('.ms-captcha-row').click();
+        await flashPage.page.locator('.ms-canvas').waitFor({ timeout: 10_000 });
+        reveal = ((await flashPage.page.locator('.ms-reveal').textContent()) ?? '').trim();
+        assert.match(reveal, /^Show again \(\d+ left\)$/, `「再看一次」应是英文：${reveal}`);
+        await flashPage.page.waitForFunction(() => /Hint hidden/.test(document.querySelector('.ms-prompt')?.textContent ?? ''), undefined, { timeout: 10_000 });
+        // 组件的标题行按题型给文案，闪现题是「记住提示，按顺序点击」。
+        assert.equal(((await flashPage.page.locator('.ms-pop-head b').textContent()) ?? '').trim(), 'Remember the hint, then click in order', '闪现题的标题应是英文');
+        await shot(flashPage.page, 'captcha-en-flash');
+        assertClean(flashPage.logs);
+      } finally {
+        await flashPage.page.context().close();
+      }
+      // 蓄力：按钮和「第几轮」的说明。
+      const holdPage = await newPage();
+      try {
+        await holdPage.page.goto(`${originUrl}/captcha-hold-en`, { waitUntil: 'domcontentloaded' });
+        await holdPage.page.locator('.ms-captcha').waitFor({ timeout: 10_000 });
+        await holdPage.page.locator('.ms-captcha-row').click();
+        await holdPage.page.locator('.ms-hold-btn').waitFor({ timeout: 10_000 });
+        const btn = ((await holdPage.page.locator('.ms-hold-btn').textContent()) ?? '').trim();
+        const hint = ((await holdPage.page.locator('.ms-hold .ms-hint').textContent()) ?? '').trim();
+        assert.equal(btn, 'Hold', `蓄力题的按钮应是英文：${btn}`);
+        assert.match(hint, /^Round \d+ of \d+: hold the button and release inside the highlighted area$/, `蓄力题的说明应是英文：${hint}`);
+        await shot(holdPage.page, 'captcha-en-hold');
+        assertClean(holdPage.logs);
+        return `「${reveal}」/「${btn}」/「${hint}」`;
+      } finally {
+        await holdPage.page.context().close();
+      }
+    });
+
+    await run('I3 人机验证组件 data-lang="ja"：日语界面 + 截图', async () => {
+      const { page, logs } = await newPage();
+      await page.goto(`${originUrl}/captcha-ja`, { waitUntil: 'domcontentloaded' });
+      await page.locator('.ms-captcha').waitFor({ timeout: 10_000 });
+      const text = ((await page.locator('.ms-captcha-text').textContent()) ?? '').trim();
+      assert.equal(text, '私はロボットではありません', `主文案应是日语：${text}`);
+      assert.deepEqual(await page.locator('.ms-captcha-links a').allTextContents(), ['プライバシー', 'ヘルプ']);
+      await page.locator('.ms-captcha-row').click();
+      await page.locator('.ms-canvas').waitFor({ timeout: 10_000 });
+      assert.equal(((await page.locator('.ms-pop-head b').textContent()) ?? '').trim(), '文字クリック認証');
+      await page.waitForFunction(() => /^[0-9]+ 個の文字または記号を順番にクリック$/.test(document.querySelector('.ms-click-foot .ms-hint')?.textContent ?? ''), undefined, { timeout: 10_000 });
+      const hint = ((await page.locator('.ms-click-foot .ms-hint').textContent()) ?? '').trim();
+      await shot(page, 'captcha-ja-click');
+      assertClean(logs);
+      await page.context().close();
+      return `「${text}」，题面提示「${hint}」`;
+    });
+    // ---------- 抗定制 bot：服务端时间权威 ----------
+
+    await run('J1 反「不看题就答」：点字题一出来就交卷（不到 900 毫秒）→ 服务端记「题刚出就答」，判不过', async () => {
+      // 这个场景测的是服务端的到达时间下限，不是组件。走接口最稳：浏览器里点三下要求图片已经解码，
+      // 全量跑的时候（30 多个场景之后）解码偶尔会慢过半秒，导致点击被丢掉、等不到交卷响应（实测偶发）。
+      const IP = '198.18.0.62';
+      await clearFailBlocks();
+      try {
+        await emergencyClickText();
+        const headers = { ...BROWSER_HEADERS, 'x-forwarded-for': IP, 'content-type': 'application/json' };
+        const issued = await app.inject({ method: 'POST', url: '/shield/api/v1/captcha/challenge', headers, payload: { sitekey: siteKey, kind: 'click-text' } });
+        assert.equal(issued.statusCode, 200, issued.body);
+        const challenge = body<{ challengeId: string }>(issued);
+        const sealed = openPuzzle(challenge.challengeId, puzzleKey);
+        if (!sealed || sealed.k !== 'click') throw new Error('应为点字题');
+        const points = sealed.targets.map((t) => [t.x + t.w / 2, t.y + t.h / 2] as [number, number]);
+        // 最粗率的代理：题目一到手就按答案点三下，间隔 10 毫秒，根本不等图片渲染。
+        const clicks = points.map((p, i) => ({ t: 120 + i * 10, x: p[0], y: p[1] }));
+        const trail: Array<[number, number, number]> = clicks.flatMap((c) => [
+          [c.t - 2, c.x, c.y],
+          [c.t, c.x, c.y],
+        ]);
+        const verified = await app.inject({
+          method: 'POST',
+          url: '/shield/api/v1/captcha/verify',
+          headers,
+          payload: { sitekey: siteKey, challengeId: challenge.challengeId, answer: { points }, clicks, trail, readyAt: 40 },
+        });
+        const result = body<{ success: boolean; error?: string }>(verified);
+        assert.equal(result.success, false, `不到 900 毫秒就交卷应判不过：${JSON.stringify(result)}`);
+        assert.equal(result.error, 'unhuman');
+        // 服务端这边：事件里要有「题刚出就答」，并写清这种题的下限。
+        await shield.recorder.flush();
+        const ev = await app.inject({ method: 'GET', url: `/api/v1/sites/${site.site.id}/events?ip=${IP}&limit=5`, headers: { cookie: ctx.a.cookie } });
+        const events = (ev.statusCode === 200 ? (ev.json() as { items: EventLike[] }).items : []).filter((e) => e.kind === 'challenge');
+        const early = events[0]?.trace.signals.find((s) => s.key === 'puzzle.early' && s.hit);
+        assert.ok(early, `事件里应有「题刚出就答」：${JSON.stringify(events[0]?.trace.signals.filter((s) => s.hit))}`);
+        assert.match(early!.detail ?? '', /至少要 900 毫秒/, `应写清下限：${early!.detail}`);
+        return `交卷结果 ${result.error}；服务端：${early!.detail}`;
+      } finally {
+        await clearFailBlocks();
+      }
+    });
+
+    await run('J2 逐击上报：真实点击的间隔和服务端记录的到达间隔一致 → 通过；先一口气报完再慢慢点（时间轴是编的）→ 记「点击时间对不上」并判不过', async () => {
+      /** 从页面里发一次逐击上报（走真实的跨域请求，带上这个访客的 IP）。 */
+      const tap = async (target: Page, challengeId: string, seq: number, x: number, y: number): Promise<{ status: number; json: { ok?: boolean; duplicate?: boolean } }> => {
+        const args = JSON.stringify([apiOrigin, siteKey, challengeId, seq, x, y]);
+        return (await target.evaluate(`(async ([api, sitekey, challengeId, seq, x, y]) => {
+          const res = await fetch(api + '/shield/api/v1/captcha/tap', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sitekey, challengeId, seq, x, y }) });
+          return { status: res.status, json: await res.json() };
+        })(${args})`)) as { status: number; json: { ok?: boolean; duplicate?: boolean } };
+      };
+      /** 按顺序点三个要点的字；beforeClick 在每次点击之前调用（用来在同一个时刻发上报）。 */
+      const answer = async (target: Page, issue: ClickIssue, opts: { gapMs: number; beforeClick?: (seq: number, box: ClickGlyphBox) => Promise<void> }): Promise<void> => {
+        for (const [i, box] of issue.targets.entries()) {
+          if (opts.beforeClick) await opts.beforeClick(i + 1, box);
+          const glyph = issue.issued.glyphs.find((g) => g.x === box.x && g.y === box.y && g.w === box.w && g.h === box.h && g.r === box.r);
+          const aim = glyph ? inkAim(glyph) : boxCenter(box);
+          await humanClick(target, await canvasPoint(target, aim.x, aim.y, issue.issued.width));
+          if (i < issue.targets.length - 1) await sleep(opts.gapMs);
+        }
+      };
+      const signalsOf = async (ip: string): Promise<string[]> => {
+        await shield.recorder.flush();
+        const ev = await app.inject({ method: 'GET', url: `/api/v1/sites/${site.site.id}/events?ip=${ip}&limit=5`, headers: { cookie: ctx.a.cookie } });
+        const events = (ev.statusCode === 200 ? (ev.json() as { items: EventLike[] }).items : []).filter((e) => e.kind === 'challenge');
+        return events[0]?.trace.signals.filter((s) => s.hit).map((s) => `${s.key}：${s.detail ?? ''}`) ?? [];
+      };
+
+      // ① 真人：每点一下的同时报一次，间隔 ~450 毫秒 → 服务端看到的间隔和上报的一致。
+      const human = await newPage();
+      const humanIp = '198.18.0.62';
+      const humanSignals = await (async () => {
+        await visitorIp(human.page, humanIp);
+        await emergencyClickText();
+        await clearFailBlocks();
+        try {
+          const issue = await openClickCaptcha(human.page, `${originUrl}/captcha-click`);
+          const verified = nextVerify(human.page);
+          await answer(human.page, issue, {
+            gapMs: 450,
+            beforeClick: async (seq, box) => {
+              const res = await tap(human.page, issue.challengeId, seq, box.x + box.w / 2, box.y + box.h / 2);
+              assert.equal(res.status, 200, `逐击上报应被接受：${JSON.stringify(res)}`);
+              assert.equal(res.json.ok, true);
+            },
+          });
+          const result = await verified;
+          assert.equal(result.success, true, `节奏一致时应通过：${JSON.stringify(result)}`);
+          assertClean(human.logs);
+          return await signalsOf(humanIp);
+        } finally {
+          await human.page.context().close();
+          await clearFailBlocks();
+        }
+      })();
+      assert.equal(humanSignals.some((s) => s.startsWith('click.serverGap')), false, `节奏一致时不该记「时间对不上」：${JSON.stringify(humanSignals)}`);
+
+      // ② 伪造：三下连着报（服务端看着 5 毫秒一下），然后慢慢点（每下隔 900 毫秒）。
+      const fake = await newPage();
+      const fakeIp = '198.18.0.63';
+      let fakeError = '';
+      const fakeSignals = await (async () => {
+        await visitorIp(fake.page, fakeIp);
+        await emergencyClickText();
+        await clearFailBlocks();
+        try {
+          const issue = await openClickCaptcha(fake.page, `${originUrl}/captcha-click`);
+          for (const [i, box] of issue.targets.entries()) {
+            const res = await tap(fake.page, issue.challengeId, i + 1, box.x + box.w / 2, box.y + box.h / 2);
+            assert.equal(res.status, 200);
+          }
+          const verified = nextVerify(fake.page);
+          await answer(fake.page, issue, { gapMs: 900 });
+          const result = await verified;
+          assert.equal(result.success, false, `时间轴对不上应判不过：${JSON.stringify(result)}`);
+          fakeError = result.error ?? '';
+          assert.equal(result.error, 'unhuman');
+          assertClean(fake.logs);
+          return await signalsOf(fakeIp);
+        } finally {
+          await fake.page.context().close();
+          await clearFailBlocks();
+        }
+      })();
+      const gapHit = fakeSignals.find((s) => s.startsWith('click.serverGap'));
+      assert.ok(gapHit, `应记「点击时间对不上」：${JSON.stringify(fakeSignals)}`);
+      assert.match(gapHit!, /累计偏差 \d+ 毫秒/);
+      return `真人节奏：通过、无信号；编造时间轴：${fakeError}；服务端记「${gapHit!.replace(/^click\.serverGap：/, '')}」`;
     });
   } finally {
     await human.close();

@@ -11,10 +11,13 @@ import { NoSites } from '../components/KpiGrid';
 import { fmtBytes, fmtCompact, fmtPct, fmtRelative } from '../components/fmt';
 import { rangeFrom } from '../components/range';
 import { ModeTag } from '../components/tags';
+import { useLocale, useT } from '../i18n';
 import { sitePath } from '../sites/siteNav';
 import { CreateSiteWizard } from './sites/CreateSite';
 
 export function SitesPage() {
+  const t = useT();
+  const { locale } = useLocale();
   const navigate = useNavigate();
   const sites = useSites();
   // 起点固定，理由同顶栏的攻击提示：避免每次渲染都产生新的查询。
@@ -24,7 +27,7 @@ export function SitesPage() {
 
   const columns: ColumnsType<SiteDto> = [
     {
-      title: '站点',
+      title: t('站点'),
       key: 'site',
       render: (_, s) => {
         const stat = stats.get(s.id);
@@ -32,29 +35,33 @@ export function SitesPage() {
           <Space direction="vertical" size={0}>
             <Space size={8} wrap>
               <Typography.Text strong>{s.name}</Typography.Text>
-              {stat?.underAttack ? <Tag color="error" style={{ marginInlineEnd: 0 }}>疑似攻击中</Tag> : null}
+              {stat?.underAttack ? (
+                <Tag color="error" style={{ marginInlineEnd: 0 }}>
+                  {t('疑似攻击中')}
+                </Tag>
+              ) : null}
             </Space>
             <Typography.Text type="secondary" className="mshield-mono" style={{ fontSize: 12 }}>
-              {s.hostnames.join('、')}
+              {new Intl.ListFormat(locale, { type: 'conjunction' }).format(s.hostnames)}
             </Typography.Text>
           </Space>
         );
       },
     },
-    { title: '模式', width: 96, render: (_, s) => <ModeTag mode={s.mode} /> },
-    { title: '24 小时请求', align: 'right', width: 132, render: (_, s) => fmtCompact(stats.get(s.id)?.totals.requests ?? 0) },
+    { title: t('模式'), width: 96, render: (_, s) => <ModeTag mode={s.mode} /> },
+    { title: t('24 小时请求'), align: 'right', width: 132, render: (_, s) => fmtCompact(stats.get(s.id)?.totals.requests ?? 0) },
     {
-      title: '拒绝率',
+      title: t('拒绝率'),
       align: 'right',
       width: 96,
       render: (_, s) => {
-        const t = stats.get(s.id)?.totals;
-        const rate = t && t.requests > 0 ? t.blocked / t.requests : null;
+        const totals = stats.get(s.id)?.totals;
+        const rate = totals && totals.requests > 0 ? totals.blocked / totals.requests : null;
         return <span style={{ color: rate !== null && rate >= 0.2 ? '#cf1322' : undefined, fontWeight: rate !== null && rate >= 0.2 ? 600 : undefined }}>{fmtPct(rate)}</span>;
       },
     },
     {
-      title: '24 小时流量',
+      title: t('24 小时流量'),
       width: 190,
       render: (_, s) => {
         const q = stats.get(s.id)?.quota;
@@ -71,26 +78,26 @@ export function SitesPage() {
       },
     },
     {
-      title: '策略',
+      title: t('策略'),
       width: 120,
       render: (_, s) => (
         <Space size={4}>
           <span className="mshield-mono">v{s.policyVersion}</span>
-          {s.policyExpiresAt ? <Tag style={{ marginInlineEnd: 0 }}>临时</Tag> : null}
+          {s.policyExpiresAt ? <Tag style={{ marginInlineEnd: 0 }}>{t('临时')}</Tag> : null}
         </Space>
       ),
     },
-    { title: '创建', width: 120, render: (_, s) => <Typography.Text type="secondary">{fmtRelative(s.createdAt)}</Typography.Text> },
+    { title: t('创建'), width: 120, render: (_, s) => <Typography.Text type="secondary">{fmtRelative(s.createdAt)}</Typography.Text> },
   ];
 
   return (
     <div className="mshield-page">
       <PageHeader
-        title="站点"
-        desc="每个站点对应一组主机名。点进去管理它的策略和安全事件。"
+        title={t('站点')}
+        desc={t('每个站点对应一组主机名。点进去管理它的策略和安全事件。')}
         extra={
           <Button type="primary" icon={<PlusOutlined />} onClick={() => navigate('/sites/new')}>
-            新建站点
+            {t('新建站点')}
           </Button>
         }
       />
@@ -117,10 +124,11 @@ export function SitesPage() {
 }
 
 export function NewSitePage() {
+  const t = useT();
   const navigate = useNavigate();
   return (
     <div className="mshield-page" style={{ maxWidth: 860 }}>
-      <PageHeader title="新建站点" desc="三步：基本信息、初始策略、完成。" />
+      <PageHeader title={t('新建站点')} desc={t('三步：基本信息、初始策略、完成。')} />
       <CreateSiteWizard onDone={() => navigate('/sites')} />
     </div>
   );

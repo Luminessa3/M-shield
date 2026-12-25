@@ -3,14 +3,23 @@ import { describe, it } from 'node:test';
 import {
   analyzeClickTrail,
   analyzeSliderTrail,
+  answerFloorMs,
+  CHAIN_FIRST_STEP_MIN_MS,
   CHAIN_STEPS,
   CHAIN_STEP_MAX_MS,
   CHAIN_STEP_MIN_MS,
   CHAIN_TTL_MS,
   checkClickOrder,
   checkClickPoints,
+  clickArrivalsSuspect,
+  CLICK_ANSWER_MIN_MS,
+  CLICK_SERVER_GAP_TOLERANCE_MS,
+  compareClickArrivals,
+  DATACENTER_CIDRS,
+  describeClickArrivals,
   firstClickMiss,
   fixedRhythm,
+  FLASH_AFTER_HINT_MIN_MS,
   FLASH_ANSWER_MS,
   FLASH_GLYPHS,
   FLASH_HINT_MS,
@@ -18,6 +27,9 @@ import {
   FLASH_TARGETS,
   flashDeadline,
   flashHintHiddenAt,
+  headerFingerprint,
+  headerOrderSignals,
+  judgeAnswerFloor,
   judgeChainStepTiming,
   judgeFlashTiming,
   holdInZone,
@@ -46,13 +58,21 @@ import {
   normalizeClicks,
   normalizeEnvReport,
   NO_CLICK_RECORD,
+  networkIntelSignals,
   powBinding,
   reasonsFor,
+  REP_FAIL_THRESHOLD,
+  REP_WINDOW_MS,
+  reputationKey,
+  reputationSignals,
+  SCANNER_UA_PATTERNS,
   seal,
   shortHash,
   sliderTolerance,
   solvePow,
+  TOR_EXIT_CIDRS,
   unseal,
+  VisitorReputation,
   verifyPowSolution,
   verifyToken,
   type ClickSample,
@@ -1024,13 +1044,18 @@ describe('接力题（S6）', () => {
   };
   const T = 1_700_000_000_000;
 
-  it('一步要落在下发后 150 毫秒到 5 秒之间；整链 15 秒；太早、太慢、整链过期分开报', () => {
+  it('一步要落在下发后（第 1 步 900 毫秒 / 之后 350 毫秒）到 5 秒之间；整链 15 秒；太早、太慢、整链过期分开报', () => {
     const deadline = T + CHAIN_TTL_MS;
-    const judge = (stepMs: number, chainDeadline = deadline) => judgeChainStepTiming({ issuedAt: T, arrivedAt: T + stepMs, deadline: chainDeadline });
-    assert.deepEqual([judge(150).ok, judge(150).why], [true, null], '刚好 150 毫秒算过');
+    const judge = (stepMs: number, chainDeadline = deadline, step = 1) => judgeChainStepTiming({ issuedAt: T, arrivedAt: T + stepMs, deadline: chainDeadline, step });
+    // 第 1 步：一整屏新字要认，下限 900 毫秒（原来全程 150 毫秒，挡不住「按 200 毫秒一步连过三步」的脚本）。
+    assert.deepEqual([judge(CHAIN_FIRST_STEP_MIN_MS).ok, judge(CHAIN_FIRST_STEP_MIN_MS).why], [true, null], '刚好 900 毫秒算过');
+    assert.deepEqual([judge(CHAIN_FIRST_STEP_MIN_MS - 1).ok, judge(CHAIN_FIRST_STEP_MIN_MS - 1).why], [false, 'early']);
+    assert.deepEqual([judge(899).ok, judge(899).why], [false, 'early'], '第 1 步 899 毫秒还是太早');
+    // 之后每步：服务端刚下发的一屏新字，至少看一眼，下限 350 毫秒。
+    assert.deepEqual([judge(CHAIN_STEP_MIN_MS, deadline, 2).ok, judge(CHAIN_STEP_MIN_MS, deadline, 2).why], [true, null], '第 2 步 350 毫秒算过');
+    assert.deepEqual([judge(CHAIN_STEP_MIN_MS - 1, deadline, 3).ok, judge(CHAIN_STEP_MIN_MS - 1, deadline, 3).why], [false, 'early']);
+    assert.deepEqual([judge(500, deadline, 2).ok], [true], '第 2 步 500 毫秒算过（下限只抬到 350）');
     assert.deepEqual([judge(CHAIN_STEP_MAX_MS).ok, judge(CHAIN_STEP_MAX_MS).why], [true, null], '刚好 5 秒算过');
-    assert.deepEqual([judge(149).ok, judge(149).why], [false, 'early']);
-    assert.deepEqual([judge(CHAIN_STEP_MIN_MS - 1).ok, judge(CHAIN_STEP_MIN_MS - 1).why], [false, 'early']);
     assert.deepEqual([judge(5001).ok, judge(5001).why], [false, 'too-slow']);
     // 整链过期优先于「这一步慢」：过期是换一道新题、不算访客失败，判定的次序要保证它能被单独认出来。
     const expired = judge(4000, T + 3000);
@@ -1040,7 +1065,9 @@ describe('接力题（S6）', () => {
 
   /**
    * 合成分布：三步都过关才算整条链通过。
-   *   真人：看到题面停 250 毫秒、认字 + 移过去按（对数正态，中位 900 毫秒）。
+   *   真人：第 1 步要在一整屏新字里认出目标（对数正态，中位 1.1 秒）；之后每步已经知道要找哪个字了
+   *         （中位 0.6 秒）。比改造前的模型（250 + 指数 900）慢，是因为原来那个分布建模的是
+   *         「知道答案、只是手在动」，而不是「看题认字」——时间下限就是按后者的实测定的。
    *   只按旧画面答的代理（设计文档 6.3 的「只给它看这么久之前的题目状态」）：每一步都拿上一步的字框中心去点。
    *   这里用的是「随便摆」的几何，量的是「旧坐标蒙中一个字的概率」本身；真正出题时还会保证下一步的目标字
    *   不摆在上一步目标字附近（见 puzzles.ts 的 CHAIN_STEP_AVOID_PX，api 那边的测试连着 40 条链核对），
@@ -1053,15 +1080,17 @@ describe('接力题（S6）', () => {
     let staleAll = 0;
     let staleStepHit = 0;
     let staleSteps = 0;
+    /** 对数正态：中位数 median、对数标准差 sigma。 */
+    const logNormal = (random: () => number, median: number, sigma: number): number => median * Math.exp(sigma * (Math.sqrt(-2 * Math.log(1 - random())) * Math.cos(2 * Math.PI * random())));
     for (let seed = 1; seed <= 500; seed += 1) {
       const random = seeded(seed);
       // 真人：三步的耗时。
       let at = T;
       let ok = true;
       for (let step = 1; step <= CHAIN_STEPS; step += 1) {
-        const reaction = 250 + Math.round(-Math.log(1 - random()) * 900);
+        const reaction = Math.round(step === 1 ? 350 + logNormal(random, 1100, 0.3) : 250 + logNormal(random, 600, 0.3));
         at += reaction;
-        if (!judgeChainStepTiming({ issuedAt: at - reaction, arrivedAt: at, deadline: T + CHAIN_TTL_MS }).ok) ok = false;
+        if (!judgeChainStepTiming({ issuedAt: at - reaction, arrivedAt: at, deadline: T + CHAIN_TTL_MS, step }).ok) ok = false;
       }
       humanAll += 1;
       if (ok) humanPass += 1;
@@ -1202,5 +1231,305 @@ describe('处置决策', () => {
     assert.deepEqual(reasonsFor([]), []);
     assert.equal(shortHash('abc'), shortHash('abc'));
     assert.notEqual(shortHash('abc'), shortHash('abd'));
+  });
+});
+
+describe('交卷时间下限（按题型）', () => {
+  const T = 1_700_000_000_000;
+
+  it('下限：滑块/蓄力 150 毫秒；点字 900；接力第 1 步 900、之后 350；闪现 max(900, 提示 + 400)', () => {
+    assert.equal(answerFloorMs('slider'), 150);
+    assert.equal(answerFloorMs('hold'), 150);
+    assert.equal(answerFloorMs('click'), CLICK_ANSWER_MIN_MS);
+    assert.equal(answerFloorMs('chain', { step: 1 }), 900);
+    assert.equal(answerFloorMs('chain', { step: 2 }), 350);
+    assert.equal(answerFloorMs('chain', { step: 3 }), 350);
+    assert.equal(answerFloorMs('flash', { hintMs: 1200 }), 1200 + FLASH_AFTER_HINT_MIN_MS);
+    // 提示短到 400 毫秒时，900 毫秒的总下限仍然兜底（人还得反应）。
+    assert.equal(answerFloorMs('flash', { hintMs: 400 }), 900);
+    // 不传 step 时按第 1 步算（最严），不会因为少一个参数就放宽。
+    assert.equal(answerFloorMs('chain'), 900);
+  });
+
+  it('边界：差 1 毫秒就判太早，刚好等于下限算过', () => {
+    const judge = (kind: 'click' | 'slider' | 'flash', gap: number) => judgeAnswerFloor({ kind, issuedAt: T, arrivedAt: T + gap, hintMs: 1200 });
+    assert.deepEqual([judge('click', 900).ok, judge('click', 900).floorMs], [true, 900]);
+    assert.deepEqual([judge('click', 899).ok, judge('click', 899).gapMs], [false, 899]);
+    assert.equal(judge('slider', 150).ok, true, '滑块 150 毫秒不算早');
+    assert.equal(judge('slider', 149).ok, false);
+    assert.equal(judge('flash', 1599).ok, false, '闪现：提示 1200 + 400 = 1600');
+    assert.equal(judge('flash', 1600).ok, true);
+  });
+
+  /**
+   * 分布：这一条是「阈值会不会误伤真人」的核心。
+   * 点字题的实测（e2e 的 C2/H1/H3 场景 + test/shield.test.ts 里 humanClickTrail 的形态）：
+   * 真人从出题到交卷 1.5–3 秒；合成分布取「0.9 秒 + 对数正态（中位 1.5 秒）」，通过率应当接近 100%。
+   * 反过来，「知道答案、按固定 200 毫秒一步连点三下」的脚本必须全灭。
+   */
+  it('点字题：合成真人（中位 1.5 秒）100% 通过；200 毫秒连点的脚本 0% 通过', () => {
+    const seeded = (seed: number): (() => number) => {
+      let s = seed;
+      return () => ((s = (s * 1103515245 + 12345) % 2147483648) / 2147483648);
+    };
+    const logNormal = (random: () => number, median: number, sigma: number): number => median * Math.exp(sigma * (Math.sqrt(-2 * Math.log(1 - random())) * Math.cos(2 * Math.PI * random())));
+    let humanPass = 0;
+    let botPass = 0;
+    const human: number[] = [];
+    for (let seed = 1; seed <= 1000; seed += 1) {
+      const gap = Math.round(900 + logNormal(seeded(seed), 600, 0.35));
+      human.push(gap);
+      if (judgeAnswerFloor({ kind: 'click', issuedAt: T, arrivedAt: T + gap }).ok) humanPass += 1;
+      if (judgeAnswerFloor({ kind: 'click', issuedAt: T, arrivedAt: T + 200 }).ok) botPass += 1;
+    }
+    const sorted = [...human].sort((a, b) => a - b);
+    const p = (q: number): number => sorted[Math.floor(q * (sorted.length - 1))]!;
+    console.log(`      合成真人点字题耗时：p1 ${p(0.01)}ms，p50 ${p(0.5)}ms，p99 ${p(0.99)}ms；通过 ${humanPass}/1000；200 毫秒脚本通过 ${botPass}/1000`);
+    assert.equal(humanPass, 1000, '真人不该被 900 毫秒的下限挡住');
+    assert.equal(botPass, 0, '200 毫秒连点的脚本必须全灭');
+  });
+
+  it('闪现题：提示显示 1200 毫秒期间交卷一律不算（提示还没看完）', () => {
+    for (const gap of [0, 300, 700, 1199, 1599]) {
+      assert.equal(judgeAnswerFloor({ kind: 'flash', issuedAt: T, arrivedAt: T + gap, hintMs: 1200 }).ok, false, `${gap} 毫秒时交卷不该算`);
+    }
+    assert.equal(judgeAnswerFloor({ kind: 'flash', issuedAt: T, arrivedAt: T + 1600, hintMs: 1200 }).ok, true);
+  });
+});
+
+describe('逐击上报的到达时刻对照', () => {
+  it('真人：客户端间隔和服务端到达间隔一致（只有网络抖动）→ 不判', () => {
+    const clicks = [{ t: 1200 }, { t: 1800 }, { t: 2400 }];
+    const taps = [
+      { seq: 1, at: 1_000 },
+      { seq: 2, at: 1_000 + 600 + 40 },
+      { seq: 3, at: 1_000 + 1200 - 30 },
+    ];
+    const cmp = compareClickArrivals(clicks, taps);
+    assert.equal(cmp.compared, 2);
+    // 第一处差 40 毫秒（网络抖动），第二处差 70 毫秒，累计 110 毫秒。
+    assert.equal(cmp.deviationMs, 110);
+    assert.equal(cmp.worstMs, 70);
+    assert.equal(clickArrivalsSuspect(cmp), false);
+  });
+
+  it('伪造时间轴：客户端报 600 毫秒一下，服务端记录是连着发出去的 → 判可疑', () => {
+    const clicks = [{ t: 1200 }, { t: 1800 }, { t: 2400 }];
+    const taps = [
+      { seq: 1, at: 1_000 },
+      { seq: 2, at: 1_030 },
+      { seq: 3, at: 1_060 },
+    ];
+    const cmp = compareClickArrivals(clicks, taps);
+    assert.equal(cmp.compared, 2);
+    assert.equal(cmp.deviationMs, 1140);
+    assert.equal(clickArrivalsSuspect(cmp), true);
+    assert.match(describeClickArrivals(cmp), /累计偏差 1140 毫秒（比较了 2 处间隔）/);
+  });
+
+  it('没上报 / 只报了一半：不判（老版本 SDK 不受影响）', () => {
+    const clicks = [{ t: 100 }, { t: 700 }, { t: 1300 }];
+    assert.equal(clickArrivalsSuspect(compareClickArrivals(clicks, [])), false);
+    // 只报了第 1、2 次：能比较的只有一处，偏差 600 毫秒 < 800 → 不判。
+    assert.equal(clickArrivalsSuspect(compareClickArrivals(clicks, [{ seq: 1, at: 0 }, { seq: 2, at: 30 }])), false);
+    // 序号对不上（比如漏报了第 2 次）：第 1→2 这一处比较不了，跳过。
+    assert.equal(compareClickArrivals(clicks, [{ seq: 1, at: 0 }, { seq: 3, at: 40 }]).compared, 0);
+  });
+
+  it('容忍值：累计偏差刚好等于 800 毫秒不判，超过 1 毫秒就判', () => {
+    const clicks = [{ t: 0 }, { t: 500 }];
+    assert.equal(clickArrivalsSuspect(compareClickArrivals(clicks, [{ seq: 1, at: 0 }, { seq: 2, at: 500 - CLICK_SERVER_GAP_TOLERANCE_MS }])), false);
+    assert.equal(clickArrivalsSuspect(compareClickArrivals(clicks, [{ seq: 1, at: 0 }, { seq: 2, at: 500 - CLICK_SERVER_GAP_TOLERANCE_MS - 1 }])), true);
+  });
+});
+
+describe('网络层请求头指纹', () => {
+  /** 把 [名字, 值] 列表摊平成 rawHeaders 的形状。 */
+  const raw = (pairs: Array<[string, string]>): string[] => pairs.flat();
+
+  const CHROME = raw([
+    ['host', 'shop.example.com'],
+    ['connection', 'keep-alive'],
+    ['sec-ch-ua', '"Chromium";v="131", "Not_A Brand";v="24"'],
+    ['sec-ch-ua-mobile', '?0'],
+    ['sec-ch-ua-platform', '"Windows"'],
+    ['user-agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'],
+    ['accept', 'text/html,application/xhtml+xml'],
+    ['sec-fetch-site', 'none'],
+    ['sec-fetch-mode', 'navigate'],
+    ['sec-fetch-user', '?1'],
+    ['sec-fetch-dest', 'document'],
+    ['accept-encoding', 'gzip, deflate, br'],
+    ['accept-language', 'zh-CN,zh;q=0.9'],
+  ]);
+  const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+  it('桌面版 Chrome 的真实顺序：不命中任何工具，也不缺头', () => {
+    const fp = headerFingerprint(CHROME, CHROME_UA);
+    assert.equal(fp.tool, null);
+    assert.equal(fp.missingHints, false);
+    assert.deepEqual(headerOrderSignals(fp).map((s) => s.hit), [false]);
+    assert.equal(fp.order[0], 'host');
+    assert.equal(fp.order.length, 13);
+  });
+
+  it('三种典型工具顺序：curl / python-requests / Go 都能认出来', () => {
+    const curl = headerFingerprint(raw([['host', 'a'], ['user-agent', 'curl/8.5.0'], ['accept', '*/*']]), 'curl/8.5.0');
+    assert.equal(curl.tool, 'curl', JSON.stringify(curl.order));
+    const requests = headerFingerprint(
+      raw([['user-agent', 'python-requests/2.32.3'], ['accept-encoding', 'gzip, deflate'], ['accept', '*/*'], ['connection', 'keep-alive'], ['host', 'a']]),
+      'python-requests/2.32.3',
+    );
+    assert.equal(requests.tool, 'python-requests');
+    const go = headerFingerprint(raw([['host', 'a'], ['user-agent', 'Go-http-client/1.1'], ['accept-encoding', 'gzip']]), 'Go-http-client/1.1');
+    assert.equal(go.tool, 'Go net/http');
+    const okhttp = headerFingerprint(raw([['host', 'a'], ['connection', 'Keep-Alive'], ['accept-encoding', 'gzip'], ['user-agent', 'okhttp/4.12.0']]), 'okhttp/4.12.0');
+    assert.equal(okhttp.tool, 'OkHttp');
+    assert.match(headerOrderSignals(curl)[0]!.detail ?? '', /和 curl 的默认行为一致/);
+  });
+
+  it('伪造：UA 报桌面版 Chrome，头却按 curl 的顺序发 → 命中工具栈', () => {
+    const fp = headerFingerprint(raw([['host', 'a'], ['user-agent', CHROME_UA], ['accept', '*/*']]), CHROME_UA);
+    assert.equal(fp.tool, 'curl');
+    assert.equal(fp.missingHints, true, '同时还缺 Sec-CH-UA / Sec-Fetch');
+    const sig = headerOrderSignals(fp)[0]!;
+    assert.equal(sig.key, 'env.hdr');
+    assert.equal(sig.hit, true);
+    assert.equal(sig.weight, 45);
+  });
+
+  it('缺失：UA 说是桌面版 Chrome，但没有 Sec-CH-UA / Sec-Fetch-* → 可疑（30 分）', () => {
+    const fp = headerFingerprint(raw([['host', 'a'], ['connection', 'keep-alive'], ['user-agent', CHROME_UA], ['accept', 'text/html'], ['accept-language', 'zh-CN']]), CHROME_UA);
+    assert.equal(fp.tool, null, `不该认成工具栈：${JSON.stringify(fp.order)}`);
+    assert.equal(fp.missingHints, true);
+    assert.deepEqual(fp.missing, ['Sec-CH-UA', 'Sec-Fetch-Mode']);
+    const sig = headerOrderSignals(fp)[0]!;
+    assert.equal(sig.hit, true);
+    assert.equal(sig.weight, 30);
+    assert.match(sig.detail ?? '', /UA 声称是桌面版 Chrome/);
+  });
+
+  it('手机浏览器 / 别的内核不带 client hints 是正常的，不判', () => {
+    const iphone = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
+    const fp = headerFingerprint(raw([['host', 'a'], ['user-agent', iphone], ['accept', 'text/html']]), iphone);
+    assert.equal(fp.missingHints, false);
+    // 没有 rawHeaders（拿不到原始顺序）时按「没信息」处理：不判，但也算出了一个稳定的哈希。
+    const empty = headerFingerprint(null, CHROME_UA);
+    assert.equal(empty.order.length, 0);
+    assert.equal(empty.tool, null);
+    assert.equal(headerFingerprint(null, '').hash, empty.hash);
+  });
+
+  it('哈希稳定且区分顺序：同一组头换个顺序就是另一个指纹', () => {
+    const a = headerFingerprint(raw([['user-agent', 'x'], ['accept', '*/*']]), '');
+    const b = headerFingerprint(raw([['accept', '*/*'], ['user-agent', 'x']]), '');
+    assert.notEqual(a.hash, b.hash);
+    assert.equal(a.hash, headerFingerprint(raw([['user-agent', 'x'], ['accept', '*/*']]), '').hash);
+  });
+});
+
+describe('公开名单（数据中心 / Tor / 扫描器 UA）', () => {
+  it('清单是小的、格式对的、不含测试网段和私网（免得把测试和 e2e 全打成可疑）', () => {
+    assert.ok(DATACENTER_CIDRS.length > 50 && DATACENTER_CIDRS.length <= 500, `数据中心网段 ${DATACENTER_CIDRS.length} 条`);
+    assert.ok(TOR_EXIT_CIDRS.length >= 1 && TOR_EXIT_CIDRS.length <= 500);
+    assert.ok(SCANNER_UA_PATTERNS.length >= 5 && SCANNER_UA_PATTERNS.length <= 500);
+    const BAD = ['127.', '10.', '192.168.', '203.0.113.', '198.51.100.', '192.0.2.'];
+    for (const cidr of [...DATACENTER_CIDRS, ...TOR_EXIT_CIDRS]) {
+      assert.match(cidr, /^\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2}$/, `CIDR 格式：${cidr}`);
+      assert.equal(new Set([...DATACENTER_CIDRS, ...TOR_EXIT_CIDRS]).size, DATACENTER_CIDRS.length + TOR_EXIT_CIDRS.length, `不允许重复：${cidr}`);
+      for (const bad of BAD) assert.ok(!cidr.startsWith(bad), `名单里不该有测试/私网网段：${cidr}`);
+    }
+  });
+
+  const hit = (signals: Signal[], key: string) => signals.find((s) => s.key === key)!;
+  const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+  it('云厂商网段 +20，Tor 出口 +35，扫描器 UA +60；普通访客三项都不命中', () => {
+    const cloud = networkIntelSignals('52.12.34.56', UA);
+    assert.equal(hit(cloud, 'net.hosting').hit, true);
+    assert.equal(hit(cloud, 'net.hosting').weight, 20);
+    assert.equal(hit(cloud, 'net.tor').hit, false);
+    const tor = networkIntelSignals('185.220.101.7', UA);
+    assert.equal(hit(tor, 'net.tor').hit, true);
+    assert.equal(hit(tor, 'net.tor').weight, 35);
+    const scanner = networkIntelSignals('203.0.113.9', 'sqlmap/1.8.2#stable (https://sqlmap.org)');
+    assert.equal(hit(scanner, 'ua.scan').hit, true);
+    assert.equal(hit(scanner, 'ua.scan').weight, 60);
+    const clean = networkIntelSignals('203.0.113.9', UA);
+    assert.deepEqual(clean.map((s) => s.hit), [false, false, false]);
+    // 认不出 IP 时按「没命中」处理（不知道就不加分）。
+    assert.deepEqual(networkIntelSignals(null, UA).map((s) => s.hit), [false, false, false]);
+  });
+});
+
+describe('跨站点信誉（单进程内存）', () => {
+  const KEY = reputationKey('203.0.113.0/24', 'ua-hash-1');
+
+  it('10 分钟内失败满 3 次 → rep.farm 命中（25 分）；2 次不命中', () => {
+    const rep = new VisitorReputation({ now: () => 1_000_000 });
+    rep.noteFailure(KEY);
+    rep.noteFailure(KEY);
+    assert.equal(reputationSignals(rep.count(KEY)).find((s) => s.key === 'rep.farm')!.hit, false, '两次失败不加分');
+    rep.noteFailure(KEY);
+    const signals = reputationSignals(rep.count(KEY));
+    assert.equal(signals.find((s) => s.key === 'rep.farm')!.hit, true);
+    assert.equal(signals.find((s) => s.key === 'rep.farm')!.weight, 25);
+    assert.match(signals.find((s) => s.key === 'rep.farm')!.detail ?? '', /一共验证失败 3 次/);
+    assert.equal(rep.count(KEY).fails, REP_FAIL_THRESHOLD);
+  });
+
+  it('窗口是 10 分钟：过了窗口的失败不算，窗口内的还算', () => {
+    let now = 1_000_000;
+    const rep = new VisitorReputation({ now: () => now });
+    rep.noteFailure(KEY);
+    rep.noteFailure(KEY);
+    now += REP_WINDOW_MS - 1;
+    rep.noteFailure(KEY);
+    assert.equal(rep.count(KEY).fails, 3, '窗口内刚好还有效');
+    now += 2;
+    // 最早那两次已经滑出窗口，只剩第 3 次。
+    assert.equal(rep.count(KEY).fails, 1, '最早那两次已经滑出窗口');
+  });
+
+  it('验证通过（forgive）之后失败不再累计', () => {
+    const rep = new VisitorReputation({ now: () => 1_000_000 });
+    rep.noteFailure(KEY);
+    rep.noteFailure(KEY);
+    rep.forgive(KEY);
+    assert.equal(rep.count(KEY).fails, 0);
+    rep.noteRequest(KEY);
+    assert.equal(rep.count(KEY).requests, 1, '取题记录不受影响');
+  });
+
+  it('取题速率：10 分钟 20 次 → rep.rate 命中（15 分）', () => {
+    const rep = new VisitorReputation({ now: () => 1_000_000 });
+    for (let i = 0; i < 19; i += 1) rep.noteRequest(KEY);
+    assert.equal(reputationSignals(rep.count(KEY)).find((s) => s.key === 'rep.rate')!.hit, false);
+    rep.noteRequest(KEY);
+    assert.equal(reputationSignals(rep.count(KEY)).find((s) => s.key === 'rep.rate')!.hit, true);
+  });
+
+  it('并发：同一个访客 200 次并发记录一条不丢（计数就是 200）', async () => {
+    const rep = new VisitorReputation({ now: () => 1_000_000, maxEvents: 512 });
+    await Promise.all(Array.from({ length: 200 }, async () => rep.noteFailure(KEY)));
+    assert.equal(rep.count(KEY).fails, 200);
+    assert.equal(rep.size, 1, '同一个键只占一条');
+  });
+
+  it('清理：过期条目被 sweep 清掉，读的时候也会顺手清；条目数有上限', () => {
+    let now = 1_000_000;
+    const rep = new VisitorReputation({ now: () => now, maxEntries: 100 });
+    for (let i = 0; i < 50; i += 1) rep.noteFailure(`k${i}`);
+    assert.equal(rep.size, 50);
+    now += REP_WINDOW_MS + 1;
+    assert.equal(rep.count('k0').fails, 0, '过期之后读出来是 0');
+    assert.equal(rep.sweep(), 49, '其余 49 条被一次清掉（k0 在 count 时已经删了）');
+    assert.equal(rep.size, 0);
+    // 超过上限时淘汰最久没动过的，不会无限涨。
+    now += REP_WINDOW_MS + 1;
+    for (let i = 0; i < 120; i += 1) rep.noteFailure(`x${i}`);
+    assert.ok(rep.size <= 100, `条目数应被限制在 100 以内，实际 ${rep.size}`);
+    rep.reset();
+    assert.equal(rep.size, 0);
   });
 });

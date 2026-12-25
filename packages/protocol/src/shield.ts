@@ -282,6 +282,36 @@ export const CaptchaVerifyBody = Type.Object(
   { additionalProperties: false },
 );
 
+/**
+ * 逐击上报（可选）：页面每点一下就报一次，服务端只记下到达时刻。
+ * 交卷时把「服务端记下的到达间隔」和客户端上报的 clicks 对照（见 shield-core 的 clickarrivals.ts），
+ * 用来发现「时间轴是编的」的 bot。不报也不影响任何判定——老版本 SDK 不用改。
+ */
+export const CaptchaTapBody = Type.Object(
+  {
+    sitekey: SiteKey,
+    challengeId: Type.String({ minLength: 8, maxLength: 4096 }),
+    /** 第几次点击，从 1 开始，和交卷时 clicks 的下标 + 1 对应。 */
+    seq: Type.Integer({ minimum: 1, maximum: 12 }),
+    /** 点击位置（题面逻辑坐标）。现在只做记录，判定仍然用交卷时的 answer。 */
+    x: Type.Number(),
+    y: Type.Number(),
+  },
+  { additionalProperties: false },
+);
+export type CaptchaTapBody = Static<typeof CaptchaTapBody>;
+
+export const CaptchaTapResultSchema = Type.Object(
+  {
+    ok: Type.Boolean(),
+    /** 这个 seq 之前已经记过（客户端重试）：这次的到达时刻不采用。 */
+    duplicate: Type.Optional(Type.Boolean()),
+    error: Type.Optional(Type.Object({ code: Type.String(), message: Type.String() }, { additionalProperties: false })),
+  },
+  { additionalProperties: false },
+);
+export type CaptchaTapResult = Static<typeof CaptchaTapResultSchema>;
+
 export const CaptchaErrorCodeSchema = Type.Union([
   Type.Literal('invalid'),
   Type.Literal('expired'),

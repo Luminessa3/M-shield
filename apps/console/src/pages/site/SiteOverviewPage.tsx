@@ -10,12 +10,14 @@ import { KpiGrid } from '../../components/KpiGrid';
 import { CenteredLoading, ErrorState } from '../../components/Page';
 import { RangeSwitch, rangeFrom, rangeInfo, type RangePreset } from '../../components/range';
 import { TrafficChart } from '../../components/TrafficChart';
+import { useT } from '../../i18n';
 import { sitePath } from '../../sites/siteNav';
 import { ModeCard } from './overview/ModeCard';
 import type { SiteOutletContext } from './SiteLayout';
 
 /** 站点概览：指标卡、请求量图、处置模式和待办、最近事件。 */
 export function SiteOverviewPage() {
+  const t = useT();
   const { site } = useOutletContext<SiteOutletContext>();
   const navigate = useNavigate();
   const [preset, setPreset] = useState<RangePreset>('24h');
@@ -39,11 +41,11 @@ export function SiteOverviewPage() {
           type="error"
           showIcon
           style={{ marginBottom: 16 }}
-          message="最近 5 分钟有攻击迹象"
-          description="被挑战和被拒绝的请求占比很高。可以进入紧急模式，或者先看安全事件确认来源。"
+          message={t('最近 5 分钟有攻击迹象')}
+          description={t('被挑战和被拒绝的请求占比很高。可以进入紧急模式，或者先看安全事件确认来源。')}
           action={
             <Button danger size="small" onClick={() => navigate(`${sitePath(site.id, 'events')}?range=15m&actions=block&actions=silent&actions=light&actions=interactive`)}>
-              查看安全事件
+              {t('查看安全事件')}
             </Button>
           }
         />
@@ -51,7 +53,7 @@ export function SiteOverviewPage() {
 
       <KpiGrid loading={overview.isPending || series.isPending} totals={mine?.totals ?? EMPTY_TOTALS} quota={mine?.quota} onDrill={drill} />
 
-      <Card size="small" title="请求量" style={{ marginTop: 16 }} extra={<RangeSwitch value={preset} onChange={setPreset} />}>
+      <Card size="small" title={t('请求量')} style={{ marginTop: 16 }} extra={<RangeSwitch value={preset} onChange={setPreset} />}>
         {series.error ? (
           <ErrorState detail={errorMessage(series.error)} onRetry={() => void series.refetch()} />
         ) : (

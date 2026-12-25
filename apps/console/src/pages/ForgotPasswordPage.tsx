@@ -6,6 +6,7 @@ import { ApiError } from '../api/client';
 import { useAuthSettings, useForgotPassword, useResetPassword } from '../api/queries';
 import { CenteredLoading } from '../components/Page';
 import { useCountdown } from '../hooks/useCountdown';
+import { useT } from '../i18n';
 import { AuthCard } from './auth/AuthCard';
 import { authErrorText } from './auth/authErrors';
 import { useLeaveIfLoggedIn } from './auth/useLeaveIfLoggedIn';
@@ -25,6 +26,7 @@ const DEFAULT_RESEND_SECONDS = 60;
  * 两步放在同一张卡里：第二步还能重新发送，不用退回去重填邮箱。
  */
 export function ForgotPasswordPage() {
+  const t = useT();
   const navigate = useNavigate();
   const session = useLeaveIfLoggedIn();
   const settings = useAuthSettings();
@@ -68,7 +70,7 @@ export function ForgotPasswordPage() {
       setStep('reset');
     } catch (err) {
       // 邮箱没填好时字段下面已经标红了，这里只管接口报的错。
-      if (err instanceof ApiError) setError(authErrorText(err));
+      if (err instanceof ApiError) setError(authErrorText(err, t));
     }
   };
 
@@ -77,7 +79,7 @@ export function ForgotPasswordPage() {
     try {
       await requestCode(sentTo);
     } catch (err) {
-      if (err instanceof ApiError) setError(authErrorText(err));
+      if (err instanceof ApiError) setError(authErrorText(err, t));
     }
   };
 
@@ -87,9 +89,9 @@ export function ForgotPasswordPage() {
     reset.mutate(body, {
       onSuccess: () => {
         // 把提示和邮箱留给登录页：登录页会显示这句提示，并把邮箱预先填好。
-        navigate('/login', { replace: true, state: { notice: '密码已重置，请用新密码登录。', email: sentTo } });
+        navigate('/login', { replace: true, state: { notice: t('密码已重置，请用新密码登录。'), email: sentTo } });
       },
-      onError: (err) => setError(authErrorText(err)),
+      onError: (err) => setError(authErrorText(err, t)),
     });
   };
 
@@ -100,13 +102,13 @@ export function ForgotPasswordPage() {
       ) : settings.error || !settings.data ? (
         <Result
           status="warning"
-          title="暂时无法找回密码"
-          subTitle={settingsMissing ? '这个控制面没有找回密码功能。' : authErrorText(settings.error)}
+          title={t('暂时无法找回密码')}
+          subTitle={settingsMissing ? t('这个控制面没有找回密码功能。') : authErrorText(settings.error, t)}
           extra={
             <Space>
-              {settingsMissing ? null : <Button onClick={() => void settings.refetch()}>重试</Button>}
+              {settingsMissing ? null : <Button onClick={() => void settings.refetch()}>{t('重试')}</Button>}
               <Button type="primary" onClick={() => navigate('/login')}>
-                回登录页
+                {t('回登录页')}
               </Button>
             </Space>
           }
@@ -114,85 +116,91 @@ export function ForgotPasswordPage() {
       ) : !settings.data.emailConfigured ? (
         <Result
           status="info"
-          title="找回密码要用邮件服务"
-          subTitle="邮件服务未启用，请联系系统管理员重置密码。"
+          title={t('找回密码要用邮件服务')}
+          subTitle={t('邮件服务未启用，请联系系统管理员重置密码。')}
           extra={
             <Button type="primary" onClick={() => navigate('/login')}>
-              回登录页
+              {t('回登录页')}
             </Button>
           }
         />
       ) : (
         <>
           <Typography.Title level={5} style={{ marginTop: 0, marginBottom: 16 }}>
-            找回密码
+            {t('找回密码')}
           </Typography.Title>
           {error ? (
             <Alert type="error" showIcon message={error} style={{ marginBottom: 16 }} role="alert" />
           ) : null}
           {step === 'reset' ? (
             // 不管邮箱有没有注册都显示这句。服务端对这两种情况的响应是一样的，见 requestCode。
-            <Alert type="success" showIcon message="如果邮箱已注册，验证码已发送" description={`请查收发送到 ${sentTo} 的邮件（也看一下垃圾邮件）。一直收不到就联系房东：admin@sam03.org。`} style={{ marginBottom: 16 }} />
+            <Alert
+              type="success"
+              showIcon
+              message={t('如果邮箱已注册，验证码已发送')}
+              description={t('请查收发送到 {email} 的邮件（也看一下垃圾邮件）。一直收不到就联系房东：admin@sam03.org。', { email: sentTo })}
+              style={{ marginBottom: 16 }}
+            />
           ) : null}
 
           <Form<ResetForm> form={form} layout="vertical" requiredMark={false} onFinish={(values) => (step === 'email' ? void send() : submit(values))}>
             {step === 'email' ? (
               <>
-                <Form.Item name="email" label="邮箱" rules={[{ required: true, whitespace: true, message: '请输入邮箱' }, { type: 'email', message: '邮箱格式不对' }]} extra="填注册时用的邮箱。">
+                <Form.Item name="email" label={t('邮箱')} rules={[{ required: true, whitespace: true, message: t('请输入邮箱') }, { type: 'email', message: t('邮箱格式不对') }]} extra={t('填注册时用的邮箱。')}>
                   <Input autoComplete="username" autoFocus maxLength={254} />
                 </Form.Item>
                 <Button type="primary" htmlType="submit" block loading={forgot.isPending}>
-                  发送验证码
+                  {t('发送验证码')}
                 </Button>
                 <Typography.Text type="secondary" style={{ display: 'block', marginTop: 10, fontSize: 12 }}>
-                  收不到邮件？联系房东：<a href="mailto:admin@sam03.org">admin@sam03.org</a>
+                  {t('收不到邮件？联系房东：')}<a href="mailto:admin@sam03.org">admin@sam03.org</a>
                 </Typography.Text>
               </>
             ) : (
               <>
                 <div style={{ marginBottom: 16 }}>
-                  邮箱 <span className="mshield-mono">{sentTo}</span>
+                  {t('邮箱')} <span className="mshield-mono">{sentTo}</span>
                   <Button type="link" size="small" style={{ padding: 0, marginInlineStart: 8 }} onClick={() => setStep('email')}>
-                    换一个邮箱
+                    {t('换一个邮箱')}
                   </Button>
                 </div>
-                <Form.Item label="邮箱验证码" required style={{ marginBottom: 24 }}>
+                <Form.Item label={t('邮箱验证码')} required style={{ marginBottom: 24 }}>
                   <Space.Compact style={{ width: '100%' }}>
-                    <Form.Item name="code" noStyle rules={[{ required: true, whitespace: true, message: '请输入邮箱验证码' }, { min: 4, max: 12, message: '验证码是 4 到 12 个字符' }]}>
-                      <Input autoComplete="one-time-code" placeholder="邮件里的验证码" autoFocus maxLength={12} />
+                    <Form.Item name="code" noStyle rules={[{ required: true, whitespace: true, message: t('请输入邮箱验证码') }, { min: 4, max: 12, message: t('验证码是 4 到 12 个字符') }]}>
+                      <Input autoComplete="one-time-code" placeholder={t('邮件里的验证码')} autoFocus maxLength={12} />
                     </Form.Item>
                     <Button onClick={() => void resend()} loading={forgot.isPending} disabled={countdown.left > 0} style={{ width: 136 }}>
-                      {countdown.left > 0 ? `${countdown.left} 秒后重发` : '重新发送'}
+                      {countdown.left > 0 ? t('{n} 秒后重发', { n: countdown.left }) : t('重新发送')}
                     </Button>
                   </Space.Compact>
                 </Form.Item>
-                <Form.Item name="password" label="新密码" hasFeedback rules={[{ required: true, message: '请输入新密码' }, { min: 8, message: '至少 8 位' }, { max: 200, message: '最多 200 位' }]}>
+                <Form.Item name="password" label={t('新密码')} hasFeedback rules={[{ required: true, message: t('请输入新密码') }, { min: 8, message: t('至少 8 位') }, { max: 200, message: t('最多 200 位') }]}>
                   <Input.Password autoComplete="new-password" maxLength={200} />
                 </Form.Item>
                 <Form.Item
                   name="confirm"
-                  label="再输一次新密码"
+                  label={t('再输一次新密码')}
                   dependencies={['password']}
                   hasFeedback
                   rules={[
-                    { required: true, message: '请再输一次新密码' },
+                    { required: true, message: t('请再输一次新密码') },
                     ({ getFieldValue }) => ({
-                      validator: (_, value: string | undefined) => (!value || getFieldValue('password') === value ? Promise.resolve() : Promise.reject(new Error('两次输入的密码不一样'))),
+                      validator: (_, value: string | undefined) => (!value || getFieldValue('password') === value ? Promise.resolve() : Promise.reject(new Error(t('两次输入的密码不一样')))),
                     }),
                   ]}
                 >
                   <Input.Password autoComplete="new-password" maxLength={200} />
                 </Form.Item>
                 <Button type="primary" htmlType="submit" block loading={reset.isPending}>
-                  重置密码
+                  {t('重置密码')}
                 </Button>
               </>
             )}
           </Form>
           <div style={{ textAlign: 'center', marginTop: 12 }}>
-            想起密码了？{' '}
+            {t('想起密码了？')}{' '}
             <Button type="link" style={{ padding: 0 }} onClick={() => navigate('/login')}>
-              回登录页
+              {t('回登录页')}
             </Button>
           </div>
         </>

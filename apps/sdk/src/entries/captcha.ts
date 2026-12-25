@@ -3,6 +3,7 @@ import { ApiError, apiBaseFromScript, apiPost, askReveal } from '../common/api';
 import { BehaviorTracker } from '../common/behavior';
 import { BRAND, h, injectStyles, scriptTag, svgIcon } from '../common/dom';
 import { collectEnv } from '../common/env';
+import { currentLang, onLangChange, setLang, translator, type Lang, type T } from '../common/i18n';
 import { isPuzzleCancelled, renderChain, renderClickText, renderFlash, renderHold, renderSlider, type PuzzleAnswer } from '../common/puzzle';
 
 /**
@@ -17,6 +18,8 @@ import { isPuzzleCancelled, renderChain, renderClickText, renderFlash, renderHol
  * 也可以用脚本渲染：window.mshield.captcha.render(element, { sitekey, callback })，getResponse(id)、reset(id)。
  */
 import type { CaptchaSdk, WidgetOptions } from '../global';
+
+type WidgetState = 'idle' | 'running' | 'done' | 'error' | 'blocked';
 
 interface Widget {
   id: string;
@@ -34,18 +37,28 @@ interface Widget {
   run: number;
   /** 被限流时的倒计时。 */
   countdown: ReturnType<typeof setInterval> | null;
+  /**
+   * 这个组件用的语言。在出题之前就定下来并存住：外壳文案（「点击进行人机验证」）和题面提示
+   * 必须同一种语言，不能在取题往返期间被 navigator.language 或页面上后来的 setLang 改掉。
+   */
+  lang: Lang;
+  /** lang 对应的取词函数。 */
+  strings: T;
+  /** 当前画的是哪个状态（setLang 换语言时要按原状态重画外壳）。 */
+  state: WidgetState;
+  /** 外壳里那两处文字类的节点（品牌块、整行的读屏说明），换语言时一起换。 */
+  brand: HTMLElement;
+  row: HTMLElement;
 }
 
 const widgets = new Map<string, Widget>();
 let seq = 0;
-let nextId = (): string => `ms_captcha_${++seq}`;
+const nextId = (): string => `ms_captcha_${++seq}`;
 
-const TEXT_IDLE = '点击进行人机验证';
-const TEXT_RUNNING = '正在验证…';
-const TEXT_DONE = '验证成功';
-const TEXT_BLOCKED = '验证失败';
-const SUB_IDLE = '确认您是真人，不是自动化程序';
-const SUB_ERROR = '点击重试';
+/**
+ * 语言从 common/i18n 统一解析（data-lang → setLang → navigator.language）。
+ * 这个组件只在出题之前定一次语言并存进 widget，之后不再跟着 navigator 变。
+ */
 
 function findSitekey(el: HTMLElement): string {
   const own = el.getAttribute('data-sitekey');
@@ -84,8 +97,6 @@ function resolveHome(): string {
 }
 
 const HOME = resolveHome();
-/** 两个链接（logo + 「M-Shield」）是同一块品牌，读屏时念同一句话。 */
-const HOME_LABEL = 'M-Shield 人机验证，由 M-Shield 提供';
 
 /**
  * 品牌标志：盾牌 + 字母 M。M 用两笔折线画，笔画粗、轮廓简单，24×24 下仍能读出来。
@@ -102,18 +113,18 @@ const MARK_SVG = `
 /**
  * 右下角的品牌块：左边 24×24 的盾牌标志，右边两行——「M-Shield」和下面一行小字「隐私 · 帮助」。
  * 标志和「M-Shield」都指向官网首页（新标签页打开）；「隐私」「帮助」也是真链接，指向官网下的两个页面。
+ * 整块是一条链接，读屏念的说明（aria-label）也随语言变。
  */
-function buildBrand(): HTMLElement {
+function buildBrand(t: T): HTMLElement {
   const link = (href: string, attrs: Record<string, string> = {}, ...children: Array<Node | string>): HTMLElement =>
     h('a', { href, target: '_blank', rel: 'noopener noreferrer', ...attrs }, ...children);
-  const brand = link(HOME, { class: 'ms-captcha-brand', 'aria-label': HOME_LABEL }, svgIcon(MARK_SVG), h('b', {}, 'M-Shield'));
-  return h('div', { class: 'ms-captcha-logo' }, brand, h('div', { class: 'ms-captcha-links' }, link(`${HOME}/privacy`, {}, '隐私'), ' · ', link(`${HOME}/help`, {}, '帮助')));
+  const brand = link(HOME, { class: 'ms-captcha-brand', 'aria-label': t('brandAria') }, svgIcon(MARK_SVG), h('b', {}, 'M-Shield'));
+  return h('div', { class: 'ms-captcha-logo' }, brand, h('div', { class: 'ms-captcha-links' }, link(`${HOME}/privacy`, {}, t('privacy')), ' · ', link(`${HOME}/help`, {}, t('help'))));
 }
 
-type WidgetState = 'idle' | 'running' | 'done' | 'error' | 'blocked';
-
 function render(widget: Widget, state: WidgetState, message?: string): void {
-  const { box, text, sub, root } = widget;
+  const { box, text, sub, root, strings: t } = widget;
+  widget.state = state;
   root.classList.toggle('is-running', state === 'running');
   root.classList.toggle('is-done', state === 'done');
   root.classList.toggle('is-blocked', state === 'blocked');
@@ -121,8 +132,8 @@ function render(widget: Widget, state: WidgetState, message?: string): void {
   if (state === 'done') box.append(h('span', { class: 'ms-check' }));
   else if (state === 'running') box.append(h('span', { class: 'ms-spin' }));
   else if (state === 'blocked') box.append(h('span', { class: 'ms-cross' }));
-  text.textContent = state === 'idle' ? TEXT_IDLE : state === 'running' ? TEXT_RUNNING : state === 'done' ? TEXT_DONE : state === 'blocked' ? TEXT_BLOCKED : '验证未完成';
-  sub.textContent = state === 'error' || state === 'blocked' ? message ?? SUB_ERROR : state === 'done' ? '' : SUB_IDLE;
+  text.textContent = state === 'idle' ? t('idle') : state === 'running' ? t('running') : state === 'done' ? t('done') : state === 'blocked' ? t('blocked') : t('incomplete');
+  sub.textContent = state === 'error' || state === 'blocked' ? message ?? t('subRetry') : state === 'done' ? '' : t('subIdle');
 }
 
 function stopCountdown(widget: Widget): void {
@@ -131,11 +142,11 @@ function stopCountdown(widget: Widget): void {
 }
 
 /** 把剩余秒数说成一句话。 */
-function waitText(seconds: number): string {
-  if (seconds < 60) return `${seconds} 秒后可以重试`;
+function waitText(seconds: number, t: T): string {
+  if (seconds < 60) return t('waitSec', { n: seconds });
   const minutes = Math.floor(seconds / 60);
   const rest = seconds % 60;
-  return rest === 0 ? `${minutes} 分钟后可以重试` : `${minutes} 分 ${String(rest).padStart(2, '0')} 秒后可以重试`;
+  return rest === 0 ? t('waitMin', { n: minutes }) : t('waitMinSec', { m: minutes, s: String(rest).padStart(2, '0') });
 }
 
 /**
@@ -151,10 +162,10 @@ function blockWidget(widget: Widget, retryAfterSec?: number): void {
     const left = Math.max(0, Math.ceil((until - Date.now()) / 1000));
     if (left === 0) {
       stopCountdown(widget);
-      render(widget, 'error', '现在可以重试了');
+      render(widget, 'error', widget.strings('retryNow'));
       return;
     }
-    render(widget, 'blocked', waitText(left));
+    render(widget, 'blocked', waitText(left, widget.strings));
   };
   tick();
   widget.countdown = setInterval(tick, 1000);
@@ -163,11 +174,14 @@ function blockWidget(widget: Widget, retryAfterSec?: number): void {
 
 function build(el: HTMLElement, options: WidgetOptions & { sitekey: string }): Widget {
   const id = nextId();
+  // 语言在画外壳之前就定下来：这个组件的 lang、strings 之后不再变（除非页面上显式调了 setLang）。
+  const lang = currentLang(options.lang ?? el.getAttribute('data-lang'));
+  const t = translator(lang);
   const box = h('div', { class: 'ms-captcha-box' });
-  const text = h('div', { class: 'ms-captcha-text' }, TEXT_IDLE);
-  const sub = h('div', { class: 'ms-captcha-sub' }, SUB_IDLE);
-  const logo = buildBrand();
-  const row = h('div', { class: 'ms-captcha-row', role: 'button', tabindex: '0', 'aria-label': TEXT_IDLE }, box, h('div', { class: '', style: 'flex:1' }, text, sub), logo);
+  const text = h('div', { class: 'ms-captcha-text' }, t('idle'));
+  const sub = h('div', { class: 'ms-captcha-sub' }, t('subIdle'));
+  const logo = buildBrand(t);
+  const row = h('div', { class: 'ms-captcha-row', role: 'button', tabindex: '0', 'aria-label': t('idle') }, box, h('div', { class: '', style: 'flex:1' }, text, sub), logo);
   const pop = h('div', { class: 'ms-pop', style: 'display:none' });
   const input = h('input', { type: 'hidden', name: options.responseName ?? 'mshield-captcha-response' });
   const root = h('div', { class: 'ms-captcha', 'data-mshield-widget': id }, row, pop);
@@ -189,6 +203,11 @@ function build(el: HTMLElement, options: WidgetOptions & { sitekey: string }): W
     timer: null,
     run: 0,
     countdown: null,
+    lang,
+    strings: t,
+    state: 'idle',
+    brand: logo,
+    row,
   };
   widget.tracker.attach();
   const run = (): void => void verify(widget);
@@ -250,6 +269,7 @@ async function submit(widget: Widget, challenge: CaptchaChallenge, answer: Puzzl
  */
 async function verify(widget: Widget): Promise<void> {
   if (widget.root.classList.contains('is-running') || widget.token || widget.countdown) return;
+  const t = widget.strings;
   const run = ++widget.run;
   // 编号变了说明有人点了「换一题」或 reset，这一轮作废。
   const stale = (): boolean => run !== widget.run;
@@ -289,32 +309,42 @@ async function verify(widget: Widget): Promise<void> {
       widget.pop.replaceChildren(inner);
       widget.pop.style.display = 'block';
       const abort = new AbortController();
-      const refresh = h('button', { type: 'button' }, '换一题');
+      const refresh = h('button', { type: 'button' }, t('refresh'));
       // 「换一题」= 中止当前这道题（题目还在加载图片时也可以），然后回到循环开头重新取题。不计入失败次数。
       refresh.onclick = (): void => abort.abort();
       // 点字题的标题和「换一题」在这一行；题目自己不再画标题（headless），「撤销」在题面下方。
       const title =
-        challenge.kind === 'slider' ? '拖动滑块完成拼图' : challenge.kind === 'hold' ? '按住按钮，指针进入高亮区时松手' : challenge.kind === 'chain' ? '按顺序完成每一步' : challenge.kind === 'flash' ? '记住提示，按顺序点击' : '点字验证';
+        challenge.kind === 'slider'
+          ? t('titleSlider')
+          : challenge.kind === 'hold'
+            ? t('titleHold')
+            : challenge.kind === 'chain'
+              ? t('titleChain')
+              : challenge.kind === 'flash'
+                ? t('titleFlash')
+                : t('titleClickText');
       const head = h('div', { class: 'ms-pop-head' }, h('b', {}, title), refresh);
       const box = h('div');
       inner.append(head, box);
+      // 题目内部的所有文案也走同一份语言包：lang 传下去，题面和外壳不会各说一种语言。
+      const puzzleOptions = { signal: abort.signal, latencyMs: latency, lang: widget.lang };
       const renderPuzzle: Promise<PuzzleAnswer> =
         challenge.kind === 'slider' && challenge.slider
-          ? renderSlider(box, challenge.slider, origin, { signal: abort.signal, latencyMs: latency })
+          ? renderSlider(box, challenge.slider, origin, puzzleOptions)
           : challenge.kind === 'click-text' && challenge.clickText
-            ? renderClickText(box, challenge.clickText, origin, { signal: abort.signal, headless: true })
+            ? renderClickText(box, challenge.clickText, origin, { ...puzzleOptions, headless: true })
             : challenge.kind === 'chain' && challenge.chain
-              ? renderChain(box, challenge.chain, origin, { signal: abort.signal, headless: true })
+              ? renderChain(box, challenge.chain, origin, { ...puzzleOptions, headless: true })
               : challenge.kind === 'flash' && challenge.flash
                 ? renderFlash(box, challenge.flash, origin, {
-                    signal: abort.signal,
+                    ...puzzleOptions,
                     headless: true,
                     // 「再看一次」记在服务端：这里发一个单独的请求，不是交卷。
                     reveal: (seq) => askReveal({ api, sitekey: widget.options.sitekey, challengeId: challenge.challengeId, seq, behavior: widget.tracker.report() }),
                   })
                 : challenge.kind === 'hold' && challenge.hold
-                  ? renderHold(box, challenge.hold, { signal: abort.signal, latencyMs: latency })
-                  : Promise.reject(new Error('题目类型不支持'));
+                  ? renderHold(box, challenge.hold, puzzleOptions)
+                  : Promise.reject(new Error(t('kindUnsupportedShort')));
       let answer: PuzzleAnswer;
       try {
         answer = await renderPuzzle;
@@ -351,12 +381,12 @@ async function verify(widget: Widget): Promise<void> {
         blockWidget(widget, result.retryAfterSec);
         return;
       }
-      render(widget, 'error', result.error === 'rate-limited' ? '请求太频繁，稍后再试' : '没有通过，点击重试');
+      render(widget, 'error', result.error === 'rate-limited' ? t('tooFast') : t('notPassed'));
       widget.options['error-callback']?.(result.error ?? 'invalid');
       return;
     }
     if (stale()) return;
-    render(widget, 'error', '尝试次数过多，稍后再试');
+    render(widget, 'error', t('tooMany'));
   } catch (err) {
     if (stale()) return;
     // 取题或交卷时被拦。限时拦截（连错到上限等，服务端说了还要等多久）：显示倒计时。
@@ -364,14 +394,14 @@ async function verify(widget: Widget): Promise<void> {
       blockWidget(widget, err.retryAfterSec);
       return;
     }
+    const t = widget.strings;
     const message =
-      err instanceof ApiError && err.code === 'blocked'
-        ? '没有通过，点击重试' // 被拒但不是限时的（比如环境里有自动化工具的痕迹）：不显示倒计时，按没通过处理。
+      err instanceof ApiError && err.code === 'blocked'        ? t('notPassed') // 被拒但不是限时的（比如环境里有自动化工具的痕迹）：不显示倒计时，按没通过处理。
         : err instanceof ApiError && err.code === 'rate-limited'
-          ? '请求太频繁，稍后再试'
+          ? t('tooFast')
           : err instanceof Error && err.message.includes('HTTP')
-            ? '网络异常，点击重试'
-            : '出现错误，点击重试';
+            ? t('errNetwork')
+            : t('errGeneric');
     render(widget, 'error', message);
     widget.options['error-callback']?.(err instanceof Error ? err.message : 'error');
   }
@@ -443,7 +473,35 @@ const sdk: CaptchaSdk = {
     widgets.delete(w.id);
     w.root.remove();
   },
+  setLang(lang) {
+    // 换语言＝把页面上的组件重画一遍（重画在下面 onLangChange 里统一做）。
+    return setLang(lang);
+  },
+  getLang() {
+    return [...widgets.values()][0]?.lang ?? currentLang();
+  },
 };
+
+/**
+ * 页面中途调 setLang()（比如站长的语言切换）：把已经画出来的组件外壳换成新语言。
+ * 已经打开的那道题不重画——题面里的字和提示是跟着这一道题画的，中途换掉等于把题目改了；
+ * 关掉弹层再点一次就是新语言。所以这里只换外壳的品牌块、读屏说明和状态文字。
+ */
+onLangChange((next) => {
+  for (const w of widgets.values()) {
+    w.lang = next;
+    w.strings = translator(next);
+    const fresh = buildBrand(w.strings);
+    // 品牌块里是链接：换了新节点要把「别把点击冒泡到整行」的拦截重新挂上，否则点「隐私」会顺带触发验证。
+    fresh.addEventListener('click', (e) => e.stopPropagation());
+    fresh.addEventListener('keydown', (e) => e.stopPropagation());
+    w.brand.replaceWith(fresh);
+    w.brand = fresh;
+    w.row.setAttribute('aria-label', w.strings('idle'));
+    // 只有这几种状态属于「界面文案」。验证中、已通过、被限流那几处写的是实际状态，改了会和状态打架。
+    if (w.state === 'idle' || w.state === 'error') render(w, w.state);
+  }
+});
 
 window.mshieldCaptcha = sdk;
 window.mshield = Object.assign(window.mshield ?? {}, { captcha: sdk });

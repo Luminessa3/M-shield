@@ -17,6 +17,10 @@ export interface SiteTabDef {
   key: SiteTabKey;
   /** 相对站点根路径的后缀。概览是空串。 */
   path: string;
+  /**
+   * 中文原文，同时充当翻译 key（见 i18n/index.tsx）：渲染时统一过一遍 t()。
+   * 不在这里直接放翻译结果，是因为这张表在模块加载时就固定了，那会儿还没有当前语言。
+   */
   label: string;
   icon: ReactNode;
   /** false 表示这个页面还没开发，菜单里置灰并标出阶段。 */

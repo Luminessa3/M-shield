@@ -1,15 +1,31 @@
 import { RouterProvider } from 'react-router';
 import { App as AntdApp, ConfigProvider, theme as antdTheme } from 'antd';
+import deDE from 'antd/locale/de_DE';
+import enUS from 'antd/locale/en_US';
+import esES from 'antd/locale/es_ES';
+import frFR from 'antd/locale/fr_FR';
+import jaJP from 'antd/locale/ja_JP';
+import koKR from 'antd/locale/ko_KR';
+import ptBR from 'antd/locale/pt_BR';
+import ruRU from 'antd/locale/ru_RU';
 import zhCN from 'antd/locale/zh_CN';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import zhTW from 'antd/locale/zh_TW';
 import dayjs from 'dayjs';
 import 'dayjs/locale/zh-cn';
+import 'dayjs/locale/zh-tw';
+import 'dayjs/locale/ja';
+import 'dayjs/locale/ko';
+import 'dayjs/locale/es';
+import 'dayjs/locale/pt-br';
+import 'dayjs/locale/fr';
+import 'dayjs/locale/de';
+import 'dayjs/locale/ru';import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { router } from './router';
 import { UNAUTHORIZED_EVENT, isTransientError } from './api/client';
 import { ThemeContext } from './theme';
-
-dayjs.locale('zh-cn');
+import { I18nProvider, useLocale, type Locale } from './i18n';
+import { setFmtLocale } from './components/fmt';
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -36,8 +52,40 @@ function readTheme(): 'light' | 'dark' {
   return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
 
-export function App() {
+/** antd 自己的文案（分页器、日期面板、表格空态、上传提示……）也要跟着语言走。 */
+const ANTD: Record<Locale, typeof zhCN> = {
+  'zh-CN': zhCN,
+  'zh-TW': zhTW,
+  en: enUS,
+  ja: jaJP,
+  ko: koKR,
+  es: esES,
+  'pt-BR': ptBR,
+  fr: frFR,
+  de: deDE,
+  ru: ruRU,
+};
+
+/** dayjs 的语言标识和我们的不一样（pt-BR → pt-br，zh-CN → zh-cn）。 */
+const DAYJS: Record<Locale, string> = {
+  'zh-CN': 'zh-cn',
+  'zh-TW': 'zh-tw',
+  en: 'en',
+  ja: 'ja',
+  ko: 'ko',
+  es: 'es',
+  'pt-BR': 'pt-br',
+  fr: 'fr',
+  de: 'de',
+  ru: 'ru',
+};
+
+function ThemedApp() {
   const [mode, setMode] = useState<'light' | 'dark'>(readTheme);
+  const { locale } = useLocale();
+  // 格式化函数（fmt.ts）不是组件，拿不到 context：在渲染时把语言写进去，它和界面永远同步。
+  setFmtLocale(locale);
+  dayjs.locale(DAYJS[locale]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = mode;
@@ -70,7 +118,7 @@ export function App() {
 
   return (
     <ThemeContext.Provider value={useMemo(() => ({ mode, toggle }), [mode, toggle])}>
-      <ConfigProvider locale={zhCN} theme={themeConfig}>
+      <ConfigProvider locale={ANTD[locale]} theme={themeConfig}>
         <AntdApp>
           <QueryClientProvider client={queryClient}>
             <RouterProvider router={router} />
@@ -78,5 +126,13 @@ export function App() {
         </AntdApp>
       </ConfigProvider>
     </ThemeContext.Provider>
+  );
+}
+
+export function App() {
+  return (
+    <I18nProvider>
+      <ThemedApp />
+    </I18nProvider>
   );
 }

@@ -8,6 +8,7 @@
  * 形状以协议包为准：条件都收在 `conditions` 里（没写的条件不参与判断），能同时限定多个条件。
  */
 import { MAX_SITE_RULES, type RuleAction, type SiteRule } from '@mshield/protocol';
+import type { TFn } from '../../../i18n';
 
 /** 界面上的写法就是协议里的写法：一条自定义规则。 */
 export type CustomRule = SiteRule;
@@ -17,6 +18,7 @@ export const CUSTOM_RULE_LIMIT = MAX_SITE_RULES;
 
 export const HTTP_METHODS: readonly string[] = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'];
 
+/** 动作的显示名和说明：label / hint 都是中文原文（翻译 key），渲染时过 t()。 */
 export const CUSTOM_RULE_ACTION_META: Readonly<Record<RuleAction, { label: string; color: string; hint: string }>> = {
   block: { label: '拒绝', color: 'error', hint: '命中就直接拒绝，连验证页都不给。' },
   challenge: { label: '至少交互验证', color: 'purple', hint: '命中就至少要做滑块或点字，访客过一遍才能进。适合登录、下单这类接口。' },
@@ -74,41 +76,41 @@ export function hasCondition(rule: CustomRule): boolean {
 }
 
 /** 保存前能不能点。返回空数组表示没问题；否则每条都是给人看的一句话。 */
-export function ruleProblems(rule: CustomRule): string[] {
+export function ruleProblems(rule: CustomRule, t: TFn): string[] {
   const problems: string[] = [];
   const c = rule.conditions;
-  if (!hasCondition(rule)) problems.push('至少要填一个条件：路径、方法、UA、IP、国家、ASN 里至少一项。');
+  if (!hasCondition(rule)) problems.push(t('至少要填一个条件：路径、方法、UA、IP、国家、ASN 里至少一项。'));
   if (c.path?.type === 'regex') {
     try {
       new RegExp(c.path.value);
     } catch {
-      problems.push('路径正则编译不过，检查一下括号和转义。');
+      problems.push(t('路径正则编译不过，检查一下括号和转义。'));
     }
   }
-  if (c.path?.type === 'prefix' && !c.path.value.startsWith('/')) problems.push('路径前缀要以 / 开头，比如 /admin。');
-  if (c.country !== undefined && !/^[A-Z]{2}$/.test(c.country)) problems.push('国家填两位代码，比如 CN、US。');
-  if (c.ip !== undefined && !isIpOrCidr(c.ip)) problems.push('IP 填单个地址（1.2.3.4）或网段（1.2.3.0/24）；IPv6 直接填。');
+  if (c.path?.type === 'prefix' && !c.path.value.startsWith('/')) problems.push(t('路径前缀要以 / 开头，比如 /admin。'));
+  if (c.country !== undefined && !/^[A-Z]{2}$/.test(c.country)) problems.push(t('国家填两位代码，比如 CN、US。'));
+  if (c.ip !== undefined && !isIpOrCidr(c.ip)) problems.push(t('IP 填单个地址（1.2.3.4）或网段（1.2.3.0/24）；IPv6 直接填。'));
   if (c.asn !== undefined && (!Number.isInteger(c.asn) || c.asn < 0 || c.asn > 4_294_967_295)) {
-    problems.push('ASN 是 0 到 4294967295 之间的整数，比如 13335。');
+    problems.push(t('ASN 是 0 到 4294967295 之间的整数，比如 13335。'));
   }
   return problems;
 }
 
 /** 列表里那一列条件摘要：每条都是一个短语，和抽屉里的字段一一对应。 */
-export function conditionTexts(rule: CustomRule): string[] {
+export function conditionTexts(rule: CustomRule, t: TFn): string[] {
   const out: string[] = [];
   const c = rule.conditions;
-  if (c.path) out.push(c.path.type === 'regex' ? `路径正则 ${c.path.value}` : `路径前缀 ${c.path.value}`);
-  if (c.methods && c.methods.length > 0) out.push(`方法 ${c.methods.join('、')}`);
-  if (c.ua) out.push(`UA ${c.ua.mode === 'include' ? '包含' : '不包含'} ${c.ua.value}`);
+  if (c.path) out.push(c.path.type === 'regex' ? t('路径正则 {value}', { value: c.path.value }) : t('路径前缀 {value}', { value: c.path.value }));
+  if (c.methods && c.methods.length > 0) out.push(t('方法 {methods}', { methods: c.methods.join(' ') }));
+  if (c.ua) out.push(t('UA {mode} {value}', { mode: c.ua.mode === 'include' ? t('包含') : t('不包含'), value: c.ua.value }));
   if (c.ip !== undefined) out.push(`IP ${c.ip}`);
-  if (c.country !== undefined) out.push(`国家 ${c.country}`);
+  if (c.country !== undefined) out.push(t('国家 {value}', { value: c.country }));
   if (c.asn !== undefined) out.push(`ASN ${c.asn}`);
   return out;
 }
 
 /** 给无障碍名字和提示用的一句话。 */
-export function describeRule(rule: CustomRule): string {
-  const texts = conditionTexts(rule);
-  return texts.length > 0 ? texts.join('；') : '没有条件';
+export function describeRule(rule: CustomRule, t: TFn): string {
+  const texts = conditionTexts(rule, t);
+  return texts.length > 0 ? texts.join(t('；')) : t('没有条件');
 }

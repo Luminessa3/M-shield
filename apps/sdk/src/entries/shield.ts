@@ -4,6 +4,7 @@ import { askReveal, apiBaseFromScript } from '../common/api';
 import { BehaviorTracker } from '../common/behavior';
 import { h, injectStyles } from '../common/dom';
 import { runShieldFlow, type FlowHandlers, type FlowResult } from '../common/flow';
+import { currentLang, translator, type Lang, type T } from '../common/i18n';
 import { renderChain, renderClickText, renderFlash, renderHold, renderSlider } from '../common/puzzle';
 import { noteReload } from '../common/reload';
 import type { MShieldSdk } from '../global';
@@ -105,10 +106,10 @@ function removeCookie(name: string): void {
 // ---------- 界面 ----------
 
 /** 页面自己留的容器：<div data-mshield-challenge></div>。有它就把界面画在里面（网站自己的验证页）；没有就画一个浮层。 */
-function mountHost(): HTMLElement {
+function mountHost(t: T): HTMLElement {
   const existing = document.querySelector<HTMLElement>('[data-mshield-challenge]');
   if (existing) return existing;
-  const overlay = h('div', { class: 'ms-overlay', role: 'dialog', 'aria-label': '安全验证' });
+  const overlay = h('div', { class: 'ms-overlay', role: 'dialog', 'aria-label': t('overlayAria') });
   const card = h('div', { class: 'ms-overlay-card' });
   overlay.append(card);
   (document.body ?? document.documentElement).append(overlay);
@@ -122,13 +123,14 @@ function dismissHost(host: HTMLElement): void {
   else host.replaceChildren();
 }
 
-function makeHandlers(opts: Options, tracker: BehaviorTracker, title: string): FlowHandlers {
+function makeHandlers(opts: Options, tracker: BehaviorTracker, title: string, lang: Lang): FlowHandlers {
+  const t = translator(lang);
   let host: HTMLElement | null = null;
   let statusEl: HTMLElement | null = null;
   const ensureHost = (): HTMLElement => {
     if (!host) {
-      host = mountHost();
-      host.append(h('h2', {}, title), h('p', { class: 'ms-desc' }, '为了保护网站安全，请完成验证。'), statusEl = h('div', { class: 'ms-status', style: 'display:flex;align-items:center;gap:10px;margin:0 0 12px' }, h('span', { class: 'ms-spinner', style: 'width:18px;height:18px;border-radius:50%;border:2px solid #e5e7eb;border-top-color:#3b6cf6;animation:ms-rot .8s linear infinite' }), h('span', { class: 'ms-status-text' })));
+      host = mountHost(t);
+      host.append(h('h2', {}, title), h('p', { class: 'ms-desc' }, t('shieldDesc')), statusEl = h('div', { class: 'ms-status', style: 'display:flex;align-items:center;gap:10px;margin:0 0 12px' }, h('span', { class: 'ms-spinner', style: 'width:18px;height:18px;border-radius:50%;border:2px solid #e5e7eb;border-top-color:#3b6cf6;animation:ms-rot .8s linear infinite' }), h('span', { class: 'ms-status-text' })));
     }
     return host;
   };
@@ -150,27 +152,24 @@ function makeHandlers(opts: Options, tracker: BehaviorTracker, title: string): F
       }
       box.replaceChildren();
       // 蓄力题自己画「第几轮」的提示；滑块、点字没过时给一句「再试一次」。
-      if (retry && challenge.kind !== 'hold') box.append(h('div', { class: 'ms-hint', style: 'color:#b45309;margin:0 0 8px;text-align:left' }, challenge.kind === 'slider' ? '没有对准，再试一次。' : '没有点对，再试一次。'));
+      if (retry && challenge.kind !== 'hold') box.append(h('div', { class: 'ms-hint', style: 'color:#b45309;margin:0 0 8px;text-align:left' }, challenge.kind === 'slider' ? t('retrySliderTip') : t('retryClickTip')));
       const inner = h('div');
       box.append(inner);
       const origin = new URL(opts.api, location.href).origin;
-      if (challenge.kind === 'slider' && challenge.slider) return renderSlider(inner, challenge.slider, origin);
-      if (challenge.kind === 'click-text' && challenge.clickText) return renderClickText(inner, challenge.clickText, origin);
-      if (challenge.kind === 'chain' && challenge.chain) return renderChain(inner, challenge.chain, origin);
-      if (challenge.kind === 'flash' && challenge.flash) return renderFlash(inner, challenge.flash, origin, { reveal: (seq) => askReveal({ api: opts.api, sitekey: opts.sitekey, challengeId: challenge.challengeId, seq, behavior: tracker.report() }) });
-      if (challenge.kind === 'hold' && challenge.hold) return renderHold(inner, challenge.hold, { latencyMs });
-      throw new Error('题目类型不支持。');
+      if (challenge.kind === 'slider' && challenge.slider) return renderSlider(inner, challenge.slider, origin, { lang });
+      if (challenge.kind === 'click-text' && challenge.clickText) return renderClickText(inner, challenge.clickText, origin, { lang });
+      if (challenge.kind === 'chain' && challenge.chain) return renderChain(inner, challenge.chain, origin, { lang });
+      if (challenge.kind === 'flash' && challenge.flash) return renderFlash(inner, challenge.flash, origin, { lang, reveal: (seq) => askReveal({ api: opts.api, sitekey: opts.sitekey, challengeId: challenge.challengeId, seq, behavior: tracker.report() }) });
+      if (challenge.kind === 'hold' && challenge.hold) return renderHold(inner, challenge.hold, { latencyMs, lang });
+      throw new Error(t('kindUnsupportedShort'));
     },
   };
 }
 
-function showError(message: string): void {
-  const host = mountHost();
-  host.replaceChildren(h('h2', {}, '暂时无法进入'), h('div', { class: 'ms-msg' }, message), h('p', { class: 'ms-hint' }, '如果一直无法通过，请联系网站管理员。'));
+function showError(message: string, t: T): void {
+  const host = mountHost(t);
+  host.replaceChildren(h('h2', {}, t('cannotEnter')), h('div', { class: 'ms-msg' }, message), h('p', { class: 'ms-hint' }, t('contactAdmin')));
 }
-
-const COOKIE_NOT_SAVED = '验证已通过，但浏览器没有保存验证结果。请允许本站使用 Cookie，然后手动刷新。';
-const TOO_MANY_RELOADS = '验证已通过，但网站没有接受验证结果，暂时无法进入。请过一分钟再刷新；如果一直这样，请联系网站管理员。';
 
 /**
  * 在网站自己的验证页上验证通过了，要刷新页面让网站后端看到 Cookie。刷新之前先确认两件事，
@@ -179,10 +178,10 @@ const TOO_MANY_RELOADS = '验证已通过，但网站没有接受验证结果，
  *   2. 这一分钟内因为验证通过而自动刷新的次数还没到上限。到了上限说明刷新之后又被要求验证
  *      （多半是网站后端不认这个令牌：密钥或站点标识配错了），再刷就是死循环。
  */
-function leaveChallengePage(cookieName: string, token: string): void {
-  if (readCookie(cookieName) !== token) showError(COOKIE_NOT_SAVED);
+function leaveChallengePage(cookieName: string, token: string, t: T): void {
+  if (readCookie(cookieName) !== token) showError(t('cookieNotSaved'), t);
   else if (noteReload()) location.reload();
-  else showError(TOO_MANY_RELOADS);
+  else showError(t('tooManyReloads'), t);
 }
 
 // ---------- 入口 ----------
@@ -191,6 +190,8 @@ function main(): void {
   const opts = readOptions();
   if (!opts) return;
   injectStyles();
+  const lang = currentLang();
+  const t = translator(lang);
   const tracker = new BehaviorTracker();
   tracker.attach();
   const passCallbacks: Array<(token: string) => void> = [];
@@ -200,7 +201,7 @@ function main(): void {
     if (running) return running;
     running = (async (): Promise<string> => {
       const existing = readCookie(opts.cookieName);
-      const result: FlowResult = await runShieldFlow({ api: opts.api, sitekey: opts.sitekey, page: location.href, token: existing ?? undefined, behavior: tracker, handlers: makeHandlers(opts, tracker, '正在验证您的访问') });
+      const result: FlowResult = await runShieldFlow({ api: opts.api, sitekey: opts.sitekey, page: location.href, token: existing ?? undefined, behavior: tracker, lang, handlers: makeHandlers(opts, tracker, t('verifyingTitle'), lang) });
       if (result.ok) {
         writeCookie(opts.cookieName, result.token, result.expiresAt);
         for (const cb of passCallbacks) {
@@ -218,12 +219,12 @@ function main(): void {
           location.replace(target.toString());
         } else if (document.querySelector('[data-mshield-challenge]')) {
           // 网站自己的验证页：验证完了要重新加载，让网站后端看到 Cookie。
-          leaveChallengePage(opts.cookieName, result.token);
+          leaveChallengePage(opts.cookieName, result.token, t);
         }
         return result.token;
       }
-      if (result.reason === 'blocked') showError(result.message);
-      else showError(`${result.message} 请刷新页面重试。`);
+      if (result.reason === 'blocked') showError(result.message, t);
+      else showError(`${result.message} ${t('retryRefresh')}`, t);
       throw new Error(result.message);
     })().finally(() => {
       running = null;

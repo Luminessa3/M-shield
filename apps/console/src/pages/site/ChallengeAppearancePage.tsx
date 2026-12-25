@@ -5,10 +5,16 @@ import type { ChallengeAppearance, PolicyDocument } from '@mshield/protocol';
 import { errorMessage } from '../../api/client';
 import { useIntegration, usePolicy, useSavePolicy } from '../../api/queries';
 import { CenteredLoading, ErrorState } from '../../components/Page';
+import { useT } from '../../i18n';
 import { sitePath } from '../../sites/siteNav';
 import type { SiteOutletContext } from './SiteLayout';
 import { policySaveErrorText } from './policy/shared';
 
+/**
+ * 默认外观是**内容**（会存进策略、访客看到的就是这几句话），不跟着控制台语言变：
+ * 站长切成英文只是自己看英文界面，不该顺手把线上验证页的文案改成英文。
+ * 想改就自己填——字段下面的说明会告诉他在改什么。
+ */
 const DEFAULTS: ChallengeAppearance = { title: '正在验证您的访问', description: '为了保护网站安全，请稍等片刻，完成验证后自动进入。', brandColor: '#3b6cf6' };
 
 /**
@@ -16,6 +22,7 @@ const DEFAULTS: ChallengeAppearance = { title: '正在验证您的访问', descr
  * 这几项存在策略文档里，所以也跟着策略的版本历史走，能回退。
  */
 export function ChallengeAppearancePage() {
+  const t = useT();
   const { site } = useOutletContext<SiteOutletContext>();
   const policy = usePolicy(site.id);
   const integration = useIntegration();
@@ -37,14 +44,15 @@ export function ChallengeAppearancePage() {
 
   const submit = (appearance: ChallengeAppearance) => {
     const document: PolicyDocument = { ...effective, challenge: { ...effective.challenge, appearance } };
+    // 版本说明也会进版本历史，所以跟着界面语言走。
     save.mutate(
-      { document, note: '调整挑战外观' },
+      { document, note: t('调整挑战外观') },
       {
         onSuccess: () => {
-          message.success('外观已保存并生效');
+          message.success(t('外观已保存并生效'));
           setError(null);
         },
-        onError: (err) => setError(policySaveErrorText(err)),
+        onError: (err) => setError(policySaveErrorText(err, t)),
       },
     );
   };
@@ -59,36 +67,48 @@ export function ChallengeAppearancePage() {
           initialValues={{ appearance: { ...DEFAULTS, ...current } }}
           onFinish={(v) => submit(v.appearance)}
         >
-          <Card size="small" title="文案与颜色">
-            <Form.Item name={['appearance', 'title']} label="标题" rules={[{ required: true, whitespace: true, message: '请填写标题' }, { max: 60, message: '最多 60 个字符' }]}>
+          <Card size="small" title={t('文案与颜色')}>
+            <Form.Item name={['appearance', 'title']} label={t('标题')} rules={[{ required: true, whitespace: true, message: t('请填写标题') }, { max: 60, message: t('最多 60 个字符') }]}>
               <Input maxLength={60} showCount />
             </Form.Item>
-            <Form.Item name={['appearance', 'description']} label="说明" rules={[{ max: 160, message: '最多 160 个字符' }]} extra="一句话就够。访客只想尽快进去，不想读长篇说明。">
+            <Form.Item
+              name={['appearance', 'description']}
+              label={t('说明')}
+              rules={[{ max: 160, message: t('最多 160 个字符') }]}
+              extra={t('一句话就够。访客只想尽快进去，不想读长篇说明。')}
+            >
               <Input.TextArea rows={3} maxLength={160} showCount />
             </Form.Item>
-            <Form.Item name={['appearance', 'brandColor']} label="主题色" rules={[{ required: true, message: '请选择颜色' }]} extra="用在左上角的标识上。选一个和你网站接近的颜色，访客会更安心。">
+            <Form.Item
+              name={['appearance', 'brandColor']}
+              label={t('主题色')}
+              rules={[{ required: true, message: t('请选择颜色') }]}
+              extra={t('用在左上角的标识上。选一个和你网站接近的颜色，访客会更安心。')}
+            >
               <ColorPicker format="hex" showText allowClear={false} disabledAlpha onChangeComplete={(c) => form.setFieldValue(['appearance', 'brandColor'], c.toHexString())} />
             </Form.Item>
             <Space wrap>
               <Button type="primary" htmlType="submit" loading={save.isPending} disabled={!dirty}>
-                保存并生效
+                {t('保存并生效')}
               </Button>
               <Button disabled={!dirty} onClick={() => form.setFieldsValue({ appearance: current })}>
-                放弃修改
+                {t('放弃修改')}
               </Button>
-              <Popconfirm title="恢复成默认文案和颜色？" onConfirm={() => form.setFieldsValue({ appearance: DEFAULTS })}>
-                <Button>恢复默认</Button>
+              <Popconfirm title={t('恢复成默认文案和颜色？')} okText={t('恢复默认')} cancelText={t('取消')} onConfirm={() => form.setFieldsValue({ appearance: DEFAULTS })}>
+                <Button>{t('恢复默认')}</Button>
               </Popconfirm>
             </Space>
-            {error ? <Alert type="error" showIcon style={{ marginTop: 12 }} message="没有保存成功" description={error} /> : null}
+            {error ? <Alert type="error" showIcon style={{ marginTop: 12 }} message={t('没有保存成功')} description={error} /> : null}
           </Card>
           <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 12, marginBottom: 0 }}>
-            外观是策略的一部分，会进版本历史。想回到之前的样式，到「<a href={sitePath(site.id, 'policy')}>策略</a>」页回退版本即可。
+            {t('外观是策略的一部分，会进版本历史。想回到之前的样式，到「')}
+            <a href={sitePath(site.id, 'policy')}>{t('策略')}</a>
+            {t('」页回退版本即可。')}
           </Typography.Paragraph>
         </Form>
       </Col>
       <Col xs={24} xl={14}>
-        <Card size="small" title="预览" extra={<Typography.Text type="secondary" style={{ fontSize: 12 }}>访客看到的就是这个样子</Typography.Text>}>
+        <Card size="small" title={t('预览')} extra={<Typography.Text type="secondary" style={{ fontSize: 12 }}>{t('访客看到的就是这个样子')}</Typography.Text>}>
           <ChallengePreview appearance={{ ...DEFAULTS, ...values }} sampleBackground={integration.data?.sampleBackground ?? null} />
         </Card>
       </Col>
@@ -98,6 +118,7 @@ export function ChallengeAppearancePage() {
 
 /** 挑战页的静态预览。样式和真正的挑战页（api/src/shield/page.ts）保持一致。 */
 function ChallengePreview({ appearance, sampleBackground }: { appearance: ChallengeAppearance; sampleBackground: string | null }) {
+  const t = useT();
   const color = /^#[0-9a-fA-F]{6}$/.test(appearance.brandColor) ? appearance.brandColor : DEFAULTS.brandColor;
   return (
     <div
@@ -116,7 +137,7 @@ function ChallengePreview({ appearance, sampleBackground }: { appearance: Challe
           <span style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 24, height: 24, borderRadius: 7, background: color, color: '#fff', fontSize: 13, fontWeight: 700 }}>M</span>
           <span>M-Shield</span>
         </div>
-        <h1 style={{ fontSize: 20, lineHeight: 1.3, margin: '0 0 8px', fontWeight: 600 }}>{appearance.title || '（标题）'}</h1>
+        <h1 style={{ fontSize: 20, lineHeight: 1.3, margin: '0 0 8px', fontWeight: 600 }}>{appearance.title || t('（标题）')}</h1>
         <p style={{ margin: 0, color: '#6b7280', fontSize: 14, minHeight: 22 }}>{appearance.description}</p>
         <div style={{ position: 'relative', marginTop: 16, borderRadius: 6, overflow: 'hidden', background: '#e5e7eb', aspectRatio: '2 / 1' }}>
           {sampleBackground ? <img src={sampleBackground} alt="" style={{ display: 'block', width: '100%', height: '100%', objectFit: 'cover' }} /> : null}
@@ -124,8 +145,8 @@ function ChallengePreview({ appearance, sampleBackground }: { appearance: Challe
         <div style={{ position: 'relative', height: 36, marginTop: 10, borderRadius: 18, background: '#e9edf3' }}>
           <div style={{ position: 'absolute', top: 0, left: 0, width: 36, height: 36, borderRadius: '50%', background: '#fff', border: '1px solid #d9d9d9', boxShadow: '0 1px 3px rgba(0,0,0,.2)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#888', fontSize: 12 }}>⟨⟩</div>
         </div>
-        <div style={{ marginTop: 6, fontSize: 12, color: '#6b7280', textAlign: 'center' }}>拖动滑块，把拼块移到缺口处</div>
-        <div style={{ marginTop: 22, fontSize: 12, color: '#6b7280' }}>由 M-Shield 提供安全防护 · 为什么会出现这个页面？</div>
+        <div style={{ marginTop: 6, fontSize: 12, color: '#6b7280', textAlign: 'center' }}>{t('拖动滑块，把拼块移到缺口处')}</div>
+        <div style={{ marginTop: 22, fontSize: 12, color: '#6b7280' }}>{t('由 M-Shield 提供安全防护 · 为什么会出现这个页面？')}</div>
       </div>
     </div>
   );

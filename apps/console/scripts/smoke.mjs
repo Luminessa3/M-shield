@@ -790,6 +790,21 @@ async function main() {
     }
     await shot(page, '01-login.png', false);
 
+    // 英文登录页：没有顶栏的页面右上角也要有语言开关，切过去表单立刻变英文。
+    {
+      const enCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const enPage = await enCtx.newPage();
+      watch(enPage, '英文登录页');
+      await enPage.goto(`${BASE}/login`, { waitUntil: 'domcontentloaded' });
+      await enPage.evaluate(() => window.localStorage.setItem('mshield-locale', 'en'));
+      await enPage.reload({ waitUntil: 'networkidle' });
+      const signIn = await enPage.getByRole('button', { name: 'Sign in' }).isVisible().catch(() => false);
+      check('登录页：记住的选择是英文时表单也是英文', signIn, `${BASE}/login`);
+      check('登录页：右上角有语言下拉', await enPage.getByRole('combobox', { name: 'Language' }).isVisible().catch(() => false));
+      await shotPage(enPage, 'login-en.png', false);
+      await enCtx.close();
+    }
+
     // /privacy 和 /help 是人机验证组件右下角那两个链接的落地页。点进来的访客没登录、也可能不是我们的用户，
     // 所以必须能匿名打开；被重定向到登录页就说明路由挂错了位置。
     for (const [path, heading] of [
@@ -822,6 +837,59 @@ async function main() {
     check('总览：图表有数据（不是「没有流量」）', (await page.getByText('这段时间没有流量').count()) === 0);
     await page.waitForLoadState('networkidle');
     await shot(page, '02-overview.png');
+
+    // ---------- 多语言：语言下拉切到 English，导航和按钮立刻变英文；切回中文恢复 ----------
+    // 默认语言是中文（冒烟里的中文断言都建立在它上面），所以这一步最后一定要切回来。
+    const localeSelect = page.locator('.mshield-header-right .ant-select');
+    const pickLocale = async (name) => {
+      await localeSelect.click();
+      const dropdown = page.locator('.ant-select-dropdown:not(.ant-select-dropdown-hidden)');
+      await dropdown.locator('.ant-select-item-option', { hasText: name }).first().click();
+      await page.waitForTimeout(200);
+    };
+    const menuTexts = async () => (await page.locator('.mshield-sider .ant-menu-item, .ant-layout-sider .ant-menu-item').allInnerTexts()).map((t) => t.trim());
+    const zhMenu = await menuTexts();
+    await pickLocale('English');
+    const enMenu = await menuTexts();
+    check('多语言：切到 English 后侧边栏导航变成英文', enMenu.join(',') === 'Overview,Sites,IP lookup', enMenu.join(' / '));
+    check('多语言：切到 English 后页面标题变成英文', await page.getByRole('heading', { name: 'Overview', exact: true }).isVisible());
+    check('多语言：切到 English 后顶栏副标题变成英文', (await page.locator('.mshield-header-sub').innerText()).includes('site shield'), await page.locator('.mshield-header-sub').innerText());
+    check('多语言：切到 English 后指标卡标题变成英文', await page.getByText('Total requests', { exact: true }).first().isVisible());
+    await page.getByRole('button', { name: 'Account menu' }).click();
+    const enUserMenu = page.locator('.ant-dropdown:not(.ant-dropdown-hidden)');
+    await enUserMenu.waitFor({ timeout: 5_000 });
+    const enUserText = (await enUserMenu.innerText()).replace(/\s+/g, ' ');
+    check('多语言：切到 English 后账号菜单也是英文', enUserText.includes('Account settings') && enUserText.includes('Sign out'), enUserText);
+    await page.keyboard.press('Escape');
+    await shot(page, '10-en-overview.png');
+    // 切换后不刷新页面：地址没变、也没被登出（还在总览）。
+    check('多语言：切换语言不刷新页面、不丢登录态', pathOf(page.url()) === '/', pathOf(page.url()));
+    await pickLocale('简体中文');
+    const backMenu = await menuTexts();
+    check('多语言：切回中文后导航恢复中文', backMenu.join(',') === zhMenu.join(','), backMenu.join(' / '));
+    check('多语言：语言选择记在 localStorage 里', (await page.evaluate(() => window.localStorage.getItem('mshield-locale'))) === 'zh-CN');
+
+    // 策略页和安全事件页：切到英文后正文也跟着变，切回来恢复中文。
+    // 这两页字段最多，专门各查几条：标签、说明、按钮、表头。
+    const enSiteId = ((await apiGet('/api/v1/sites')).json ?? [])[0]?.id ?? '';
+    await pickLocale('English');
+    await page.goto(`${BASE}/sites/${enSiteId}/policy`, { waitUntil: 'networkidle' });
+    await page.getByText('Risk thresholds', { exact: true }).waitFor({ timeout: 15_000 });
+    check('多语言：策略页在 English 下是英文（分节标题）', (await page.getByText('Handling mode', { exact: true }).isVisible()) && (await page.getByText('Verification settings', { exact: true }).isVisible()));
+    check('多语言：策略页在 English 下字段标签也是英文', await page.getByLabel('Rate limit after repeated failures').isVisible());
+    check('多语言：策略页在 English 下分区卡片标题是英文', await page.getByText('Path rules', { exact: true }).first().isVisible());
+    await shot(page, '11-en-policy.png');
+    await page.goto(`${BASE}/sites/${enSiteId}/events`, { waitUntil: 'networkidle' });
+    await page.getByText('Action', { exact: true }).first().waitFor({ timeout: 15_000 });
+    check('多语言：安全事件页在 English 下表头是英文', (await page.getByText('Visitor', { exact: true }).first().isVisible()) && (await page.getByText('Reason', { exact: true }).first().isVisible()));
+    check('多语言：安全事件页在 English 下筛选提示是英文', (await page.getByPlaceholder('Search IP, path, UA, ASN').count()) === 1);
+    await shot(page, '12-en-events.png');
+    await pickLocale('简体中文');
+    await page.goto(`${BASE}/sites/${enSiteId}/policy`, { waitUntil: 'networkidle' });
+    check('多语言：切回中文后策略页恢复中文', await page.getByText('分级阈值', { exact: true }).isVisible({ timeout: 15_000 }).catch(() => false));
+    await page.goto(`${BASE}/sites/${enSiteId}/events`, { waitUntil: 'networkidle' });
+    check('多语言：切回中文后安全事件页恢复中文', await page.getByPlaceholder('搜索 IP、路径、UA、ASN').isVisible({ timeout: 15_000 }).catch(() => false));
+    await page.goto(`${BASE}/`, { waitUntil: 'networkidle' });
 
     // 三次点击下钻：指标卡 → 选站点 → 点一条事件。
     let clicks = 0;

@@ -1,11 +1,13 @@
 import { ApiError, errorDetailText, errorMessage } from '../../api/client';
+import type { TFn } from '../../i18n';
 
 /**
  * 账号相关接口的错误码 → 给人看的一句话。
+ * 表里的 key 是错误码，值是中文原文（也就是 zh-CN 的翻译 key）：英文等其它语言在 locale 文件里按这条中文查。
  * 错误码不在表里的，退回服务端返回的 message（带校验明细），所以后端新增错误码时页面不会因此说不出话。
  * 表里的写法和服务端（apps/api 的 modules/auth、account、admin）用的是同一批错误码。
  */
-const AUTH_ERROR_TEXT: Record<string, string> = {
+const AUTH_ERROR_KEY: Record<string, string> = {
   EMAIL_TAKEN: '这个邮箱已经注册过了。直接登录，或者用「忘记密码」找回。',
   EMAIL_INVALID: '邮箱格式不对，请检查一下。',
   VALIDATION_FAILED: '填写的内容不符合要求，请检查一下。',
@@ -31,11 +33,16 @@ const AUTH_ERROR_TEXT: Record<string, string> = {
 
 const hasChinese = (text: string): boolean => /[\u4e00-\u9fff]/.test(text);
 
-/** 把账号接口的报错变成一句能直接展示的话。 */
-export function authErrorText(err: unknown): string {
+/**
+ * 把账号接口的报错变成一句能直接展示的话。
+ * t 不传时直接返回中文原文：还没做多语言的页面（控制台里的少数老页面）照样能编译，也不会因为缺 t 崩掉。
+ */
+export function authErrorText(err: unknown, t?: TFn): string {
   const fallback = [errorMessage(err), err instanceof ApiError ? errorDetailText(err) : ''].filter(Boolean).join('：');
   if (!(err instanceof ApiError)) return fallback;
   // 被限速时服务端会算出还要等几秒（「验证码刚发过，请 37 秒后再试」），比表里的固定文案准：它用中文说了就听它的。
   if (err.status === 429 && hasChinese(err.message)) return fallback;
-  return AUTH_ERROR_TEXT[err.code] ?? fallback;
+  const key = AUTH_ERROR_KEY[err.code];
+  if (key === undefined) return fallback;
+  return t ? t(key) : key;
 }

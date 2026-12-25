@@ -24,6 +24,8 @@ M-Shield attacks the part that is actually expensive to fake: **time**. Some cha
 
 Plus the boring-but-necessary parts: custom WAF rules (50/site, ordered), per-path per-IP rate limits, attack alert emails, per-request decision traces, 10-day raw events / 90-day rollups.
 
+Also included: **10 UI languages** (zh-CN, zh-TW, en, ja, ko, es, pt-BR, fr, de, ru) selected from `navigator.language`, `data-lang` or `setLang()`; server-side **arrival-time floors** per challenge type; optional per-click reporting that compares the server's arrival gaps with the client's claimed timeline; and a zero-budget reputation layer (cross-site failure memory, Tor/hosting/scan-UA subsets, request-header-order fingerprint).
+
 ## What it is not
 
 - Not a CDN, not an L3/L4 DDoS filter, not a WAF rule marketplace.
@@ -102,9 +104,9 @@ Requires Node 20.19+, pnpm 11+, a local Edge/Chrome (used by browser tests inste
 
 | Command | What |
 |---|---|
-| `pnpm test` | Core 69 + API 270 |
-| `pnpm e2e` | 30 real-browser scenarios (needs `pnpm sdk`) |
-| `pnpm smoke` | Console UI: 209 checks (needs `build`, `preview`, `seed`) |
+| `pnpm test` | Core 91 + API 276 |
+| `pnpm e2e` | 35 real-browser scenarios (needs `pnpm sdk`) |
+| `pnpm smoke` | Console UI: 226 checks (needs `build`, `preview`, `seed`) |
 | `pnpm examples` | 20 checks: Node/Python/Go token verification |
 | `pnpm verify` | Everything above, one line per step |
 

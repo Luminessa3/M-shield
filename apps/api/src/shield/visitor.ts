@@ -1,4 +1,4 @@
-import { claimsMobile, clientIpFromHeaders, shortHash } from '@mshield/shield-core';
+import { claimsMobile, clientIpFromHeaders, headerFingerprint, shortHash, type HeaderFingerprint } from '@mshield/shield-core';
 
 /** 请求头的统一表示：Fastify 的 req.headers 就是这个形状。 */
 export type HeaderMap = Record<string, string | string[] | undefined>;
@@ -41,6 +41,11 @@ export interface Visitor {
   country: string | null;
   /** 访客 IP 所属的自治域号。同样来自边缘透传的头，取不到是 null（不用 0 当缺省，0 是保留值）。 */
   asn: number | null;
+  /**
+   * 网络层请求头指纹（到达顺序 + 有没有）。平台不透传 TLS/JA3，这一项是那一层的替代品：
+   * 浏览器发请求头的顺序是内核固定的，脚本客户端各有各的默认顺序（见 shield-core 的 headerprint.ts）。
+   */
+  hdr: HeaderFingerprint;
 }
 
 function one(headers: HeaderMap, name: string): string | undefined {
@@ -117,6 +122,11 @@ export function isSubresource(headers: HeaderMap, method: string): boolean {
 
 export interface VisitorInit {
   headers: HeaderMap;
+  /**
+   * Node 的原始请求头列表（req.raw.rawHeaders：[名字, 值, 名字, 值, …]）。**带顺序**，headers 对象不带。
+   * 不传就没有网络层指纹（判定时按「没信息」处理）。
+   */
+  rawHeaders?: readonly string[];
   method: string;
   /** 原始 URL（含查询串），或者只有路径。 */
   url: string;
@@ -161,5 +171,6 @@ export function visitorFromRequest(init: VisitorInit): Visitor {
     mobile: claimsMobile(ua),
     country: countryFromHeaders(headers),
     asn: asnFromHeaders(headers),
+    hdr: headerFingerprint(init.rawHeaders, ua),
   };
 }

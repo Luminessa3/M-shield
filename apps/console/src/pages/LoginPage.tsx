@@ -7,6 +7,7 @@ import { useAuthSettings, useLogin, useSession } from '../api/queries';
 import { SelfCaptcha } from '../components/SelfCaptcha';
 import { AuthCard } from './auth/AuthCard';
 import { authErrorText } from './auth/authErrors';
+import { useT } from '../i18n';
 
 interface LoginForm {
   email: string;
@@ -24,6 +25,7 @@ interface LoginLocationState {
 }
 
 export function LoginPage() {
+  const t = useT();
   const login = useLogin();
   const session = useSession();
   const settings = useAuthSettings();
@@ -61,11 +63,11 @@ export function LoginPage() {
           if (code === 'CAPTCHA_REQUIRED' || code === 'CAPTCHA_INVALID') {
             setCaptchaToken('');
             setCaptchaReset((n) => n + 1);
-            setCaptchaHint(code === 'CAPTCHA_REQUIRED' ? '请先完成下面的人机验证' : '人机验证没有通过，请重新验证');
+            setCaptchaHint(code === 'CAPTCHA_REQUIRED' ? t('请先完成下面的人机验证') : t('人机验证没有通过，请重新验证'));
             return;
           }
-          // 账号被停用时服务端回 403 ACCOUNT_DISABLED，这里给一句明确的中文；其它情况用服务端自己的说明。
-          message.error(authErrorText(err));
+          // 账号被停用时服务端回 403 ACCOUNT_DISABLED，这里给一句明确的提示；其它情况用服务端自己的说明。
+          message.error(authErrorText(err, t));
         },
       },
     );
@@ -75,14 +77,14 @@ export function LoginPage() {
     <AuthCard>
       {state?.notice ? <Alert type="success" showIcon message={state.notice} style={{ marginBottom: 16 }} /> : null}
       <Form<LoginForm> layout="vertical" onFinish={onFinish} requiredMark={false} initialValues={{ email: state?.email ?? '', password: '' }}>
-        <Form.Item name="email" label="邮箱" rules={[{ required: true, whitespace: true, message: '请输入邮箱' }]}>
+        <Form.Item name="email" label={t('邮箱')} rules={[{ required: true, whitespace: true, message: t('请输入邮箱') }]}>
           <Input prefix={<MailOutlined />} placeholder="you@example.com" autoComplete="username" autoFocus />
         </Form.Item>
-        <Form.Item name="password" label="密码" rules={[{ required: true, message: '请输入密码' }]}>
-          <Input.Password prefix={<LockOutlined />} placeholder="密码" autoComplete="current-password" />
+        <Form.Item name="password" label={t('密码')} rules={[{ required: true, message: t('请输入密码') }]}>
+          <Input.Password prefix={<LockOutlined />} placeholder={t('密码')} autoComplete="current-password" />
         </Form.Item>
         {selfCaptcha ? (
-          <Form.Item label="人机验证" style={{ marginBottom: 12 }}>
+          <Form.Item label={t('人机验证')} style={{ marginBottom: 12 }}>
             <SelfCaptcha config={selfCaptcha} resetKey={captchaReset} onToken={setCaptchaToken} />
             {captchaHint ? (
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
@@ -93,28 +95,28 @@ export function LoginPage() {
         ) : null}
         {/* 按钮一直可点：组件加载失败、或者服务端没配置时都能直接提交，拦人的事交给服务端。 */}
         <Button type="primary" htmlType="submit" block loading={login.isPending} style={{ marginTop: 4 }}>
-          登录
+          {t('登录')}
         </Button>
       </Form>
       {/* 固定高度：链接要等设置接口回来才出现，不留位置的话表单会往下跳一下。 */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', minHeight: 32, marginTop: 8 }}>
         {registrationOpen ? (
           <Button type="link" style={{ padding: 0 }} onClick={() => navigate('/register')}>
-            还没有账号？注册
+            {t('还没有账号？注册')}
           </Button>
         ) : (
           <span />
         )}
         {canRegisterOrReset ? (
           <Button type="link" style={{ padding: 0 }} onClick={() => navigate('/forgot-password')}>
-            忘记密码？
+            {t('忘记密码？')}
           </Button>
         ) : null}
       </div>
       {registrationOpen ? null : (
         <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 12, marginBottom: 0 }}>
-          第一次使用？站长账号由控制面服务启动时创建：在 <span className="mshield-mono">apps/api/.env</span> 里设置{' '}
-          <span className="mshield-mono">MESHIELD_BOOTSTRAP_EMAIL</span> 和 <span className="mshield-mono">MESHIELD_BOOTSTRAP_PASSWORD</span> 后重启服务。
+          {t('第一次使用？站长账号由控制面服务启动时创建：在')} <span className="mshield-mono">apps/api/.env</span> {t('里设置')}{' '}
+          <span className="mshield-mono">MESHIELD_BOOTSTRAP_EMAIL</span> {t('和')} <span className="mshield-mono">MESHIELD_BOOTSTRAP_PASSWORD</span> {t('后重启服务。')}
         </Typography.Paragraph>
       )}
     </AuthCard>

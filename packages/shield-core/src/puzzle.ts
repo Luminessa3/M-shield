@@ -103,8 +103,12 @@ export function pointInGlyph(px: number, py: number, g: ClickGlyphBox): boolean 
  * 返回第一处不对的地方（给服务端记事件用）；全部正确返回 null。
  */
 const INK_GRID = 32;
-/** 允许点偏差几格（32 格里差 3 格，约字宽的十分之一，和原来的容差相当）。 */
-const INK_SLACK = 3;
+/**
+ * 允许点偏差几格（32 格里差 3 格，约字宽的十分之一，和原来的容差相当）。
+ * 导出给构建脚本用：它按同一个值检查「这个字在题面上到底有没有够大的可点区域」
+ * （见 apps/api/scripts/build-assets.ts 的 MIN_CLICK_PX 检查）。
+ */
+export const INK_SLACK = 3;
 
 /** 点是不是落在字迹所在的那一片（字框里带墨迹遮罩时用）。 */
 export function pointNearInk(px: number, py: number, g: ClickGlyphBox, ink: Uint8Array): boolean {

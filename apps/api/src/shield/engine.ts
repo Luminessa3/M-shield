@@ -2,13 +2,18 @@ import type { CaptchaChallenge, CaptchaKind, CaptchaVerifyResult, ChallengeKindP
 import {
   analyzeClickTrail,
   analyzeSliderTrail,
+  answerFloorMs,
   CHAIN_STEP_MAX_MS,
   checkClickOrder,
   checkSlider,
   clickTrailFeatures,
+  compareClickArrivals,
+  clickArrivalsSuspect,
+  CLICK_SERVER_GAP_TOLERANCE_MS,
   createPowChallenge,
   decide,
   DEFAULT_TOOL_JA3,
+  describeClickArrivals,
   evaluateBehaviorSignals,
   evaluateEnvSignals,
   evaluateServerSignals,
@@ -18,12 +23,17 @@ import {
   FLASH_MAX_REVEALS,
   HOLD_MIN_HOLD_MS,
   holdWindowMs,
+  headerOrderSignals,
   ipInCidr,
   ipPrefix,
+  isPrivateIp,
   issueToken,
+  judgeAnswerFloor,
   judgeChainStepTiming,
   judgeFlashTiming,
   judgeHold,
+  MIN_ANSWER_GAP_MS,
+  networkIntelSignals,
   NO_CLICK_RECORD,
   normalizeBehavior,
   normalizeClickTrail,
@@ -32,23 +42,32 @@ import {
   normalizeTrail,
   powBinding,
   reasonsFor,
+  REP_REQUEST_THRESHOLD,
+  reputationKey,
+  reputationSignals,
   signal,
   verifyPowSolution,
   verifyToken,
   type Action,
   type ClearanceLevel,
   type ClickPoint,
+  type ReputationCounts,
   type RuleMatch,
   type RuleRequest,
   type Signal,
   type TokenVerifyResult,
+  type VisitorReputation,
 } from '@mshield/shield-core';
 import type { Db } from '../db/db';
 import { recordClickTrailSample } from '../modules/clickTrailStats';
 import { blockUntil, blockedFor, bumpRates, clearRates, consumeChallenge, readRates, usedChallenges } from './rate';
 import { armHold, issueChain, issueClickText, issueFlash, issueHold, issueSlider, nextChainStep, nextHoldRound, openPuzzle, withAction, type AssetPack, type SealedChain, type SealedFlash, type SealedPuzzle } from './puzzles';
 import type { SiteRuntime } from './store';
+import type { TapStore } from './taps';
 import type { Visitor } from './visitor';
+
+/** 交卷时间下限的常量从 shield-core 转出去：测试和别的调用方一直从这里取。 */
+export { MIN_ANSWER_GAP_MS };
 
 /**
  * 验证引擎。整站代理、嵌入式防护盾、人机验证组件三种入口共用这一套逻辑：
@@ -106,6 +125,14 @@ export const SIGNAL_LABELS: Record<string, string> = {
   'env.weird_dpr': '像素比异常',
   'env.ua_mismatch': 'UA 不一致',
   'env.missing': '缺环境信息',
+  'env.hdr': '请求头顺序可疑',
+  'net.hosting': '数据中心/云厂商 IP',
+  'net.tor': 'Tor 出口',
+  'ua.scan': '已知扫描器',
+  'rep.farm': '跨站反复失败',
+  'rep.rate': '跨站取题过快',
+  'rate.take': '取题过快',
+  'click.serverGap': '点击时间对不上',
   'behavior.synthetic': '合成事件',
   'behavior.none': '没有操作',
   'behavior.missing': '缺行为记录',
@@ -172,6 +199,10 @@ export interface EngineDeps {
   attackRatio: (siteId: string) => number;
   /** 反向 DNS 验证搜索引擎蜘蛛。 */
   searchBotVerified: (ip: string, ua: string) => Promise<boolean>;
+  /** 跨站点的访客信誉（单进程内存，进程重启就丢）。见 shield-core 的 reputation.ts。 */
+  reputation: VisitorReputation;
+  /** 逐击上报的到达时刻（单进程内存，同上）。见 taps.ts。 */
+  taps: TapStore;
 }
 
 /** 要记的事件。时间戳、IP、UA 由记录器补。 */
@@ -204,17 +235,72 @@ export interface Outcome {
 export type PuzzleFailure = 'invalid' | 'expired' | 'wrong' | 'unhuman' | 'too-slow' | 'blocked';
 
 /**
- * 出题到第一次交卷/第一个事件的最短间隔（毫秒）。低于它说明题目根本没被看过：一张图渲染出来、
- * 人眼看到、手再动，最快也要一百多毫秒。设计文档把「出题后不到 150 毫秒就答」定为直接拒。
- */
-export const MIN_ANSWER_GAP_MS = 150;
-
-/**
  * 客户端时间的一致性核对容差（毫秒）：对时估计里有几毫秒到几十毫秒的误差，
  * 冷启动时服务端处理耗时也会被算进去（实测最多 277 毫秒），所以给 300 毫秒的余量。
  * 这里只核对「时间是不是落在这道题的范围内」，通过与否只看服务端到达时刻。
  */
 export const CLOCK_SLACK_MS = 300;
+
+// ---------- 跨站点信誉 / 取题速率 / 逐击上报 ----------
+
+/**
+ * 信誉键：UA 哈希 + 网段。
+ *
+ * 为什么私有地址不参与：127.0.0.1、10/8、192.168/16 这些地址是「我们看不到真实访客」的情形
+ * （本机、容器内网、反代没透传）。在这种地址上做跨站信誉没有意义（整栋楼甚至整个集群共用一个键），
+ * 只会把测试环境、内网部署全部打成高风险。所以这类地址一律不记不信。
+ */
+export function reputationActive(visitor: Visitor): boolean {
+  const host = (visitor.prefix ?? '').split('/')[0] ?? '';
+  return host !== '' && host !== 'unknown' && !isPrivateIp(host);
+}
+
+export function reputationKeyOf(visitor: Visitor): string {
+  return reputationKey(visitor.prefix, visitor.uaHash);
+}
+
+/** 读这个访客的跨站信誉（私有地址、认不出 IP 时一律按 0 处理）。 */
+function reputationOf(deps: Pick<EngineDeps, 'reputation'>, visitor: Visitor, now: Date): ReputationCounts {
+  if (!reputationActive(visitor)) return { fails: 0, requests: 0 };
+  return deps.reputation.count(reputationKeyOf(visitor), now.getTime());
+}
+
+/** 记一次跨站失败（任意站点的验证失败都算）。 */
+function noteReputationFailure(deps: Pick<EngineDeps, 'reputation'>, visitor: Visitor, now: Date): void {
+  if (!reputationActive(visitor)) return;
+  deps.reputation.noteFailure(reputationKeyOf(visitor), now.getTime());
+}
+
+/** 公开名单 + 网络层指纹：两项都是「便宜的加分项」，跟请求本身走，不看验证结果。 */
+function networkSignals(visitor: Visitor): Signal[] {
+  return [...networkIntelSignals(visitor.ip, visitor.ua), ...headerOrderSignals(visitor.hdr)];
+}
+
+export interface TakeRateInfo {
+  /** 10 分钟内取题次数（含这一次）。 */
+  count: number;
+  limit: number;
+  /** 超过阈值：加难度（加 30 分，够把无感验证抬成轻量挑战）。 */
+  escalate: boolean;
+  /** 超过两倍阈值：直接拒绝。 */
+  block: boolean;
+}
+
+/**
+ * 取题速率（10 分钟窗口，按访客 = UA 哈希 + 网段，跨站点累计）。
+ *
+ * 为什么和「本分钟上限」并存：本分钟上限挡的是瞬时洪水（每分钟 30 道），但打码平台 / 真人代打的节奏
+ * 是「每分钟十几道、连续刷一小时」——每分钟都不过线，总量却很吓人。10 分钟窗口就是给这种节奏准备的。
+ * 两级处置：先加分（分数够了自然会升到轻量挑战 / 交互验证），再翻倍就拒绝。
+ *
+ * 阈值来自策略 challenge.takePer10Min（默认 20，老策略里没有这个字段时用默认值）。
+ */
+export function takeRateInfo(rt: SiteRuntime, deps: Pick<EngineDeps, 'reputation'>, visitor: Visitor, now: Date): TakeRateInfo {
+  const limit = Math.max(1, rt.policy.challenge.takePer10Min ?? 20);
+  if (!reputationActive(visitor)) return { count: 0, limit, escalate: false, block: false };
+  const count = deps.reputation.noteRequest(reputationKeyOf(visitor), now.getTime());
+  return { count, limit, escalate: count > limit, block: count > limit * 2 };
+}
 
 // ---------- 名单与规则 ----------
 
@@ -591,6 +677,8 @@ export interface JudgeOptions {
   mode: SiteMode;
   /** 调用方已经算好的其它信号（比如客户端上报的环境信息），一起折算进风险分。 */
   extraSignals?: Signal[];
+  /** 判定用的「现在」。不传就取当前时间。跨站信誉的窗口按它算。 */
+  now?: Date;
 }
 
 /**
@@ -598,7 +686,7 @@ export interface JudgeOptions {
  * 名单和规则的「拒绝」是硬性结论，不看评分；「放行」也是。
  * 自定义规则命中第一条就定下来，后面的规则不看；pass/skip 直接放行，challenge 至少交互验证。
  */
-export async function judge(rt: SiteRuntime, visitor: Visitor, opts: JudgeOptions, deps: Pick<EngineDeps, 'searchBotVerified'>): Promise<Judgment> {
+export async function judge(rt: SiteRuntime, visitor: Visitor, opts: JudgeOptions, deps: Pick<EngineDeps, 'searchBotVerified' | 'reputation'>): Promise<Judgment> {
   const stages: Stage[] = [];
   const signals: Signal[] = [...(opts.extraSignals ?? [])];
   const hardBlock = (reason: string, stage: Stage, extra: Signal[], listHit: ListEntryDto | null, rule: PathRule | null, customRule: RuleMatch | null = null): Judgment => {
@@ -671,6 +759,10 @@ export async function judge(rt: SiteRuntime, visitor: Visitor, opts: JudgeOption
         searchBotVerified,
       },
     ),
+    // 公开名单（数据中心/云厂商、Tor 出口、扫描器 UA）和网络层请求头指纹（顺序 + 缺头）。
+    // 两项都是只加分的便宜信号：单独到不了拒绝阈值，和其它信号叠起来才有处置。
+    ...networkSignals(visitor),
+    ...reputationSignals(reputationOf(deps, visitor, opts.now ?? new Date()), { requestThreshold: rt.policy.challenge.takePer10Min ?? REP_REQUEST_THRESHOLD }),
   );
 
   // 自定义规则的 challenge 至少要求交互验证；pass / skip 直接放行，不再看阈值分。
@@ -783,6 +875,8 @@ async function precheck(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor, now
   const signals = [
     signal('rate.ip', 45, apiCount > limits.perIpPerMinute, `验证接口本分钟 ${apiCount} 次，上限 ${limits.perIpPerMinute}`),
     signal('rate.prefix', 25, prefixCount > limits.perIpPerMinute * 5, `这个网段本分钟 ${prefixCount} 次`),
+    // 公开名单和网络层指纹：这里只在被拒绝的事件里带上（给事后排查看），不参与这里的判定。
+    ...networkSignals(visitor),
   ];
   if (apiCount > limits.perIpPerMinute || prefixCount > limits.perIpPerMinute * 5) {
     stages.push({ stage: 'rate', verdict: 'block', summary: signals.find((s) => s.hit)?.detail });
@@ -858,7 +952,18 @@ export async function beginShield(deps: EngineDeps, rt: SiteRuntime, visitor: Vi
     const count = (await bumpRates(deps.db, rt.site.id, [withToken.token!], now))[withToken.token!];
     rate = { ip: 0, prefix: 0, token: count ?? 0 };
   }
-  const j = await judge(rt, visitor, { rate, token, rule: pathRule, customRule: siteRule, mode: policy.mode, extraSignals: clientSignals(visitor, { env: body.env }, false, { withBehavior: false }) }, deps);
+  // 取题速率（10 分钟窗口，跨站点）：先加分再拒绝。见 takeRateInfo 的注释。
+  const takeRate = takeRateInfo(rt, deps, visitor, now);
+  if (takeRate.block) {
+    const detail = `10 分钟内已经取了 ${takeRate.count} 道题，超过上限 ${takeRate.limit} 的两倍`;
+    return {
+      step: blockedStep(MESSAGES.rateLimited, now),
+      why: 'blocked',
+      event: { mode: policy.mode, kind: 'request', action: 'block', reasons: ['R_RATE_IP'], score: 100, path: page, hasToken: false, trace: makeTrace([{ stage: 'rate', verdict: 'block', summary: detail }], [signal('rate.take', 30, true, detail)]) },
+    };
+  }
+  const takeSignal = takeRate.escalate ? [signal('rate.take', 30, true, `10 分钟内已经取了 ${takeRate.count} 道题（上限 ${takeRate.limit}），提高验证难度`)] : [];
+  const j = await judge(rt, visitor, { rate, token, rule: pathRule, customRule: siteRule, mode: policy.mode, now, extraSignals: [...clientSignals(visitor, { env: body.env }, false, { withBehavior: false }), ...takeSignal] }, deps);
   const { step } = stepFromAction(rt, deps, visitor, j, now);
   return {
     step,
@@ -887,6 +992,7 @@ export async function verifyShield(deps: EngineDeps, rt: SiteRuntime, visitor: V
 
   if (!result.ok) {
     const fails = (await bumpRates(deps.db, rt.site.id, [keys.fail], now))[keys.fail] ?? 0;
+    noteReputationFailure(deps, visitor, now);
     const sig = [signal(`pow.${result.reason}`, 50, true, `工作量证明没通过：${POW_REASON_LABEL[result.reason] ?? result.reason}`)];
     const stages: Stage[] = [{ stage: 'challenge', verdict: 'fail', summary: sig[0]!.detail }];
     const base: EventInput = { mode: policy.mode, kind: 'challenge', action: 'challenge', reasons: ['R_POW_INVALID'], score: 30, hasToken: false, challenge: { type: kind, outcome: 'failed', ms, attempts: fails }, trace: makeTrace(stages, sig) };
@@ -963,11 +1069,17 @@ async function verifyPuzzle(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor,
   const keys = rateKeys(visitor);
   // 失败计数按「限流时长」那样长的窗口累计；窗口的起点和计数清理的粒度（分钟）对得上。
   const failAt = failWindowStart(now, failBlockMinutes(rt));
-  const noteFail = async (): Promise<number> => (await bumpRates(deps.db, rt.site.id, [keys.fail], failAt))[keys.fail] ?? 0;
+  const noteFail = async (): Promise<number> => {
+    // 跨站的信誉也记一笔：同一个访客在别的站点失败过，这里也算（见 reputation.ts）。
+    noteReputationFailure(deps, visitor, now);
+    return (await bumpRates(deps.db, rt.site.id, [keys.fail], failAt))[keys.fail] ?? 0;
+  };
   const currentFails = async (): Promise<number> => (await readRates(deps.db, rt.site.id, [keys.fail], failAt))[keys.fail] ?? 0;
   /** 验证通过了：之前的失败不再累计，拦截标记也清掉。 */
   const forgive = async (): Promise<void> => {
     await clearRates(deps.db, rt.site.id, [keys.fail], failAt);
+    // 信誉里的失败记录也清掉：一次连错不该让这个访客长期背标签。
+    deps.reputation.forgive(reputationKeyOf(visitor));
   };
   const consumedKey = (n: string): string => (captcha ? 'cap:' : 'pz:') + n;
 
@@ -988,29 +1100,44 @@ async function verifyPuzzle(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor,
   }
 
   // 题刚出就到：题目不可能被看到，更不可能做对。按设计直接判这一次失败（不是「过期」，过期是不算失败的）。
+  // 下限按题型分开（见 shield-core 的 answerTiming.ts）：滑块 150 毫秒，点字 900 毫秒，闪现 提示时长 + 400 毫秒。
   // 蓄力题、接力题在下面的分支里逐个事件查（它们的「出题时刻」每一阶段都不一样）。
-  if (sealed.k !== 'hold' && sealed.k !== 'chain' && now.getTime() - sealed.iat < MIN_ANSWER_GAP_MS) {
-    const gap = now.getTime() - sealed.iat;
-    const fails = await noteFail();
-    return puzzleFailure(deps, rt, visitor, now, {
-      fails,
-      reasons: ['R_INTERACTIVE_FAIL'],
-      score: 40,
-      stages: [{ stage: 'challenge', verdict: 'fail', summary: `题刚出 ${gap} 毫秒就交卷了，题目还没有被人看过` }],
-      signals: [signal('puzzle.early', 50, true, `出题后 ${gap} 毫秒就交卷`)],
-      eventOf,
-      why: 'unhuman',
-      captcha,
-      kind: kindOf(sealed),
-    });
+  const arrival = now.getTime();
+  if (sealed.k !== 'hold' && sealed.k !== 'chain') {
+    const floor = judgeAnswerFloor({ kind: sealed.k, issuedAt: sealed.iat, arrivedAt: arrival, ...(sealed.k === 'flash' ? { hintMs: sealed.hintMs } : {}) });
+    if (!floor.ok) {
+      const fails = await noteFail();
+      return puzzleFailure(deps, rt, visitor, now, {
+        fails,
+        reasons: ['R_INTERACTIVE_FAIL'],
+        score: 40,
+        stages: [{ stage: 'challenge', verdict: 'fail', summary: `题刚出 ${floor.gapMs} 毫秒就交卷了（这种题至少要 ${floor.floorMs} 毫秒），题目还没有被人看过` }],
+        signals: [signal('puzzle.early', 50, true, `出题后 ${floor.gapMs} 毫秒就交卷（这种题至少要 ${floor.floorMs} 毫秒）`)],
+        eventOf,
+        why: 'unhuman',
+        captcha,
+        kind: kindOf(sealed),
+      });
+    }
   }
 
   // 失败计数只在真失败时才加。这里先读出来，用来记「这是第几次尝试」。
   const priorFails = await currentFails();
   const client = clientSignals(visitor, body, true, { withBehavior: true });
   const extra: Signal[] = [];
-  /** 交卷请求的到达时刻。所有时间判定都只用它（客户端报的时间一概不信）。 */
-  const arrival = now.getTime();
+  /**
+   * 逐击上报的到达时刻和服务端记录的点击间隔对照（可选的证据，SDK 不上报就没有）。
+   * 累计偏差超过容忍值记信号；超过两倍就按「点击时间对不上」直接判不像人——那是编出来的时间轴，不是网络抖动。
+   */
+  const tapEvidence = (clicks: readonly { t: number }[]): Signal | null => {
+    const taps = deps.taps.take(sealed.n);
+    if (taps.length === 0 || sealed.k === 'hold') return null;
+    const cmp = compareClickArrivals(clicks, taps);
+    if (!clickArrivalsSuspect(cmp, CLICK_SERVER_GAP_TOLERANCE_MS)) return null;
+    const fake = cmp.deviationMs > CLICK_SERVER_GAP_TOLERANCE_MS * 2;
+    if (fake) human = false;
+    return signal('click.serverGap', 50, true, `${describeClickArrivals(cmp)}${fake ? '；偏差超过两倍容忍值，按「时间轴是编的」处理' : ''}`);
+  };
   let ok = false;
   let human = true;
   let summary = '';
@@ -1081,13 +1208,13 @@ async function verifyPuzzle(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor,
     if (step !== sealed.step) {
       return failChain('chain.step', `这一步应该是第 ${sealed.step} 步（共 ${sealed.steps} 步），收到的是${step === null ? '没报步骤' : `第 ${step} 步`}`, 'wrong');
     }
-    const timing = judgeChainStepTiming({ issuedAt: sealed.iat, arrivedAt: arrival, deadline: sealed.deadline });
+    const timing = judgeChainStepTiming({ issuedAt: sealed.iat, arrivedAt: arrival, deadline: sealed.deadline, step: sealed.step });
     if (timing.why === 'expired') {
       // 整条链超时：不算访客的失败，换一条新链（和蓄力题整链过期一样）。
       return puzzleFailure(deps, rt, visitor, now, { fails: await currentFails(), reasons: ['R_POW_INVALID'], score: 20, stages: [{ stage: 'challenge', verdict: 'fail', summary: `整条链超过 15 秒（第 ${sealed.step} 步到达时已经晚了 ${-timing.chainLeftMs} 毫秒）` }], signals: [], eventOf, why: 'expired', captcha, kind: 'chain' });
     }
     if (!timing.ok) {
-      const text = `第 ${sealed.step}/${sealed.steps} 步：${timing.why === 'early' ? `题刚出 ${timing.stepMs} 毫秒就交卷了` : `这一步用了 ${timing.stepMs} 毫秒，超过 ${CHAIN_STEP_MAX_MS} 毫秒`}`;
+      const text = `第 ${sealed.step}/${sealed.steps} 步：${timing.why === 'early' ? `题刚出 ${timing.stepMs} 毫秒就交卷了（第 ${sealed.step} 步至少要 ${answerFloorMs('chain', { step: sealed.step })} 毫秒）` : `这一步用了 ${timing.stepMs} 毫秒，超过 ${CHAIN_STEP_MAX_MS} 毫秒`}`;
       return failChain(timing.why === 'early' ? 'puzzle.early' : 'chain.slow', text, timing.why === 'early' ? 'unhuman' : 'too-slow');
     }
     const answer = normalizeClickAnswer(body.answer);
@@ -1116,6 +1243,12 @@ async function verifyPuzzle(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor,
     if (!human) {
       extra.push(signal('click.trail', 50, true, trail.reasons.join('；')));
       summary += `；${trail.reasons.join('；')}`;
+    }
+    // 逐击上报的服务端到达时刻（SDK 不上报就没有）。
+    const taps = tapEvidence(normalized.clicks);
+    if (taps) {
+      extra.push(taps);
+      summary += `；${taps.detail ?? ''}`;
     }
     if (ok && human && sealed.step < sealed.steps) {
       // 这一步过了、还有下一步：由服务端下发下一步（换一套字、换一个新的一次性编号），不算失败、也不记通过。
@@ -1189,6 +1322,12 @@ async function verifyPuzzle(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor,
     } else if (trail.notes.length > 0) {
       // 判定通过，但「点击间隔几乎一样」这类观察照记进事件，方便事后回看。
       extra.push(signal('click.trail', 0, false, trail.notes.join('；')));
+    }
+    // 逐击上报的服务端到达时刻（SDK 不上报就没有）：这是唯一一条服务端自己观测到的点击节奏。
+    const taps = tapEvidence(normalized?.clicks ?? []);
+    if (taps) {
+      extra.push(taps);
+      summary += `；${taps.detail ?? ''}`;
     }
     if (sealed.k === 'flash') {
       // 「再看一次」记在数据库里（每次一个一次性名额），这里把用了几次写进交卷事件：
@@ -1339,9 +1478,21 @@ export async function beginCaptcha(deps: EngineDeps, rt: SiteRuntime, visitor: V
   }
   // 环境里已经有自动化工具的明显痕迹时，不给题，直接按拒绝处理。省下出题和下载图片的流量。
   const env = evaluateEnvSignals(body.env === undefined ? null : normalizeEnvReport(body.env), visitor.ua).signals;
-  const score = scoreOfSignals(env);
+  // 取题速率（10 分钟窗口，跨站点）：先加分，翻倍就拒绝。见 takeRateInfo 的注释。
+  const takeRate = takeRateInfo(rt, deps, visitor, now);
+  if (takeRate.block) {
+    const detail = `10 分钟内已经取了 ${takeRate.count} 道题，超过上限 ${takeRate.limit} 的两倍`;
+    return {
+      issued: null,
+      error: 'rate-limited',
+      retryAfterSec: secondsLeftInMinute(now),
+      event: { mode: rt.policy.mode, kind: 'request', action: 'block', reasons: ['R_RATE_IP'], score: 100, path: page, hasToken: false, trace: makeTrace([{ stage: 'rate', verdict: 'block', summary: detail }], [signal('rate.take', 30, true, detail)]) },
+    };
+  }
+  const signals = takeRate.escalate ? [...env, signal('rate.take', 30, true, `10 分钟内已经取了 ${takeRate.count} 道题（上限 ${takeRate.limit}），提高验证难度`)] : env;
+  const score = scoreOfSignals(signals);
   if (score >= rt.policy.thresholds.block) {
-    return { issued: null, error: 'blocked', event: { mode: rt.policy.mode, kind: 'request', action: 'block', reasons: reasonsFor(env, ['R_SCORE_BLOCK']), score, path: page, hasToken: false, trace: makeTrace([{ stage: 'scoring', verdict: 'block', summary: '取题请求的环境里有明显的自动化痕迹' }], env) } };
+    return { issued: null, error: 'blocked', event: { mode: rt.policy.mode, kind: 'request', action: 'block', reasons: reasonsFor(signals, ['R_SCORE_BLOCK']), score, path: page, hasToken: false, trace: makeTrace([{ stage: 'scoring', verdict: 'block', summary: '取题请求的环境里有明显的自动化痕迹' }], signals) } };
   }
   const issued = issueInteractive(rt, deps, visitor, now, body.kind, body.action);
   return { issued, error: issued ? undefined : 'invalid' };
@@ -1358,6 +1509,49 @@ export async function verifyCaptcha(deps: EngineDeps, rt: SiteRuntime, visitor: 
   }
   const out = await verifyPuzzle(deps, rt, visitor, body, { now, nowSec: Math.floor(now.getTime() / 1000), captcha: true });
   return { result: captchaResult(out, rt.policy.challenge.maxAttempts), event: out.event };
+}
+
+// ---------- 逐击上报（可选的点击到达时刻） ----------
+
+/** 每分钟每个 IP 最多上报多少次点击。一次点字题最多 12 下、每题最多 3 次尝试，正常访客远到不了这个数。 */
+export const TAP_PER_IP_PER_MINUTE = 120;
+
+export interface TapOutcome {
+  ok: boolean;
+  /** 这个 seq 之前已经记过（重试），这次的到达时刻不采用。 */
+  duplicate?: boolean;
+  status: number;
+  code?: 'rate-limited' | 'invalid';
+  retryAfterSec?: number;
+}
+
+/**
+ * 记一次点击的到达时刻。不是交卷：它不改动题目的状态、不算一次尝试、不发令牌。
+ *
+ * 防滥用：
+ *   - 按 IP 限速（每分钟 120 次）；
+ *   - challengeId 必须能解开、没过期、绑定值和当前访客一致（否则谁都能往内存表里灌垃圾）；
+ *   - 同一道题的同一个 seq 只认第一次到达（客户端重试不会算成两次点击）。
+ *
+ * 客户端不上报这条路照样能用：没有记录时交卷不做这项判定（见 verifyPuzzle 的 tapEvidence）。
+ */
+export async function verifyTap(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor, body: { challengeId: string; seq: number; x: number; y: number }, now = new Date()): Promise<TapOutcome> {
+  const keys = rateKeys(visitor);
+  const tapKey = `tap:${keys.ip}`;
+  const count = (await bumpRates(deps.db, rt.site.id, [tapKey], now))[tapKey] ?? 0;
+  if (count > TAP_PER_IP_PER_MINUTE) return { ok: false, status: 429, code: 'rate-limited', retryAfterSec: secondsLeftInMinute(now) };
+
+  const sealed = openPuzzle(body.challengeId, rt.puzzleKey);
+  // 只有「按顺序点字」这类题才有逐击上报：滑块是拖动、蓄力题是按住，都没有「第 seq 次点击」这回事。
+  if (!sealed || sealed.k === 'hold' || sealed.k === 'slider' || sealed.exp <= Math.floor(now.getTime() / 1000)) return { ok: false, status: 400, code: 'invalid' };
+  if (sealed.bind !== powBinding(rt.powKey, visitor.prefix, visitor.uaHash)) return { ok: false, status: 400, code: 'invalid' };
+
+  const seq = Math.round(body.seq);
+  if (!Number.isInteger(seq) || seq < 1) return { ok: false, status: 400, code: 'invalid' };
+  // 记录活到题目过期为止（再留 5 秒，让最后一击和交卷之间的先后不至于被裁掉）。
+  const result = deps.taps.record(sealed.n, seq, now.getTime(), sealed.exp * 1000 + 5_000);
+  if (result === 'full') return { ok: false, status: 400, code: 'invalid' };
+  return { ok: true, status: 200, ...(result === 'duplicate' ? { duplicate: true } : {}) };
 }
 
 // ---------- 网站后端校验凭证 ----------

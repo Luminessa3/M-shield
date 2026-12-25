@@ -10,10 +10,12 @@ import { EventDrawer, ListActions } from '../../components/EventDrawer';
 import { ellipsis, fmtMs, fmtRelative, fmtTime } from '../../components/fmt';
 import { RangeSwitch, isRangePreset, rangeFrom, rangeInfo } from '../../components/range';
 import { ActionTag, ReasonTags } from '../../components/tags';
+import { useT } from '../../i18n';
 import type { SiteOutletContext } from './SiteLayout';
 
 type EventAction = EventDto['action'];
 
+/** 处置筛选项：label 是中文原文（翻译 key）。 */
 const ACTION_OPTIONS: { value: EventAction; label: string }[] = [
   { value: 'pass', label: '放行' },
   { value: 'silent', label: '无感验证' },
@@ -37,6 +39,7 @@ const PAGE_SIZE = 50;
  * 刷新、分享链接都不会丢。翻页用游标，条件一变就回到第一页。
  */
 export function EventsPage() {
+  const t = useT();
   const { site } = useOutletContext<SiteOutletContext>();
   const [params, setParams] = useSearchParams();
   const [cursors, setCursors] = useState<(string | null)[]>([null]);
@@ -83,11 +86,12 @@ export function EventsPage() {
   };
 
   const hasFilter = Boolean(filters.actions || filters.reasons || filters.ip || filters.q || filters.wouldAct);
-  const reasonOptions = (reasonCodes.data ?? []).map((c) => ({ value: c.code, label: `${c.title}（${c.code}）` }));
+  // 原因码的标题来自 protocol（中文），用中文原文当翻译 key。
+  const reasonOptions = (reasonCodes.data ?? []).map((c) => ({ value: c.code, label: `${t(c.title)}（${c.code}）` }));
 
   const columns: ColumnsType<EventDto> = [
     {
-      title: '时间',
+      title: t('时间'),
       dataIndex: 'ts',
       width: 104,
       render: (ts: string) => (
@@ -99,7 +103,7 @@ export function EventsPage() {
       ),
     },
     {
-      title: '访客',
+      title: t('访客'),
       key: 'visitor',
       width: 190,
       render: (_, e) => (
@@ -114,11 +118,11 @@ export function EventsPage() {
       ),
     },
     {
-      title: '请求',
+      title: t('请求'),
       key: 'request',
       render: (_, e) =>
         e.kind === 'challenge' ? (
-          <Typography.Text type="secondary">验证：{e.challenge?.type ?? '—'}</Typography.Text>
+          <Typography.Text type="secondary">{t('验证：{type}', { type: e.challenge?.type ?? '—' })}</Typography.Text>
         ) : (
           <Tooltip title={e.path ?? undefined}>
             <span className="mshield-mono" style={{ fontSize: 13, wordBreak: 'break-all' }}>
@@ -127,20 +131,20 @@ export function EventsPage() {
           </Tooltip>
         ),
     },
-    { title: '处置', key: 'action', width: 132, render: (_, e) => <ActionTag event={e} /> },
-    { title: '原因', key: 'reasons', width: 220, render: (_, e) => <ReasonTags reasons={e.reasons} max={2} /> },
+    { title: t('处置'), key: 'action', width: 132, render: (_, e) => <ActionTag event={e} /> },
+    { title: t('原因'), key: 'reasons', width: 220, render: (_, e) => <ReasonTags reasons={e.reasons} max={2} /> },
     {
-      title: '风险分',
+      title: t('风险分'),
       dataIndex: 'score',
       width: 96,
       render: (score: number) => (
-        <Tooltip title={`风险分 ${score}`}>
+        <Tooltip title={t('风险分 {score}', { score })}>
           <Progress percent={score} size="small" showInfo={false} status={score >= 65 ? 'exception' : 'normal'} style={{ marginBottom: 0 }} />
         </Tooltip>
       ),
     },
     {
-      title: '耗时',
+      title: t('耗时'),
       key: 'ms',
       width: 84,
       render: (_, e) => (e.challenge?.ms != null ? <span className="mshield-mono">{fmtMs(e.challenge.ms)}</span> : <span style={{ opacity: 0.4 }}>—</span>),
@@ -159,6 +163,7 @@ export function EventsPage() {
 
   const data = query.data?.items ?? [];
   const nextPage = query.data?.nextCursor ?? null;
+  const rangeLabel = t(rangeInfo(preset).label);
 
   return (
     <>
@@ -171,13 +176,13 @@ export function EventsPage() {
             <Select
               mode="multiple"
               allowClear
-              placeholder="处置：全部"
+              placeholder={t('处置：全部')}
               value={filters.actions ?? []}
               onChange={(values) => update({ actions: values.length ? values.join(',') : null })}
-              options={ACTION_OPTIONS}
+              options={ACTION_OPTIONS.map((o) => ({ value: o.value, label: t(o.label) }))}
               style={{ minWidth: 150, width: '100%' }}
               maxTagCount="responsive"
-              aria-label="按处置筛选"
+              aria-label={t('按处置筛选')}
             />
           </Col>
           <Col xs={24} sm={12} lg="auto">
@@ -185,7 +190,7 @@ export function EventsPage() {
               mode="multiple"
               allowClear
               showSearch
-              placeholder="原因：全部"
+              placeholder={t('原因：全部')}
               value={filters.reasons ?? []}
               onChange={(values) => update({ reasons: values.length ? values.join(',') : null })}
               options={reasonOptions}
@@ -193,21 +198,21 @@ export function EventsPage() {
               loading={reasonCodes.isPending}
               style={{ minWidth: 190, width: '100%' }}
               maxTagCount="responsive"
-              aria-label="按原因筛选"
+              aria-label={t('按原因筛选')}
             />
           </Col>
           <Col xs={24} md={8} lg={6}>
             {filters.ip ? (
               <Space wrap>
                 <Tag closable onClose={() => update({ ip: null })} style={{ marginInlineEnd: 0 }}>
-                  IP：{filters.ip}
+                  {t('IP：{ip}', { ip: filters.ip })}
                 </Tag>
               </Space>
             ) : (
               <Input
                 allowClear
                 prefix={<SearchOutlined />}
-                placeholder="搜索 IP、路径、UA、ASN"
+                placeholder={t('搜索 IP、路径、UA、ASN')}
                 value={search}
                 onChange={(e) => {
                   setSearch(e.target.value);
@@ -215,23 +220,23 @@ export function EventsPage() {
                 }}
                 onPressEnter={() => update({ q: search.trim() || null })}
                 onBlur={() => search.trim() !== (filters.q ?? '') && update({ q: search.trim() || null })}
-                aria-label="搜索"
+                aria-label={t('搜索')}
               />
             )}
           </Col>
           <Col flex="auto" style={{ marginLeft: 'auto' }}>
             <Space wrap size={[8, 8]} style={{ justifyContent: 'flex-end', display: 'flex' }}>
-              <Tooltip title="只看观察模式下「本来会被挑战或拒绝」的请求。用来评估误伤。">
-                <Switch size="small" checked={Boolean(filters.wouldAct)} onChange={(v) => update({ wouldAct: v ? '1' : null })} aria-label="只看观察模式下会被处置的" />
-                <span style={{ fontSize: 13, marginRight: 8 }}>观察模式拟处置</span>
+              <Tooltip title={t('只看观察模式下「本来会被挑战或拒绝」的请求。用来评估误伤。')}>
+                <Switch size="small" checked={Boolean(filters.wouldAct)} onChange={(v) => update({ wouldAct: v ? '1' : null })} aria-label={t('只看观察模式下会被处置的')} />
+                <span style={{ fontSize: 13, marginRight: 8 }}>{t('观察模式拟处置')}</span>
               </Tooltip>
-              <Tooltip title={cursors.length === 1 ? '第一页每 15 秒自动刷新' : '翻到后面几页时不自动刷新'}>
-                <Switch size="small" checked={autoRefresh && cursors.length === 1} onChange={setAutoRefresh} aria-label="自动刷新" />
-                <span style={{ fontSize: 13 }}>自动刷新</span>
+              <Tooltip title={cursors.length === 1 ? t('第一页每 15 秒自动刷新') : t('翻到后面几页时不自动刷新')}>
+                <Switch size="small" checked={autoRefresh && cursors.length === 1} onChange={setAutoRefresh} aria-label={t('自动刷新')} />
+                <span style={{ fontSize: 13 }}>{t('自动刷新')}</span>
               </Tooltip>
               {hasFilter ? (
                 <Button type="link" size="small" style={{ padding: 0 }} onClick={() => update({ actions: null, reasons: null, ip: null, q: null, wouldAct: null })}>
-                  重置筛选
+                  {t('重置筛选')}
                 </Button>
               ) : null}
             </Space>
@@ -240,7 +245,13 @@ export function EventsPage() {
       </Card>
 
       {filters.wouldAct && site.mode !== 'observe' ? (
-        <Alert type="info" showIcon style={{ marginBottom: 12 }} message="站点现在不在观察模式" description="「观察模式拟处置」只在站点处于观察模式的那段时间里有记录。" />
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message={t('站点现在不在观察模式')}
+          description={t('「观察模式拟处置」只在站点处于观察模式的那段时间里有记录。')}
+        />
       ) : null}
 
       <Card size="small" styles={{ body: { padding: 0 } }}>
@@ -255,16 +266,16 @@ export function EventsPage() {
           onRow={(e) => ({ onClick: () => setOpened(e), style: { cursor: 'pointer' } })}
           locale={{
             emptyText: query.error ? (
-              <Alert type="error" showIcon message="事件加载失败" description={errorMessage(query.error)} style={{ margin: 16 }} />
+              <Alert type="error" showIcon message={t('事件加载失败')} description={errorMessage(query.error)} style={{ margin: 16 }} />
             ) : (
               <Empty
                 image={Empty.PRESENTED_IMAGE_SIMPLE}
                 description={
                   <span>
-                    {hasFilter ? '没有符合条件的事件。' : '这段时间没有事件。'}
+                    {hasFilter ? t('没有符合条件的事件。') : t('这段时间没有事件。')}
                     <br />
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                      还从没收到过事件的话，请确认防护网关已经接入，并且能连上控制面上报。
+                      {t('还从没收到过事件的话，请确认防护网关已经接入，并且能连上控制面上报。')}
                     </Typography.Text>
                   </span>
                 }
@@ -274,16 +285,16 @@ export function EventsPage() {
         />
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, padding: '10px 16px 0', flexWrap: 'wrap' }}>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            {rangeInfo(preset).label === '24 小时' ? '最近 24 小时' : `最近 ${rangeInfo(preset).label}`} · 本页 {data.length} 条
-            {query.dataUpdatedAt ? ` · 更新于 ${fmtRelative(new Date(query.dataUpdatedAt).toISOString())}` : ''}
+            {t('最近 {range}', { range: rangeLabel })} · {t('本页 {n} 条', { n: data.length })}
+            {query.dataUpdatedAt ? ` · ${t('更新于 {when}', { when: fmtRelative(new Date(query.dataUpdatedAt).toISOString()) })}` : ''}
           </Typography.Text>
           <Space>
             <Button icon={<LeftOutlined />} disabled={cursors.length <= 1} onClick={() => setCursors((c) => c.slice(0, -1))}>
-              上一页
+              {t('上一页')}
             </Button>
-            <span className="mshield-mono">第 {cursors.length} 页</span>
+            <span className="mshield-mono">{t('第 {n} 页', { n: cursors.length })}</span>
             <Button disabled={!nextPage || query.isFetching} onClick={() => nextPage && setCursors((c) => [...c, nextPage])}>
-              下一页
+              {t('下一页')}
               <RightOutlined />
             </Button>
           </Space>

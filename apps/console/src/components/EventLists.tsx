@@ -7,10 +7,12 @@ import { useEvents, useTop } from '../api/queries';
 import { EventDrawer } from './EventDrawer';
 import { ActionTag, ReasonTags } from './tags';
 import { fmtCompact, fmtInt, fmtRelative } from './fmt';
+import { useT } from '../i18n';
 import { sitePath } from '../sites/siteNav';
 
 /** 最近被挑战或被拒绝的事件。点一条就打开判定详情。 */
 export function RecentEvents({ siteId, from, count = 8, extra }: { siteId: string; from: string; count?: number; extra?: ReactNode }) {
+  const t = useT();
   const navigate = useNavigate();
   const [opened, setOpened] = useState<EventDto | null>(null);
   const query = useEvents(siteId, { actions: ['block', 'silent', 'light', 'interactive'] }, from, null);
@@ -19,8 +21,8 @@ export function RecentEvents({ siteId, from, count = 8, extra }: { siteId: strin
   return (
     <Card
       size="small"
-      title="最近的挑战与拒绝"
-      extra={extra ?? <a onClick={() => navigate(`${sitePath(siteId, 'events')}?range=24h`)}>查看全部</a>}
+      title={t('最近的挑战与拒绝')}
+      extra={extra ?? <a onClick={() => navigate(`${sitePath(siteId, 'events')}?range=24h`)}>{t('查看全部')}</a>}
       styles={{ body: { padding: 0 } }}
     >
       {query.isPending ? (
@@ -30,7 +32,7 @@ export function RecentEvents({ siteId, from, count = 8, extra }: { siteId: strin
       ) : query.error ? (
         <div style={{ padding: 16, color: '#cf1322' }}>{errorMessage(query.error)}</div>
       ) : items.length === 0 ? (
-        <Empty description="最近没有被挑战或拒绝的请求" style={{ padding: 24 }} />
+        <Empty description={t('最近没有被挑战或拒绝的请求')} style={{ padding: 24 }} />
       ) : (
         <List
           size="small"
@@ -62,6 +64,7 @@ export function RecentEvents({ siteId, from, count = 8, extra }: { siteId: strin
 
 /** 排行榜：IP、ASN、路径、国家。只统计被挑战和被拒绝的请求。 */
 export function TopSourcesCard({ siteId, from }: { siteId: string; from: string }) {
+  const t = useT();
   const navigate = useNavigate();
   const [kind, setKind] = useState<TopKind>('ip');
   const top = useTop(siteId, kind, from, { limit: 8 });
@@ -74,12 +77,12 @@ export function TopSourcesCard({ siteId, from }: { siteId: string; from: string 
   return (
     <Card
       size="small"
-      title="攻击来源"
+      title={t('攻击来源')}
       extra={
         <>
           {(['ip', 'asn', 'path', 'country'] as TopKind[]).map((k) => (
             <Tag.CheckableTag key={k} checked={kind === k} onChange={() => setKind(k)} style={{ marginInlineEnd: 4 }}>
-              {{ ip: 'IP', asn: 'ASN', path: '路径', country: '地区' }[k]}
+              {{ ip: 'IP', asn: 'ASN', path: t('路径'), country: t('地区') }[k]}
             </Tag.CheckableTag>
           ))}
         </>
@@ -103,15 +106,15 @@ export function TopSourcesCard({ siteId, from }: { siteId: string; from: string 
               <span className="mshield-mono" style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={item.key}>
                 {item.key}
               </span>
-              <span style={{ fontSize: 12, opacity: 0.7, width: 72, textAlign: 'right' }}>{fmtCompact(item.requests)} 次</span>
+              <span style={{ fontSize: 12, opacity: 0.7, width: 72, textAlign: 'right' }}>{t('{n} 次', { n: fmtCompact(item.requests) })}</span>
               <span style={{ width: 64, textAlign: 'right' }}>
-                {item.blocked > 0 ? <Tag color="error" style={{ marginInlineEnd: 0 }}>拒绝 {fmtInt(item.blocked)}</Tag> : null}
+                {item.blocked > 0 ? <Tag color="error" style={{ marginInlineEnd: 0 }}>{t('拒绝 {n}', { n: fmtInt(item.blocked) })}</Tag> : null}
               </span>
             </List.Item>
           )}
         />
       ) : (
-        <Empty description="这段时间没有被挑战或拒绝的请求" style={{ padding: 24 }} />
+        <Empty description={t('这段时间没有被挑战或拒绝的请求')} style={{ padding: 24 }} />
       )}
     </Card>
   );

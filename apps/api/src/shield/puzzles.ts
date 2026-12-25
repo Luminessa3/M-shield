@@ -20,7 +20,7 @@ import {
   type ClickGlyphBox,
   type HoldTrackParams,
 } from '@mshield/shield-core';
-import { cutCell, decodeAlpha, maskDataUrl, warpGlyph, type AlphaImage } from './glyphwarp';
+import { cutCell, decodeAlpha, maskDataUrl, warpGlyph, type AlphaImage, type WarpProfile } from './glyphwarp';
 
 /**
  * 交互题的素材包。图片是离线做好、跟着部署包一起发布的：
@@ -63,6 +63,11 @@ export interface GlyphItem {
   /** 图片或图集的文件名。 */
   file: string;
   char: string;
+  /**
+   * 这个字形是用哪种字体渲染的（构建期记下来的，只做排查和统计用）。
+   * 2026-12 起每个字随机挑一种中文字体，攻击者的模板库要按字体 ×4。
+   */
+  font?: string;
   /** 在图集里的左上角和尺寸。单独图片时偏移为 0。 */
   sx?: number;
   sy?: number;
@@ -107,6 +112,12 @@ export class AssetPack {
    * 解码不了的字形不在这里：出题时不会选中它，免得发出没法变形的固定图。
    */
   private readonly glyphCells = new Map<string, AlphaImage>();
+  /**
+   * 出题时用哪一套字形变形。默认 hard（线上）。
+   * 只有模板匹配基线脚本会把它改成 legacy：要在同一台机器、同一套匹配代码上比「改造前 / 改造后」，
+   * 否则数字没法解释（见 scripts/ocr-baseline.ts）。
+   */
+  warpProfile: WarpProfile = 'hard';
 
   constructor(version: string, backgrounds: PuzzleBackground[], glyphs: GlyphItem[], sheets: Record<string, { w: number; h: number }> = {}, cleanBackgrounds: PuzzleBackground[] = []) {
     this.version = version;
@@ -394,12 +405,60 @@ const CLICK_DECOYS = 3;
 /** 字的颜色。字形图是纯白的遮罩，出题时随机指定一个，客户端染色。都是亮色，压在照片上配描边才看得清。 */
 const CLICK_COLORS = ['#ffd23f', '#ff6b6b', '#4fd1ff', '#7dfc9b', '#ffa94d', '#c79bff', '#ff8fce', '#b3f461', '#ffffff'] as const;
 
+/** #rrggbb → [r, g, b]。 */
+function hexToRgb(hex: string): [number, number, number] {
+  const n = parseInt(hex.slice(1), 16);
+  return [(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff];
+}
+
+/** [r, g, b]（0–255）→ #rrggbb。 */
+function rgbToHex(r: number, g: number, b: number): string {
+  const clamp = (v: number): string => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0');
+  return `#${clamp(r)}${clamp(g)}${clamp(b)}`;
+}
+
+/**
+ * 在调色板的基础上抖一点色相和亮度（±10° / ±8%）。为什么：
+ * 以前同一种颜色在每一道题里都一模一样，攻击者可以把「这个字是这个颜色」当成额外线索；
+ * 抖动之后颜色只在「亮的、能看清的」这一档里变，人眼完全看不出差别，但按颜色聚类就没那么准了。
+ * 亮度夹在 50–78%：再暗压在照片上就看不清，再亮描边会吃掉字迹。
+ */
+function jitterColor(hex: string, random: () => number = Math.random): string {
+  const [r, g, b] = hexToRgb(hex);
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) / 2 / 255;
+  let h = 0;
+  let s = 0;
+  const delta = max - min;
+  if (delta > 0) {
+    s = delta / 255 / (1 - Math.abs(2 * l - 1) || 1);
+    if (max === r) h = ((g - b) / delta) % 6;
+    else if (max === g) h = (b - r) / delta + 2;
+    else h = (r - g) / delta + 4;
+    h *= 60;
+    if (h < 0) h += 360;
+  }
+  const hue = (h + (random() - 0.5) * 20 + 360) % 360;
+  const sat = Math.max(0.25, Math.min(1, s + (random() - 0.5) * 0.2));
+  const light = Math.max(0.5, Math.min(0.78, l + (random() - 0.5) * 0.16));
+  // HSL → RGB。
+  const k = (n: number): number => {
+    const a = sat * Math.min(light, 1 - light);
+    return (light - a * Math.max(-1, Math.min(n - 1, Math.min(n * 6 - 3, 9 - n * 6)))) * 255;
+  };
+  return rgbToHex(k(hue / 60 + 2), k(hue / 60), k(hue / 60 - 4));
+}
+
 /**
  * 把变形后的字迹缩成 32×32 的墨迹遮罩：一格一位，有足够多不透明像素的格子算「笔画」。
  * 判分从「点在字框里」改成「点在笔画附近」——原来点在框的空角上也能过（2026-12-23 用户反馈）。
  * 只封在答案里，不下发给客户端。
+ *
+ * 导出给构建脚本用：字形素材构建完要按同一套算法确认「这个字的可点区域够不够大」
+ * （见 apps/api/scripts/build-assets.ts 的 MIN_CLICK_PX 检查），所以两边必须用同一份实现。
  */
-function inkMaskBase64(img: AlphaImage): string {
+export function inkMaskBase64(img: AlphaImage): string {
   const grid = 32;
   const bits = new Uint8Array((grid * grid) / 8);
   for (let gy = 0; gy < grid; gy += 1) {
@@ -472,14 +531,14 @@ function buildClickLayout(pack: AssetPack, targetCount: number, decoyCount: numb
   for (const g of picked) {
     const cell = pack.glyphPixels(g);
     if (!cell) return null;
-    const warped = warpGlyph(cell, Math.random);
+    const warped = warpGlyph(cell, Math.random, pack.warpProfile);
     images.set(g, maskDataUrl(warped));
     inks.set(g, inkMaskBase64(warped));
   }
   const glyphs = order.map((i) => {
     const g = picked[i]!;
     const box = boxes[i]!;
-    return { img: images.get(g)!, x: box.x, y: box.y, w: box.w, h: box.h, r: box.r, color: CLICK_COLORS[Math.floor(Math.random() * CLICK_COLORS.length)]! };
+    return { img: images.get(g)!, x: box.x, y: box.y, w: box.w, h: box.h, r: box.r, color: jitterColor(CLICK_COLORS[Math.floor(Math.random() * CLICK_COLORS.length)]!) };
   });
   return {
     background,

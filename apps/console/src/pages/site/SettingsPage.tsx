@@ -4,7 +4,9 @@ import { useNavigate, useOutletContext } from 'react-router';
 import type { SiteDto } from '@mshield/protocol';
 import { ApiError, api, errorDetailText, errorMessage } from '../../api/client';
 import { eventQueryParams, useDeleteSite, useSiteKeys, useUpdateSite, useUpdateSiteAlertEmail } from '../../api/queries';
+import { fmtFullDateTime } from '../../components/fmt';
 import { CenteredLoading } from '../../components/Page';
+import { useT } from '../../i18n';
 import { parseHostnames } from '../sites/CreateSite';
 import { sitePath } from '../../sites/siteNav';
 import type { SiteOutletContext } from './SiteLayout';
@@ -30,6 +32,7 @@ function csvField(value: string): string {
  * 改路径短名会让对外的访问地址跟着变，页面上要把这一点说清楚。
  */
 export function SettingsPage() {
+  const t = useT();
   const { site } = useOutletContext<SiteOutletContext>();
   const navigate = useNavigate();
   const { message } = AntdApp.useApp();
@@ -45,19 +48,19 @@ export function SettingsPage() {
   const [alertDraft, setAlertDraft] = useState<string | null>(null);
   const savedAlertEmail = ((site as SiteDto & { alertEmail?: string | null }).alertEmail ?? '').trim();
   const alertEmail = alertDraft ?? savedAlertEmail;
-  const alertError = alertEmail.trim() !== '' && !EMAIL_RE.test(alertEmail.trim()) ? '这不像一个邮箱地址' : null;
+  const alertError = alertEmail.trim() !== '' && !EMAIL_RE.test(alertEmail.trim()) ? t('这不像一个邮箱地址') : null;
 
   const saveAlertEmail = () => {
     const value = alertEmail.trim();
     if (value === savedAlertEmail) {
-      message.info('没有改动');
+      message.info(t('没有改动'));
       return;
     }
     alertUpdate.mutate(value, {
       onSuccess: () => {
         // 保存成功后把草稿固定在刚存下的值上：站点的缓存还要重新拉一次，留给它去追，输入框先别跳回旧值。
         setAlertDraft(value);
-        message.success(value ? '告警邮箱已保存' : '已清空告警邮箱，不再发信');
+        message.success(value ? t('告警邮箱已保存') : t('已清空告警邮箱，不再发信'));
       },
       onError: (err) => message.error([errorMessage(err), err instanceof ApiError ? errorDetailText(err) : ''].filter(Boolean).join('：')),
     });
@@ -70,12 +73,12 @@ export function SettingsPage() {
     if (values.slug.trim() !== site.slug) body.slug = values.slug.trim();
     if (JSON.stringify(hostnames) !== JSON.stringify(site.hostnames)) body.hostnames = hostnames;
     if (Object.keys(body).length === 0) {
-      message.info('没有改动');
+      message.info(t('没有改动'));
       return;
     }
     update.mutate(body, {
       onSuccess: () => {
-        message.success('已保存');
+        message.success(t('已保存'));
         form.resetFields();
       },
       onError: (err) => message.error([errorMessage(err), err instanceof ApiError ? errorDetailText(err) : ''].filter(Boolean).join('：')),
@@ -99,6 +102,7 @@ export function SettingsPage() {
         if (!data.nextCursor) break;
         cursor = data.nextCursor;
       }
+      // CSV 的表头是给 Excel/脚本读的字段名，不翻译：换了名字，别人写好的透视表就断了。
       const header = ['id', 'ts', 'kind', 'mode', 'action', 'wouldAction', 'reasons', 'score', 'ip', 'asn', 'country', 'method', 'path', 'status', 'ua', 'hasToken', 'challenge'];
       // reasons 在接口里是数组，上面被 String() 成了用逗号拼的串；换成分号拼，免得和 CSV 的逗号混在一起。
       const csv = [header, ...rows.map((r) => r.map((cell, i) => (i === 6 ? cell.replace(/,/g, ';') : cell)))]
@@ -111,7 +115,7 @@ export function SettingsPage() {
       a.download = `mshield-${site.slug}-events-${new Date().toISOString().slice(0, 10)}.csv`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1_000);
-      message.success(`已导出 ${rows.length} 条事件`);
+      message.success(t('已导出 {n} 条事件', { n: rows.length }));
     } catch (err) {
       setExportError(errorMessage(err));
     } finally {
@@ -122,33 +126,35 @@ export function SettingsPage() {
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
       <Form<FormValues> form={form} layout="vertical" requiredMark={false} initialValues={{ name: site.name, slug: site.slug, hostnamesText: site.hostnames.join('\n') }} onFinish={save}>
-        <Card size="small" title="基本信息">
-          <Form.Item name="name" label="站点名称" rules={[{ required: true, whitespace: true, message: '请填写站点名称' }, { max: 64, message: '最多 64 个字符' }]}>
+        <Card size="small" title={t('基本信息')}>
+          <Form.Item name="name" label={t('站点名称')} rules={[{ required: true, whitespace: true, message: t('请填写站点名称') }, { max: 64, message: t('最多 64 个字符') }]}>
             <Input maxLength={64} style={{ maxWidth: 360 }} />
           </Form.Item>
           <Form.Item
             name="slug"
-            label="路径短名"
+            label={t('路径短名')}
             extra={
               <>
-                站点的短标识（<span className="mshield-mono">{`/s/<短名>/`}</span> 这种地址里用的就是它），3 到 32 个字符，只能用小写字母、数字和连字符。它是全局唯一的，改了不影响已经嵌在网页里的 siteKey。
+                {t('站点的短标识（')}
+                <span className="mshield-mono">{`/s/<短名>/`}</span>
+                {t(' 这种地址里用的就是它），3 到 32 个字符，只能用小写字母、数字和连字符。它是全局唯一的，改了不影响已经嵌在网页里的 siteKey。')}
               </>
             }
-            rules={[{ required: true, message: '请填写路径短名' }, { pattern: SLUG_RE, message: '3 到 32 个字符，只能用小写字母、数字和连字符，两头不能是连字符' }]}
+            rules={[{ required: true, message: t('请填写路径短名') }, { pattern: SLUG_RE, message: t('3 到 32 个字符，只能用小写字母、数字和连字符，两头不能是连字符') }]}
           >
             <Input className="mshield-mono" maxLength={32} style={{ maxWidth: 360 }} />
           </Form.Item>
           <Form.Item
             name="hostnamesText"
-            label="主机名"
-            extra="每行一个。用自有域名时，请求里的主机名要和这里的某一项一致。"
+            label={t('主机名')}
+            extra={t('每行一个。用自有域名时，请求里的主机名要和这里的某一项一致。')}
             rules={[
               {
                 validator: (_, value: string | undefined) => {
                   const list = parseHostnames(value ?? '');
-                  if (list.length === 0) return Promise.reject(new Error('至少填一个主机名'));
+                  if (list.length === 0) return Promise.reject(new Error(t('至少填一个主机名')));
                   const bad = list.filter((h) => !HOSTNAME_RE.test(h));
-                  return bad.length ? Promise.reject(new Error(`这几个不像域名：${bad.join('、')}`)) : Promise.resolve();
+                  return bad.length ? Promise.reject(new Error(t('这几个不像域名：{list}', { list: bad.join('、') }))) : Promise.resolve();
                 },
               },
             ]}
@@ -156,41 +162,41 @@ export function SettingsPage() {
             <Input.TextArea rows={4} style={{ maxWidth: 480 }} />
           </Form.Item>
           <Button type="primary" htmlType="submit" loading={update.isPending}>
-            保存
+            {t('保存')}
           </Button>
         </Card>
       </Form>
 
-      <Card size="small" title="告警接收邮箱">
+      <Card size="small" title={t('告警接收邮箱')}>
         <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>
-          攻击迹象达到阈值时，给这个邮箱发一封信，说明被攻击的站点、时间和最近的处置情况。
+          {t('攻击迹象达到阈值时，给这个邮箱发一封信，说明被攻击的站点、时间和最近的处置情况。')}
           <br />
-          同一个站点 30 分钟内最多一封；只在最近 5 分钟里被拒绝的请求占比过半、而且数量不少的时候才发，避免正常波动也来骚扰你。
+          {t('同一个站点 30 分钟内最多一封；只在最近 5 分钟里被拒绝的请求占比过半、而且数量不少的时候才发，避免正常波动也来骚扰你。')}
         </Typography.Paragraph>
         <Space wrap align="start">
           <Input
             value={alertEmail}
             onChange={(e) => setAlertDraft(e.target.value)}
-            placeholder="security@example.com（留空表示不发）"
+            placeholder={t('security@example.com（留空表示不发）')}
             status={alertError ? 'error' : undefined}
             style={{ width: 320 }}
             maxLength={254}
-            aria-label="告警接收邮箱"
+            aria-label={t('告警接收邮箱')}
             type="email"
             autoComplete="email"
           />
           <Button type="primary" loading={alertUpdate.isPending} disabled={alertError !== null} onClick={saveAlertEmail}>
-            保存
+            {t('保存')}
           </Button>
           {savedAlertEmail && alertEmail !== '' ? (
             <Button
               disabled={alertUpdate.isPending}
               onClick={() => {
                 setAlertDraft('');
-                alertUpdate.mutate('', { onSuccess: () => message.success('已清空告警邮箱，不再发信') });
+                alertUpdate.mutate('', { onSuccess: () => message.success(t('已清空告警邮箱，不再发信')) });
               }}
             >
-              清空
+              {t('清空')}
             </Button>
           ) : null}
         </Space>
@@ -198,56 +204,60 @@ export function SettingsPage() {
           <Alert type="error" showIcon style={{ marginTop: 12 }} message={alertError} />
         ) : (
           <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 12, marginBottom: 0 }}>
-            {savedAlertEmail ? `当前：${savedAlertEmail}。留空保存就是关掉告警邮件。` : '现在是空的：达到阈值也不发信。'}
+            {savedAlertEmail ? t('当前：{email}。留空保存就是关掉告警邮件。', { email: savedAlertEmail }) : t('现在是空的：达到阈值也不发信。')}
           </Typography.Paragraph>
         )}
       </Card>
 
-      <Card size="small" title="标识" loading={keys.isPending}>
+      <Card size="small" title={t('标识')} loading={keys.isPending}>
         <Descriptions
           size="small"
           column={{ xs: 1, md: 2 }}
           items={[
-            { key: 'id', label: '站点 ID', children: <span className="mshield-mono">{site.id}</span> },
+            { key: 'id', label: t('站点 ID'), children: <span className="mshield-mono">{site.id}</span> },
             { key: 'key', label: 'siteKey', children: <Typography.Text copyable code className="mshield-mono">{site.siteKey}</Typography.Text> },
-            { key: 'kid', label: '密钥编号', children: <span className="mshield-mono">{keys.data?.keyId ?? '—'}</span> },
-            { key: 'created', label: '创建时间', children: new Date(site.createdAt).toLocaleString() },
+            { key: 'kid', label: t('密钥编号'), children: <span className="mshield-mono">{keys.data?.keyId ?? '—'}</span> },
+            { key: 'created', label: t('创建时间'), children: fmtFullDateTime(site.createdAt) },
           ]}
         />
         <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 12, marginBottom: 0 }}>
-          密钥的轮换在「<a href={sitePath(site.id, 'setup')}>接入指引</a>」里。
+          {t('密钥的轮换在「')}
+          <a href={sitePath(site.id, 'setup')}>{t('接入指引')}</a>
+          {t('」里。')}
         </Typography.Paragraph>
       </Card>
 
-      <Card size="small" title="导出">
+      <Card size="small" title={t('导出')}>
         <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>
-          导出这个站点最近 24 小时的安全事件（CSV，最多 2 万条）。用 Excel 打开时中文不会乱码。
+          {t('导出这个站点最近 24 小时的安全事件（CSV，最多 2 万条）。用 Excel 打开时中文不会乱码。')}
         </Typography.Paragraph>
         <Button loading={exporting} onClick={() => void exportCsv()}>
-          导出最近 24 小时的事件
+          {t('导出最近 24 小时的事件')}
         </Button>
         {exportError ? <Alert type="error" showIcon style={{ marginTop: 12 }} message={exportError} /> : null}
       </Card>
 
-      <Card size="small" title="删除站点" styles={{ header: { color: '#cf1322' } }}>
+      <Card size="small" title={t('删除站点')} styles={{ header: { color: '#cf1322' } }}>
         <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>
-          删除后：策略、事件、密钥都不再可用，无法恢复。已经配在网站里的 siteKey 不会再指向任何站点。路径短名会被释放，别的站点可以用。
+          {t('删除后：策略、事件、密钥都不再可用，无法恢复。已经配在网站里的 siteKey 不会再指向任何站点。路径短名会被释放，别的站点可以用。')}
         </Typography.Paragraph>
         <Popconfirm
-          title="删除站点"
+          title={t('删除站点')}
           description={
             <div>
-              <div style={{ marginBottom: 8 }}>输入站点名称 <span className="mshield-mono">{site.name}</span> 确认：</div>
+              <div style={{ marginBottom: 8 }}>
+                {t('输入站点名称')} <span className="mshield-mono">{site.name}</span> {t('确认：')}
+              </div>
               <Input value={confirmName} onChange={(e) => setConfirmName(e.target.value)} placeholder={site.name} />
             </div>
           }
-          okText="删除"
+          okText={t('删除')}
           okButtonProps={{ danger: true, disabled: confirmName !== site.name }}
-          cancelText="取消"
+          cancelText={t('取消')}
           onConfirm={() =>
             remove.mutate(site.id, {
               onSuccess: () => {
-                message.success('站点已删除');
+                message.success(t('站点已删除'));
                 navigate('/sites');
               },
               onError: (err) => message.error(errorMessage(err)),
@@ -255,7 +265,7 @@ export function SettingsPage() {
           }
         >
           <Button danger loading={remove.isPending}>
-            删除这个站点
+            {t('删除这个站点')}
           </Button>
         </Popconfirm>
       </Card>

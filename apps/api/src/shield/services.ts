@@ -3,6 +3,8 @@ import type { EventRecorder } from './events';
 import type { EngineDeps } from './engine';
 import type { SearchBotVerifier } from './searchbot';
 import type { SiteStore } from './store';
+import type { TapStore } from './taps';
+import type { VisitorReputation } from '@mshield/shield-core';
 
 /** 防护盾运行时的各项设置。来自环境变量，见 config.ts。 */
 export interface ShieldSettings {
@@ -34,4 +36,10 @@ export interface ShieldServices {
   deps: EngineDeps;
   verifier: SearchBotVerifier;
   settings: ShieldSettings;
+  /**
+   * 跨站点的访客信誉、逐击上报的到达时刻。都是**单进程内存**：进程重启、实例休眠、多实例部署都会丢，
+   * 丢了只等于「少一个加分信号」，不会误伤。测试里可以在 beforeEach 重置。
+   */
+  reputation: VisitorReputation;
+  taps: TapStore;
 }

@@ -1,8 +1,8 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { FastifyPluginAsyncTypebox } from '@fastify/type-provider-typebox';
 import { Type } from '@sinclair/typebox';
-import { CLEARANCE_COOKIE, CaptchaChallengeBody, CaptchaVerifyBody, FlashRevealBody, SiteKey, SiteverifyBody, type SiteverifyResult, ShieldStartBody, ShieldVerifyBody } from '@mshield/protocol';
-import { beginCaptcha, beginShield, revealFlash, siteverify, verifyCaptcha, verifyShield } from './engine';
+import { CLEARANCE_COOKIE, CaptchaChallengeBody, CaptchaTapBody, CaptchaVerifyBody, FlashRevealBody, SiteKey, SiteverifyBody, type SiteverifyResult, ShieldStartBody, ShieldVerifyBody } from '@mshield/protocol';
+import { beginCaptcha, beginShield, revealFlash, siteverify, verifyCaptcha, verifyShield, verifyTap } from './engine';
 import { pageHeaders, renderChallengePage, renderInfoPage, type PageConfig } from './page';
 import type { ShieldServices } from './services';
 import type { SiteRuntime } from './store';
@@ -21,6 +21,7 @@ export function visitorOf(svc: ShieldServices, req: FastifyRequest) {
   const raw = req.raw;
   return visitorFromRequest({
     headers: req.headers as HeaderMap,
+    rawHeaders: raw.rawHeaders,
     method: req.method,
     url: raw.url ?? '/',
     socketAddress: raw.socket?.remoteAddress ?? null,
@@ -189,6 +190,23 @@ export const publicApiRoutes: FastifyPluginAsyncTypebox = async (app) => {
     const visitor = visitorOf(svc, req);
     const out = await revealFlash(svc.deps, rt, visitor, req.body);
     return out.result;
+  });
+
+  // 逐击上报（可选）：每点一下报一次，服务端只记到达时刻。不是交卷，不算一次尝试，不给令牌。
+  // 没上报的客户端完全不受影响（交卷时按「没有证据」处理）。
+  app.post('/shield/api/v1/captcha/tap', { schema: { body: CaptchaTapBody } }, async (req, reply) => {
+    const rt = await loadSite(svc, req.body.sitekey);
+    if (!rt) return reply.code(404).send({ error: { code: 'SITE_NOT_FOUND', message: '站点不存在' } });
+    if (rejectPausedSite(reply, rt, 'captcha')) return reply;
+    const visitor = visitorOf(svc, req);
+    const out = await verifyTap(svc.deps, rt, visitor, req.body);
+    if (!out.ok) {
+      const code = out.code ?? 'invalid';
+      return reply
+        .code(out.status)
+        .send({ ok: false, error: { code, message: code === 'rate-limited' ? CAPTCHA_ERROR_MESSAGE['rate-limited'] : '这次点击上报无效。' }, ...(out.retryAfterSec !== undefined ? { retryAfterSec: out.retryAfterSec } : {}) });
+    }
+    return { ok: true, ...(out.duplicate ? { duplicate: true } : {}) };
   });
 
   // 网站后端校验凭证。调它的是客户的服务器，不按访客 IP 限速，只靠这条路由自己的限速兜底。

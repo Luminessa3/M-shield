@@ -7,6 +7,7 @@ import { useAuthSettings, useRegister, useRequestEmailCode } from '../api/querie
 import { CenteredLoading } from '../components/Page';
 import { SelfCaptcha } from '../components/SelfCaptcha';
 import { useCountdown } from '../hooks/useCountdown';
+import { useT } from '../i18n';
 import { AuthCard } from './auth/AuthCard';
 import { authErrorText } from './auth/authErrors';
 import { useLeaveIfLoggedIn } from './auth/useLeaveIfLoggedIn';
@@ -28,6 +29,7 @@ const DEFAULT_RESEND_SECONDS = 60;
  * 接口的每一种报错都翻译成一句人话，不让人对着错误码发呆。
  */
 export function RegisterPage() {
+  const t = useT();
   const navigate = useNavigate();
   const session = useLeaveIfLoggedIn();
   const settings = useAuthSettings();
@@ -62,10 +64,10 @@ export function RegisterPage() {
       countdown.start(res.resendAfterSec > 0 ? res.resendAfterSec : DEFAULT_RESEND_SECONDS);
       setCodeSent(true);
       setCodeOptional(!res.emailRequired);
-      message.success(res.emailRequired ? `验证码已发送到 ${email}` : '这个服务不需要邮箱验证码，直接注册即可');
+      message.success(res.emailRequired ? t('验证码已发送到 {email}', { email }) : t('这个服务不需要邮箱验证码，直接注册即可'));
     } catch (err) {
       // 表单没填好时字段下面已经标红了，这里只管接口报的错。
-      if (err instanceof ApiError) setCodeError(authErrorText(err));
+      if (err instanceof ApiError) setCodeError(authErrorText(err, t));
     }
   };
 
@@ -83,7 +85,7 @@ export function RegisterPage() {
     };
     register.mutate(body, {
       onSuccess: () => {
-        message.success('注册成功');
+        message.success(t('注册成功'));
         navigate('/', { replace: true });
       },
       onError: (err) => {
@@ -93,7 +95,7 @@ export function RegisterPage() {
           setCaptchaToken('');
           setCaptchaReset((n) => n + 1);
         }
-        setFormError(authErrorText(err));
+        setFormError(authErrorText(err, t));
       },
     });
   };
@@ -105,13 +107,13 @@ export function RegisterPage() {
       ) : settings.error || !settings.data ? (
         <Result
           status="warning"
-          title="暂时不能注册"
-          subTitle={settingsMissing ? '这个控制面没有开放注册功能。' : authErrorText(settings.error)}
+          title={t('暂时不能注册')}
+          subTitle={settingsMissing ? t('这个控制面没有开放注册功能。') : authErrorText(settings.error, t)}
           extra={
             <Space>
-              {settingsMissing ? null : <Button onClick={() => void settings.refetch()}>重试</Button>}
+              {settingsMissing ? null : <Button onClick={() => void settings.refetch()}>{t('重试')}</Button>}
               <Button type="primary" onClick={() => navigate('/login')}>
-                回登录页
+                {t('回登录页')}
               </Button>
             </Space>
           }
@@ -119,80 +121,80 @@ export function RegisterPage() {
       ) : !settings.data.registrationOpen ? (
         <Result
           status="info"
-          title="现在没有开放注册"
-          subTitle="请用已有的账号登录。需要新账号的话，请联系系统管理员。"
+          title={t('现在没有开放注册')}
+          subTitle={t('请用已有的账号登录。需要新账号的话，请联系系统管理员。')}
           extra={
             <Button type="primary" onClick={() => navigate('/login')}>
-              回登录页
+              {t('回登录页')}
             </Button>
           }
         />
       ) : (
         <>
           <Typography.Title level={5} style={{ marginTop: 0, marginBottom: 16 }}>
-            注册
+            {t('注册')}
           </Typography.Title>
           {formError ? (
             <Alert type="error" showIcon message={formError} style={{ marginBottom: 16 }} role="alert" />
           ) : null}
           <Form<RegisterForm> form={form} layout="vertical" requiredMark={false} onFinish={submit}>
-            <Form.Item name="email" label="邮箱" rules={[{ required: true, whitespace: true, message: '请输入邮箱' }, { type: 'email', message: '邮箱格式不对' }]} extra="用来登录，也是找回密码的凭据。">
+            <Form.Item name="email" label={t('邮箱')} rules={[{ required: true, whitespace: true, message: t('请输入邮箱') }, { type: 'email', message: t('邮箱格式不对') }]} extra={t('用来登录，也是找回密码的凭据。')}>
               <Input autoComplete="username" autoFocus maxLength={254} />
             </Form.Item>
-            <Form.Item name="accountName" label="账号名（可选）" rules={[{ max: 64, message: '最多 64 个字符' }]} extra="一个账号就是一个工作区，站点都建在它下面。不填就用邮箱 @ 前面的部分。">
+            <Form.Item name="accountName" label={t('账号名（可选）')} rules={[{ max: 64, message: t('最多 64 个字符') }]} extra={t('一个账号就是一个工作区，站点都建在它下面。不填就用邮箱 @ 前面的部分。')}>
               <Input autoComplete="organization" maxLength={64} />
             </Form.Item>
-            <Form.Item name="password" label="密码" hasFeedback rules={[{ required: true, message: '请输入密码' }, { min: 8, message: '至少 8 位' }, { max: 200, message: '最多 200 位' }]}>
+            <Form.Item name="password" label={t('密码')} hasFeedback rules={[{ required: true, message: t('请输入密码') }, { min: 8, message: t('至少 8 位') }, { max: 200, message: t('最多 200 位') }]}>
               <Input.Password autoComplete="new-password" maxLength={200} />
             </Form.Item>
             <Form.Item
               name="confirm"
-              label="再输一次密码"
+              label={t('再输一次密码')}
               dependencies={['password']}
               hasFeedback
               rules={[
-                { required: true, message: '请再输一次密码' },
+                { required: true, message: t('请再输一次密码') },
                 ({ getFieldValue }) => ({
-                  validator: (_, value: string | undefined) => (!value || getFieldValue('password') === value ? Promise.resolve() : Promise.reject(new Error('两次输入的密码不一样'))),
+                  validator: (_, value: string | undefined) => (!value || getFieldValue('password') === value ? Promise.resolve() : Promise.reject(new Error(t('两次输入的密码不一样')))),
                 }),
               ]}
             >
               <Input.Password autoComplete="new-password" maxLength={200} />
             </Form.Item>
             {inviteRequired ? (
-              <Form.Item name="inviteCode" label="邀请码" rules={[{ required: true, whitespace: true, message: '请输入邀请码' }]}>
+              <Form.Item name="inviteCode" label={t('邀请码')} rules={[{ required: true, whitespace: true, message: t('请输入邀请码') }]}>
                 <Input autoComplete="off" maxLength={64} />
               </Form.Item>
             ) : null}
             {showCodeField ? (
               // 输入框和「发送验证码」并排。里面那一项是 noStyle 的，它的校验提示和接口报错都显示在这一项下面。
-              <Form.Item label="邮箱验证码" required validateStatus={codeError ? 'error' : undefined} help={codeError ?? undefined} style={{ marginBottom: 24 }}>
+              <Form.Item label={t('邮箱验证码')} required validateStatus={codeError ? 'error' : undefined} help={codeError ?? undefined} style={{ marginBottom: 24 }}>
                 <Space.Compact style={{ width: '100%' }}>
-                  <Form.Item name="code" noStyle rules={[{ required: true, whitespace: true, message: '请输入邮箱验证码' }, { min: 4, max: 12, message: '验证码是 4 到 12 个字符' }]}>
-                    <Input autoComplete="one-time-code" placeholder="邮件里的验证码" maxLength={12} />
+                  <Form.Item name="code" noStyle rules={[{ required: true, whitespace: true, message: t('请输入邮箱验证码') }, { min: 4, max: 12, message: t('验证码是 4 到 12 个字符') }]}>
+                    <Input autoComplete="one-time-code" placeholder={t('邮件里的验证码')} maxLength={12} />
                   </Form.Item>
                   <Button onClick={() => void sendEmailCode()} loading={sendCode.isPending} disabled={countdown.left > 0} style={{ width: 136 }}>
-                    {countdown.left > 0 ? `${countdown.left} 秒后重发` : codeSent ? '重新发送' : '发送验证码'}
+                    {countdown.left > 0 ? t('{n} 秒后重发', { n: countdown.left }) : codeSent ? t('重新发送') : t('发送验证码')}
                   </Button>
                 </Space.Compact>
                 <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                  收不到邮件？联系房东：<a href="mailto:admin@sam03.org">admin@sam03.org</a>
+                  {t('收不到邮件？联系房东：')}<a href="mailto:admin@sam03.org">admin@sam03.org</a>
                 </Typography.Text>
               </Form.Item>
             ) : null}
             {selfCaptcha ? (
-              <Form.Item label="人机验证" style={{ marginBottom: 24 }}>
+              <Form.Item label={t('人机验证')} style={{ marginBottom: 24 }}>
                 <SelfCaptcha config={selfCaptcha} resetKey={captchaReset} onToken={setCaptchaToken} />
               </Form.Item>
             ) : null}
             <Button type="primary" htmlType="submit" block loading={register.isPending} style={{ marginTop: showCodeField ? 0 : 4 }}>
-              注册
+              {t('注册')}
             </Button>
           </Form>
           <div style={{ textAlign: 'center', marginTop: 12 }}>
-            已经有账号？{' '}
+            {t('已经有账号？')}{' '}
             <Button type="link" style={{ padding: 0 }} onClick={() => navigate('/login')}>
-              去登录
+              {t('去登录')}
             </Button>
           </div>
         </>
