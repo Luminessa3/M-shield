@@ -1,0 +1,27 @@
+name: Feature request
+description: Suggest a challenge type, a rule capability, or an integration
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to stop or measure? Real examples beat ideas.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your idea
+      description: If it is a challenge type, describe what the visitor does and what the server can measure that the client cannot fake.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Challenge type
+        - WAF rules / rate limits
+        - Console
+        - SDK / integrations
+        - Docs
+        - Other
