@@ -962,8 +962,8 @@ export const ptBR: Dict = {
   '进入站点': 'Abrir o site',
   '进入紧急模式': 'Entrar no modo emergência',
   '连续使用也不超过这个时长': 'Nunca passa disso, mesmo em uso contínuo',
-  '连续失败到站点设定的次数（默认 3 次）后会被限流一段时间（默认 10 分钟）。等一会儿再来，或者换个网络。':
-    'Após o número de falhas definido pelo site (3 por padrão) você fica limitado por um tempo (10 minutos por padrão). Tente mais tarde ou em outra rede.',
+  '连续失败到站点设定的次数（默认 5 次）后会被限流一段时间（默认 10 分钟）。等一会儿再来，或者换个网络。':
+    'Após o número de falhas definido pelo site (5 por padrão) você fica limitado por um tempo (10 minutos por padrão). Tente mais tarde ou em outra rede.',
   '连错到上限后，这个访客多少分钟内不能再验证。0 表示只拒到当前这一分钟结束。': 'Minutos em que o visitante não pode verificar após o limite de falhas. 0 = só até o fim do minuto atual.',
   '连错后的限流时长': 'Limite após falhas',
   '连错后的限流时长（分钟）': 'Limite após falhas (min)',

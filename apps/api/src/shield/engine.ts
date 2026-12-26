@@ -850,6 +850,9 @@ async function precheck(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor, now
     return { step: blockedStep(MESSAGES.blocklisted, now), reasons: [listReason(list)], signals: [signal('list.block', 100, true, detail)], stages };
   }
   stages.push({ stage: 'lists', verdict: list ? 'pass' : 'skip', summary: list ? '命中白名单' : undefined });
+  // 白名单是「完全信任」：不参与连错拦截、限流，也不再看后面的评分（站长把某个 IP/网段加白，就是不想让它被验证挡）。
+  // 以前这里只是记一句「命中白名单」就往下走，结果加白的 IP 连错几次照样被 10 分钟拦掉。
+  if (list?.action === 'allow') return null;
 
   const keys = rateKeys(visitor);
   const blockMinutes = failBlockMinutes(rt);
@@ -1461,9 +1464,31 @@ export function captchaResult(out: Outcome, maxAttempts: number): CaptchaVerifyR
 
 // ---------- 人机验证组件 ----------
 
-export async function beginCaptcha(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor, body: { kind?: ChallengeKindParam; env?: unknown; action?: string }, now = new Date()): Promise<{ issued: IssuedPuzzle | null; error?: CaptchaVerifyResult['error']; retryAfterSec?: number; message?: string; event?: EventInput }> {
+export async function beginCaptcha(deps: EngineDeps, rt: SiteRuntime, visitor: Visitor, body: { kind?: ChallengeKindParam; env?: unknown; action?: string }, now = new Date()): Promise<{ issued: IssuedPuzzle | null; passed?: { token: string; expiresAt: number }; error?: CaptchaVerifyResult['error']; retryAfterSec?: number; message?: string; event?: EventInput }> {
   const page = '/captcha';
-  if (rt.policy.mode === 'off') return { issued: null, error: 'site-disabled', event: { mode: 'off', kind: 'request', action: 'block', reasons: ['R_OBSERVE'], score: 0, path: page, hasToken: false } };
+  // 站点切到「关闭」= 不做任何识别：和防护盾一样直接发令牌（level 为 silent），不再出题。
+  // 以前这里回 site-disabled，组件就显示「验证未完成 / 出现错误，点击重试」，等于把站长的开关变成了访客的报错。
+  if (rt.policy.mode === 'off') {
+    const nowSec = Math.floor(now.getTime() / 1000);
+    const issued = issueToken({ secret: rt.secret, type: 'captcha', siteKey: rt.site.site_key, level: 'silent', ipPrefix: visitor.prefix, uaHash: visitor.uaHash, ttlSec: CAPTCHA_TTL_SEC, now: nowSec });
+    return {
+      issued: null,
+      passed: { token: issued.token, expiresAt: issued.expiresAt },
+      event: { mode: 'off', kind: 'request', action: 'allow', reasons: ['R_OBSERVE'], score: 0, path: page, hasToken: false },
+    };
+  }
+
+  // 白名单：同样不发题，直接给一张凭证（站长把某个 IP/网段加白，就是不想让它被验证挡）。
+  const listedAllow = matchList(rt, visitor);
+  if (listedAllow?.action === 'allow') {
+    const nowSec = Math.floor(now.getTime() / 1000);
+    const issued = issueToken({ secret: rt.secret, type: 'captcha', siteKey: rt.site.site_key, level: 'interactive', ipPrefix: visitor.prefix, uaHash: visitor.uaHash, ttlSec: CAPTCHA_TTL_SEC, now: nowSec });
+    return {
+      issued: null,
+      passed: { token: issued.token, expiresAt: issued.expiresAt },
+      event: { mode: rt.policy.mode, kind: 'request', action: 'allow', reasons: ['R_ALLOW_LISTED'], score: 0, path: page, hasToken: false },
+    };
+  }
   const pre = await precheck(deps, rt, visitor, now, { issue: true });
   if (pre) {
     const blocked = pre.reasons.some((r) => r === 'R_IP_BLOCKLIST' || r === 'R_ASN_BLOCKLIST' || r === 'R_JA3_TOOL' || r === 'R_CHALLENGE_EXHAUSTED' || r === 'R_SCORE_BLOCK');

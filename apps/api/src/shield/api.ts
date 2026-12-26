@@ -162,6 +162,8 @@ export const publicApiRoutes: FastifyPluginAsyncTypebox = async (app) => {
     const visitor = visitorOf(svc, req);
     const out = await beginCaptcha(svc.deps, rt, visitor, { kind: req.body.kind, env: req.body.env, action: req.body.action });
     if (out.event) svc.recorder.record(rt.site.id, visitor, out.event);
+    // 站点处于「关闭」：不出题，直接给一张 silent 凭证（组件据此显示验证成功，表单照常可用）。
+    if (out.passed) return { pass: { token: out.passed.token, expiresAt: out.passed.expiresAt } };
     if (!out.issued) {
       const error = out.error ?? 'invalid';
       return reply

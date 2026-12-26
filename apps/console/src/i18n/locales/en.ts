@@ -961,8 +961,8 @@ export const en: Dict = {
   '进入站点': 'Open site',
   '进入紧急模式': 'Enter emergency mode',
   '连续使用也不超过这个时长': 'Never exceeded even with continuous use',
-  '连续失败到站点设定的次数（默认 3 次）后会被限流一段时间（默认 10 分钟）。等一会儿再来，或者换个网络。':
-    'After the number of failures the site configured (3 by default) you are rate-limited for a while (10 minutes by default). Try again later or from another network.',
+  '连续失败到站点设定的次数（默认 5 次）后会被限流一段时间（默认 10 分钟）。等一会儿再来，或者换个网络。':
+    'After the number of failures the site configured (5 by default) you are rate-limited for a while (10 minutes by default). Try again later or from another network.',
   '连错到上限后，这个访客多少分钟内不能再验证。0 表示只拒到当前这一分钟结束。': 'How many minutes a visitor cannot retry after hitting the failure limit. 0 means only until the current minute ends.',
   '连错后的限流时长': 'Rate limit after repeated failures',
   '连错后的限流时长（分钟）': 'Rate limit after repeated failures (minutes)',

@@ -331,7 +331,7 @@ describe('防护盾', () => {
     let s = await step(await post('/shield/api/v1/shield/start', { sitekey: siteKey(), env: CLEAN_ENV }, headers));
     if (s.status !== 'pow') throw new Error('应为 pow');
     const pow = s.pow;
-    for (let i = 0; i < 3; i += 1) s = await step(await post('/shield/api/v1/shield/verify', { sitekey: siteKey(), pow: { token: pow.token, counter: '1' }, env: CLEAN_ENV }, headers));
+    for (let i = 0; i < 5; i += 1) s = await step(await post('/shield/api/v1/shield/verify', { sitekey: siteKey(), pow: { token: pow.token, counter: '1' }, env: CLEAN_ENV }, headers));
     assert.equal(s.status, 'blocked');
     assert.match(s.status === 'blocked' ? s.message : '', /多次/);
     assert.ok(s.status === 'blocked' && s.retryAfterSec! >= 1 && s.retryAfterSec! <= 61);
@@ -550,6 +550,52 @@ describe('防护盾', () => {
     const afterRevoke = await get(`/s/${slug()}/`, visitorHeaders(blockedIp));
     assert.equal(afterRevoke.statusCode, 403, '撤销封禁后仍要验证');
     assert.ok(afterRevoke.body.includes('id="mshield-config"'), '但现在是验证页而不是拒绝页');
+  });
+
+  it('白名单：组件直接给凭证；被连错拦住的 IP 加白之后立刻恢复', async () => {
+    const blockedIp = '203.0.113.152';
+    const headers = visitorHeaders(blockedIp);
+    const rt = await ctx.app.shield.store.bySiteKey(siteKey());
+    if (!rt) throw new Error('站点没了');
+    // 先用五次错误把这个 IP 打进 10 分钟拦截。
+    for (let i = 0; i < 5; i += 1) {
+      const c = body<{ challengeId: string }>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'click-text' }, headers));
+      const sealed = openPuzzle(c.challengeId, rt.puzzleKey);
+      if (!sealed || sealed.k !== 'click') throw new Error('应为点字题');
+      await postVerify({ sitekey: siteKey(), challengeId: c.challengeId, answer: { points: sealed.targets.map((t) => [t.x + t.w / 2, t.y + t.h / 2]).reverse() }, ...humanClickTrail(sealed.targets), env: CLEAN_ENV, behavior: BEHAVIOR }, headers);
+    }
+    assert.equal((await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey() }, headers)).statusCode, 403, '先被拦');
+
+    const allow = await api(ctx, ctx.a, 'POST', `/api/v1/sites/${site.site.id}/lists`, { action: 'allow', selectorType: 'ip', selectorValue: blockedIp });
+    assert.equal(allow.statusCode, 201, allow.body);
+    try {
+      const res = await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey() }, headers);
+      assert.equal(res.statusCode, 200, res.body);
+      const passed = body<{ pass?: { token: string } }>(res);
+      assert.ok(passed.pass?.token, '白名单直接给凭证，不再出题');
+      assert.equal(verifyToken({ token: passed.pass.token, secret, type: 'captcha', siteKey: siteKey(), ipPrefix: '203.0.113.0/24', uaHash: undefined }).ok, true);
+      // 防护盾那边也是直接放行，不再被连错拦截。
+      const started = await step(await post('/shield/api/v1/shield/start', { sitekey: siteKey() }, headers));
+      assert.equal(started.status, 'pass');
+    } finally {
+      await api(ctx, ctx.a, 'DELETE', `/api/v1/sites/${site.site.id}/lists/${body<{ id: string }>(allow).id}`);
+    }
+  });
+
+  it('站点切到关闭：组件不再报错，直接给 silent 凭证（siteverify 通过）', async () => {
+    const headers = visitorHeaders('203.0.113.153');
+    await savePolicy({ mode: 'off' });
+    try {
+      const res = await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey() }, headers);
+      assert.equal(res.statusCode, 200, res.body);
+      const passed = body<{ pass?: { token: string } }>(res);
+      assert.ok(passed.pass?.token, '关闭模式下直接给凭证');
+      const out = body<SiteverifyResult>(await post('/shield/api/v1/captcha/siteverify', { secret, response: passed.pass.token }, BACKEND));
+      assert.equal(out.success, true, JSON.stringify(out));
+      assert.equal(out.level, 'silent');
+    } finally {
+      await savePolicy({ mode: 'protect' });
+    }
   });
 
   it('路径规则：放行、拒绝、跳过检查、至少交互验证、至少轻量验证', async () => {
@@ -814,7 +860,7 @@ describe('防护盾', () => {
     assert.equal(miss.success, false);
     assert.equal(miss.error, 'wrong-answer');
     assert.ok(miss.retry?.challengeId, '给下一道题');
-    assert.equal(miss.attemptsLeft, 2);
+    assert.equal(miss.attemptsLeft, 4);
 
     const c3 = await take('slider');
     const bot = body<{ success: boolean; error?: string }>(await postVerify({ sitekey: siteKey(), challengeId: c3.challengeId, answer: sliderX(c3.challengeId), trail: linearTrailTo(sliderX(c3.challengeId)), env: CLEAN_ENV, behavior: BEHAVIOR, touch: false }));
@@ -921,7 +967,7 @@ describe('防护盾', () => {
     const none = await verify(legacy.challengeId);
     assert.equal(none.success, false);
     assert.equal(none.error, 'unhuman');
-    assert.equal(none.attemptsLeft, 2, '算一次失败');
+    assert.equal(none.attemptsLeft, 4, '算一次失败');
     assert.deepEqual((await hits()).filter((s) => s.key === 'click.trail').map((s) => s.detail), ['没有上报点击记录']);
 
     // 指针瞬移到字框正中就点、间隔固定、题目一出来就点：答案全对，照样不过。
@@ -1007,7 +1053,7 @@ describe('防护盾', () => {
     const early = body<{ success: boolean; error?: string; attemptsLeft?: number }>(await post('/shield/api/v1/captcha/verify', { sitekey: siteKey(), challengeId: c.challengeId, answer: sealed.x, trail: trailTo(sealed.x), env: CLEAN_ENV, behavior: BEHAVIOR }, headers));
     assert.equal(early.success, false);
     assert.equal(early.error, 'unhuman', '落点对、轨迹对，但题还没被人看过');
-    assert.equal(early.attemptsLeft, 2, '算一次失败');
+    assert.equal(early.attemptsLeft, 4, '算一次失败');
     await ctx.app.shield.recorder.flush();
     const listed = body<{ items: Events }>(await api(ctx, ctx.a, 'GET', `/api/v1/sites/${site.site.id}/events?ip=203.0.113.221&limit=5`)).items;
     const hit = listed.find((e) => e.kind === 'challenge')?.trace.signals.find((s) => s.key === 'puzzle.early' && s.hit);
@@ -1511,7 +1557,7 @@ describe('防护盾', () => {
       assert.equal(out.result.success, false);
       assert.equal(out.result.error, 'too-slow');
       assert.ok(signalOf(out).includes('flash.late'), `应记「提示消失后磨蹭太久」：${signalOf(out)}`);
-      assert.equal(out.result.attemptsLeft, 2, '算一次失败');
+      assert.equal(out.result.attemptsLeft, 4, '算一次失败');
     }
     // ② 压线（正好 6 秒）算过：边界不能把人挡在外面。
     {
@@ -1679,24 +1725,24 @@ describe('防护盾', () => {
     }
   });
 
-  it('连错三次后不再给题，这个访客被拦 10 分钟，别的访客不受影响', async () => {
+  it('连错五次后不再给题，这个访客被拦 10 分钟，别的访客不受影响', async () => {
     const headers = visitorHeaders('203.0.113.190');
     const rt = await ctx.app.shield.store.bySiteKey(siteKey());
     if (!rt) throw new Error('站点没了');
-    for (let i = 0; i < 3; i += 1) {
+    for (let i = 0; i < 5; i += 1) {
       const c = body<{ challengeId: string }>(await post('/shield/api/v1/captcha/challenge', { sitekey: siteKey(), kind: 'click-text' }, headers));
       const sealed = openPuzzle(c.challengeId, rt.puzzleKey);
       if (!sealed || sealed.k !== 'click') throw new Error('应为点字题');
-      // 真人手滑点错了：顺序反了，但点法是像人的。三次都错才拦。
+      // 真人手滑点错了：顺序反了，但点法是像人的。五次都错才拦。
       const r = body<{ success: boolean; error?: string; retryAfterSec?: number }>(
         await postVerify({ sitekey: siteKey(), challengeId: c.challengeId, answer: { points: sealed.targets.map((t) => [t.x + t.w / 2, t.y + t.h / 2]).reverse() }, env: CLEAN_ENV, behavior: BEHAVIOR, ...humanClickTrail(sealed.targets) }, headers),
       );
       assert.equal(r.success, false);
-      if (i < 2) {
+      if (i < 4) {
         assert.equal(r.error, 'wrong-answer', '还没到上限时只是这一题没过');
         assert.equal(r.retryAfterSec, undefined);
       } else {
-        assert.equal(r.error, 'blocked', '第三次连错：验证失败');
+        assert.equal(r.error, 'blocked', '第五次连错：验证失败');
         assert.ok(r.retryAfterSec !== undefined && r.retryAfterSec > 500 && r.retryAfterSec <= 600, `告诉客户端还要等多久（约 10 分钟）：${r.retryAfterSec}`);
       }
     }
@@ -1852,7 +1898,7 @@ describe('防护盾', () => {
     assert.equal(click.out.success, false);
     assert.equal(click.out.error, 'unhuman');
     assert.match(click.detail, /这种题至少要 900 毫秒/, `应说明下限：${click.detail}`);
-    assert.equal(click.out.attemptsLeft, 2, '算一次失败');
+    assert.equal(click.out.attemptsLeft, 4, '算一次失败');
 
     // 接力题第 1 步：也是 900 毫秒。
     const chain = await submitNow('chain', '203.0.113.232');

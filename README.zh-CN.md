@@ -104,8 +104,8 @@ pnpm seed                         # 演示站点 + 两小时流量 + 一段攻�
 
 | 命令 | 内容 |
 |---|---|
-| `pnpm test` | 核心 91 + API 276 |
-| `pnpm e2e` | 35 个真实浏览器场景（先 `pnpm sdk`） |
+| `pnpm test` | 核心 91 + API 278 |
+| `pnpm e2e` | 36 个真实浏览器场景（先 `pnpm sdk`） |
 | `pnpm smoke` | 控制台界面 226 项（先 `build`、`preview`、`seed`） |
 | `pnpm examples` | 20 项：Node / Python / Go 的令牌校验 |
 | `pnpm verify` | 上面全部串起来，每步一行结论 |

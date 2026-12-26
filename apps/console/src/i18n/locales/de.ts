@@ -962,8 +962,8 @@ export const de: Dict = {
   '进入站点': 'Website öffnen',
   '进入紧急模式': 'Notfallmodus starten',
   '连续使用也不超过这个时长': 'Wird auch bei Dauerbetrieb nicht überschritten',
-  '连续失败到站点设定的次数（默认 3 次）后会被限流一段时间（默认 10 分钟）。等一会儿再来，或者换个网络。':
-    'Nach der von der Website gesetzten Zahl an Fehlversuchen (Standard 3) werden Sie eine Weile gedrosselt (Standard 10 Minuten). Später oder aus einem anderen Netz erneut versuchen.',
+  '连续失败到站点设定的次数（默认 5 次）后会被限流一段时间（默认 10 分钟）。等一会儿再来，或者换个网络。':
+    'Nach der von der Website gesetzten Zahl an Fehlversuchen (Standard 5) werden Sie eine Weile gedrosselt (Standard 10 Minuten). Später oder aus einem anderen Netz erneut versuchen.',
   '连错到上限后，这个访客多少分钟内不能再验证。0 表示只拒到当前这一分钟结束。': 'Wie viele Minuten ein Besucher nach Erreichen des Fehlerlimits nicht erneut prüfen darf. 0 = nur bis zum Ende der laufenden Minute.',
   '连错后的限流时长': 'Drosselung nach Fehlversuchen',
   '连错后的限流时长（分钟）': 'Drosselung nach Fehlversuchen (Min.)',
@@ -993,7 +993,7 @@ export const de: Dict = {
   '风险分 0–100': 'Risikowert 0–100',
   '风险分 {score}': 'Risikowert {score}',
   '验证通过后，我们的脚本会在你自己站点所在的域名下写一枚名为 __mshield_clearance 的 Cookie，内容是签过名的通行令牌：站点密钥、放行级别、签发与到期时间，以及访客网段和 UA 的哈希。它不含明文 IP、邮箱或任何账号信息，换个网络或换浏览器就失效。有效期由该站点在策略里设定（默认 30 分钟，上限受站点配置约束）。':
-    'Nach erfolgreicher Prüfung schreibt unser Skript ein Cookie namens __mshield_clearance auf die Domain Ihrer Website. Es enthält ein signiertes Clearance-Token: Website-Schlüssel, Freigabestufe, Ausstellungs- und Ablaufzeit sowie Hashes von Netzpräfix und UA. Keine Klartext-IP, keine E-Mail, keine Kontodaten; bei Netzwechsel oder anderem Browser wird es ungültig. Die Laufzeit steht in der Richtlinie (Standard 30 Minuten, begrenzt durch die Website-Konfiguration).',
+    'Nach erfolgreicher Prüfung schreibt unser Skript ein Cookie namens __mshield_clearance auf die Domain Ihrer Website. Es enthält ein signiertes Clearance-Token: Website-Schlüssel, Freigabestufe, Ausstellungs- und Ablaufzeit sowie Hashes von Netzpräfix und UA. Keine Klartext-IP, keine E-Mail, keine Kontodaten; bei Netzwechsel oder anderem Browser wird es ungültig. Die Laufzeit steht in der Richtlinie (Standard 50 Minuten, begrenzt durch die Website-Konfiguration).',
   '验证通过就放行': 'Bei bestandener Prüfung durchlassen',
   '验证通过指反向 DNS 确认是搜索蜘蛛': 'Bestätigt heißt: Reverse-DNS bestätigt den Suchbot',
   '验证通过的人次数': 'Erfolgreiche Menschenprüfungen',

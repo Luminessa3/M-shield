@@ -235,7 +235,7 @@ export const PolicyDocument = Type.Object(
          */
         flashHintMs: Type.Integer({ minimum: 500, maximum: 3000, default: 1200 }),
         /** 同一个访客最多验证几次。用尽后拒绝，避免死循环。 */
-        maxAttempts: Type.Integer({ minimum: 1, maximum: 10, default: 3 }),
+        maxAttempts: Type.Integer({ minimum: 1, maximum: 10, default: 5 }),
         /** 连错到上限之后，这个访客多少分钟内不能再验证。0 表示只到当前计数窗结束。 */
         failBlockMinutes: Type.Integer({ minimum: 0, maximum: 1440, default: 10 }),
         /**
@@ -279,7 +279,7 @@ export function defaultPolicyDocument(mode: SiteMode = 'observe'): PolicyDocumen
       allowChain: true,
       allowFlash: true,
       flashHintMs: 1200,
-      maxAttempts: 3,
+      maxAttempts: 5,
       failBlockMinutes: 10,
       takePer10Min: 20,
       appearance: { title: '正在验证您的访问', description: '为了保护网站安全，请稍等片刻，完成验证后自动进入。', brandColor: '#3b6cf6' },

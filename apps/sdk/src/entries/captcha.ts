@@ -225,9 +225,12 @@ function build(el: HTMLElement, options: WidgetOptions & { sitekey: string }): W
   return widget;
 }
 
-async function fetchChallenge(widget: Widget, kind?: CaptchaKind): Promise<CaptchaChallenge> {
+/** 站点切到「关闭」时，服务端不出题，直接回一张 silent 凭证；其余情况都是一道题。 */
+type FetchedChallenge = CaptchaChallenge & { pass?: { token: string; expiresAt: number } };
+
+async function fetchChallenge(widget: Widget, kind?: CaptchaKind): Promise<FetchedChallenge> {
   const env = await collectEnv();
-  return apiPost<CaptchaChallenge>(`${api}/captcha/challenge`, { sitekey: widget.options.sitekey, kind: kind ?? widget.options.kind, action: widget.options.action, env });
+  return apiPost<FetchedChallenge>(`${api}/captcha/challenge`, { sitekey: widget.options.sitekey, kind: kind ?? widget.options.kind, action: widget.options.action, env });
 }
 
 /**
@@ -276,7 +279,7 @@ async function verify(widget: Widget): Promise<void> {
   render(widget, 'running');
   widget.pop.style.display = 'none';
   try {
-    let next: CaptchaChallenge | null = null;
+    let next: FetchedChallenge | null = null;
     /** 取题往返的一半，给蓄力题估计服务端时间用。 */
     let latency = 0;
     let downgraded = false;
@@ -290,6 +293,11 @@ async function verify(widget: Widget): Promise<void> {
         next = await fetchChallenge(widget);
         latency = Math.round((performance.now() - askedAt) / 2);
         if (stale()) return;
+        // 站点处于「关闭」：服务端直接给了凭证，不用出题。组件显示「验证成功」，表单照常提交。
+        if (next.pass) {
+          accept(widget, next.pass.token, next.pass.expiresAt);
+          return;
+        }
         // 访客开了「减少动态效果」：蓄力题的指针一直在动，换一道点字题。只换这一次，换不到就照原样做。
         if (next.kind === 'hold' && !downgraded && prefersReducedMotion()) {
           downgraded = true;
@@ -399,9 +407,11 @@ async function verify(widget: Widget): Promise<void> {
       err instanceof ApiError && err.code === 'blocked'        ? t('notPassed') // 被拒但不是限时的（比如环境里有自动化工具的痕迹）：不显示倒计时，按没通过处理。
         : err instanceof ApiError && err.code === 'rate-limited'
           ? t('tooFast')
-          : err instanceof Error && err.message.includes('HTTP')
-            ? t('errNetwork')
-            : t('errGeneric');
+          : err instanceof ApiError && err.code === 'site-disabled'
+            ? t('sitePaused') // 站点被平台暂停（不是站长自己关的「关闭」模式）：说清楚找谁，别让人一直点重试。
+            : err instanceof Error && err.message.includes('HTTP')
+              ? t('errNetwork')
+              : t('errGeneric');
     render(widget, 'error', message);
     widget.options['error-callback']?.(err instanceof Error ? err.message : 'error');
   }

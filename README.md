@@ -104,8 +104,8 @@ Requires Node 20.19+, pnpm 11+, a local Edge/Chrome (used by browser tests inste
 
 | Command | What |
 |---|---|
-| `pnpm test` | Core 91 + API 276 |
-| `pnpm e2e` | 35 real-browser scenarios (needs `pnpm sdk`) |
+| `pnpm test` | Core 91 + API 278 |
+| `pnpm e2e` | 36 real-browser scenarios (needs `pnpm sdk`) |
 | `pnpm smoke` | Console UI: 226 checks (needs `build`, `preview`, `seed`) |
 | `pnpm examples` | 20 checks: Node/Python/Go token verification |
 | `pnpm verify` | Everything above, one line per step |
