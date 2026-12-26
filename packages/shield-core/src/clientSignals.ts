@@ -22,7 +22,7 @@ export interface EnvReport {
   touch: number;
   webglRenderer: string | null;
   uaData: { platform: string | null; mobile: boolean } | null;
-  /** 工作量证明是否在 Web Worker 里算的。 */
+  /** 浏览器是否支持 Worker（Blob）。只是能力探测，不代表这次的工作量证明真的在 Worker 里算（那是 flow.ts 的事）。 */
   worker: boolean;
   cookieEnabled: boolean;
 }
