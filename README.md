@@ -5,7 +5,7 @@
 [中文说明](README.zh-CN.md) · [Docs](docs/使用说明.md) · [Design notes](PLAN.md) · Live demo: <https://m-shield.traesite.cn>
 
 <p align="center">
-  <img src="docs/images/captcha-widget-2x.png" alt="M-Shield CAPTCHA widget" width="520" height="104">
+  <img src="docs/images/captcha-widget-en-2x.png" alt="M-Shield CAPTCHA widget" width="520" height="104">
 </p>
 
 ## Why another CAPTCHA?
