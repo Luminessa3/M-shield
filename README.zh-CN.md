@@ -5,7 +5,7 @@
 [English](README.md) · [使用说明](docs/使用说明.md) · [设计与实测记录](PLAN.md) · 线上：<https://m-shield.traesite.cn>
 
 <p align="center">
-  <img src="docs/images/captcha-widget.png" alt="M-Shield 人机验证组件" width="420">
+  <img src="docs/images/captcha-widget.png" alt="M-Shield 人机验证组件" width="520">
 </p>
 
 ## 为什么还要再造一个验证码
