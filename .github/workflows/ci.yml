@@ -10,13 +10,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
+      # 不写 version：pnpm/action-setup 会读 package.json 的 packageManager，
+      # 两处都写会直接报 "Multiple versions of pnpm specified"（本仓库第一版 CI 就是这么挂的）。
       - uses: pnpm/action-setup@v4
-        with:
-          version: 11
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: pnpm
@@ -34,5 +34,5 @@ jobs:
         env:
           NODE_ENV: test
 
-      # Browser tests (pnpm e2e / pnpm smoke) need a real Edge or Chrome and a
-      # seeded database; they run locally. See README "Tests".
+      # 浏览器测试（pnpm e2e / pnpm smoke）需要真实的 Edge/Chrome 和灌过数据的库，
+      # 只在本地跑。见 README 的「Tests」。
