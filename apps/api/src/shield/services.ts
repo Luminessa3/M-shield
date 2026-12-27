@@ -4,7 +4,7 @@ import type { EngineDeps } from './engine';
 import type { SearchBotVerifier } from './searchbot';
 import type { SiteStore } from './store';
 import type { TapStore } from './taps';
-import type { VisitorReputation } from '@mshield/shield-core';
+import type { VisitorReputation, GeoIndex } from '@mshield/shield-core';
 
 /** 防护盾运行时的各项设置。来自环境变量，见 config.ts。 */
 export interface ShieldSettings {
@@ -42,4 +42,6 @@ export interface ShieldServices {
    */
   reputation: VisitorReputation;
   taps: TapStore;
+  /** 离线 IP 库（ASN/国家）。没有带库时是空索引，查询永远返回 null。 */
+  geo: GeoIndex;
 }

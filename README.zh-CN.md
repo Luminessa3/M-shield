@@ -22,9 +22,9 @@ M-Shield 打的是**最难伪造的那一层：时间**。其中三种题按**�
 | **点字** | 逐题变形字形 + 笔画遮罩判分 + 轨迹/节奏 | 直线匀速代理三次不过 |
 | **滑块** | 高纹理拼块 + 模糊缺口 + 拖动轨迹 | — |
 
-另外还有：自定义规则（每站 50 条、按顺序命中）、按路径的每 IP 限速、攻击告警邮件、每个请求的判定过程、原始事件 10 天 / 分钟聚合 90 天。
+另外还有：自定义规则（每站 50 条、按顺序命中；「国家」「ASN」条件对每个访客都生效，靠的是随服务带的离线 IP 库 DB-IP Lite——不查第三方，IP 不出站）、按 IP / 网段 / ASN / TLS 指纹的封禁与加白名单、按路径的每 IP 限速、攻击告警邮件、每个请求的判定过程、原始事件 10 天 / 分钟聚合 90 天。
 
-还包括：**10 种界面语言**（zh-CN、zh-TW、en、ja、ko、es、pt-BR、fr、de、ru），按 `navigator.language` / `data-lang` / `setLang()` 选择；按题型的**服务端到达时间下限**；可选的逐击上报（服务端记录的到达间隔 vs 客户端声称的时间轴）；以及零预算版信誉层（跨站点失败记忆、Tor/云厂商/扫描器 UA 子集、请求头顺序指纹）。
+还包括：**10 种界面语言**（zh-CN、zh-TW、en、ja、ko、es、pt-BR、fr、de、ru），按 `navigator.language` / `data-lang` / `setLang()` 选择；按题型的**服务端到达时间下限**；可选的逐击上报（服务端记录的到达间隔 vs 客户端声称的时间轴）；以及零预算版信誉层（跨站点失败记忆、按 ASN 机构名认机房 / 云厂商——47 个品牌登记名 + 通用词，拿库里全部 7.4 万个机构名逐条核对过——、Tor / 扫描器 UA 子集、请求头顺序指纹）。
 
 ## 它不是什么
 
@@ -104,9 +104,9 @@ pnpm seed                         # 演示站点 + 两小时流量 + 一段攻�
 
 | 命令 | 内容 |
 |---|---|
-| `pnpm test` | 核心 91 + API 278 |
+| `pnpm test` | 核心 96 + API 284（含离线 IP 库与 ASN 名单的端到端用例） |
 | `pnpm e2e` | 36 个真实浏览器场景（先 `pnpm sdk`） |
-| `pnpm smoke` | 控制台界面 226 项（先 `build`、`preview`、`seed`） |
+| `pnpm smoke` | 控制台界面 239 项（先 `build`、`preview`、`seed`） |
 | `pnpm examples` | 20 项：Node / Python / Go 的令牌校验 |
 | `pnpm verify` | 上面全部串起来，每步一行结论 |
 
@@ -121,3 +121,5 @@ CI 只跑类型检查和单元/接口测试；浏览器测试要真实 Edge，�
 ## 许可
 
 MIT，见 [LICENSE](LICENSE)。
+
+`apps/api/assets/geo/` 下的离线 IP 库是 **DB-IP Lite**（国家版 + ASN 版，<https://db-ip.com/db/lite.php>），许可为 **CC BY 4.0**，署名见同目录的 `LICENSE.txt`。再分发 M-Shield 时请把这个文件和数据放在一起。每月用 `pnpm --filter @mshield/api geoip` 更新。

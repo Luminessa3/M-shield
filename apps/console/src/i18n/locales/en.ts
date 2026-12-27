@@ -355,7 +355,7 @@ export const en: Dict = {
   '不能取消自己的管理员权限': 'You cannot remove your own administrator rights',
   '不选表示所有方法。': 'Leave all unchecked to match any method.',
   '不限': 'Unlimited',
-  '两位代码，例如 CN、US。': 'Two-letter code, e.g. CN or US.',
+  '两位代码，例如 CN、US。按访客 IP 离线查出，不依赖访客自己报什么。': 'Two-letter code, e.g. CN or US. Looked up offline from the visitor IP; nothing the visitor reports is trusted.',
   '两种效果一样。调接口能顺带确认密钥是不是当前的（轮换后旧密钥立刻失效）；离线校验没有网络开销，适合请求量大的场景。':
     'Both work the same. The API call also confirms the secret is current (a rotated secret stops working immediately); offline verification costs no network round trip, which suits high-traffic endpoints.',
   '两种方式的地址和代码都在「接入指引」页；自己不会做的话，那一页顶部有「把提示词发给 AI」。':
@@ -522,8 +522,8 @@ export const en: Dict = {
   '回退到 v{version}？': 'Roll back to v{version}?',
   '国家': 'Country',
   '国家 {value}': 'Country {value}',
-  '国家与自治域（ASN）：只在托管平台于边缘透传对应请求头时才有；取不到就是空，不做本地 GeoIP 库。':
-    'Country and ASN: only present when the hosting platform forwards the corresponding headers at the edge; otherwise empty — we run no local GeoIP database.',
+  '国家与自治域（ASN）：优先读托管平台在边缘透传的请求头；没有头时，用随服务一起部署的离线 IP 库（DB-IP Lite，CC BY 4.0）在本机内存里按 IP 查出国家、ASN 和所属机构名，IP 不会发给任何第三方。结果只用来判断是否来自机房 / 云厂商出口，以及匹配站点自己设置的规则。':
+    'Country and ASN: we first read the headers the hosting platform forwards at the edge; when they are missing, the IP is looked up in an offline IP database shipped with the service (DB-IP Lite, CC BY 4.0) — in local memory, and the IP is never sent to any third party. The result is used only to tell whether the request comes from a datacenter / cloud provider and to match the rules the site owner configured.',
   '国家填两位代码，比如 CN、US。': 'Country is a two-letter code, e.g. CN or US.',
   '国家条件': 'Country condition',
   '在各站点的安全事件里查看': 'View in each site’s security events',
@@ -859,7 +859,7 @@ export const en: Dict = {
   '自动刷新': 'Auto-refresh',
   '自定义规则': 'Custom rules',
   '自己不会做？把这段提示词发给 AI，让它帮你接入。': 'Not sure how? Send this prompt to an AI and let it wire things up for you.',
-  '自治系统号，例如 13335。': 'Autonomous system number, e.g. 13335.',
+  '自治系统号，例如 13335（Cloudflare）。访客的 ASN 会显示在事件详情里，可以直接抄。': 'Autonomous system number, e.g. 13335 (Cloudflare). The visitor\'s ASN is shown in the event details — copy it from there.',
   '至少填一个主机名': 'Add at least one hostname',
   '至少要填一个条件：路径、方法、UA、IP、国家、ASN 里至少一项。': 'Fill in at least one condition: path, method, UA, IP, country or ASN.',
   '蜜罐路径': 'Honeypot paths',

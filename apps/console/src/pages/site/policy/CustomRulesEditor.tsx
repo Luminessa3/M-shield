@@ -241,7 +241,7 @@ function RuleForm({ initial, onSave, onCancel }: { initial: CustomRule; onSave: 
         <Field label={t('IP 或网段')} hint={t('单个地址或 CIDR，例如 203.0.113.7、203.0.113.0/24。')}>
           <Input className="mshield-mono" value={ip} onChange={(e) => setIp(e.target.value)} placeholder="203.0.113.0/24" maxLength={64} style={{ width: 200 }} aria-label={t('IP 条件')} />
         </Field>
-        <Field label={t('国家')} hint={t('两位代码，例如 CN、US。')}>
+        <Field label={t('国家')} hint={t('两位代码，例如 CN、US。按访客 IP 离线查出，不依赖访客自己报什么。')}>
           <Input
             className="mshield-mono"
             value={country}
@@ -252,7 +252,7 @@ function RuleForm({ initial, onSave, onCancel }: { initial: CustomRule; onSave: 
             aria-label={t('国家条件')}
           />
         </Field>
-        <Field label="ASN" hint={t('自治系统号，例如 13335。')}>
+        <Field label="ASN" hint={t('自治系统号，例如 13335（Cloudflare）。访客的 ASN 会显示在事件详情里，可以直接抄。')}>
           <InputNumber value={asn} onChange={(v) => setAsn(v ?? null)} min={0} max={4294967295} placeholder="13335" style={{ width: 140 }} aria-label={t('ASN 条件')} />
         </Field>
       </Space>

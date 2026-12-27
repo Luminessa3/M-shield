@@ -22,7 +22,8 @@ export const metaRoutes: FastifyPluginAsyncTypebox = async (app) => {
   app.get('/readyz', async (_req, reply) => {
     try {
       await app.db.query('SELECT 1');
-      return { ok: true as const, database: app.db.mode };
+      // geo：离线 IP 库有没有带上（带上了自定义规则里的国家/ASN 才可靠）。
+      return { ok: true as const, database: app.db.mode, geo: app.shield.geo.size > 0 };
     } catch (err) {
       app.log.error({ err }, 'readiness check failed');
       return reply.code(503).send({ ok: false as const, database: app.db.mode });

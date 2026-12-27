@@ -11,7 +11,7 @@
  * 这个测试直接启动 node，不经过 run.sh；run.sh 加载配置那一步由 build-release.mjs 用真实的 sh 验证。
  */
 import assert from 'node:assert/strict';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
@@ -33,6 +33,21 @@ const check = (name, ok, detail = '') => {
   results.push({ name, ok });
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? ` — ${detail}` : ''}`);
 };
+
+/**
+ * 运维会话。控制台启用了自家的人机验证（MESHIELD_SELF_CAPTCHA_SITEKEY）之后，脚本没法通过登录接口拿会话——这正是它该有的效果。
+ * 用 make-session.ts 直接建一个（要数据库凭据，和 reset-password 一个级别，不是网页后门）。返回会话令牌。
+ */
+function opsSession(email, env) {
+  const repoRoot = resolve(here, '..', '..', '..');
+  const pnpm = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
+  const out = execSync(`${pnpm} --filter @mshield/api exec tsx scripts/make-session.ts ${JSON.stringify(email)}`, { cwd: repoRoot, env: { ...process.env, ...env }, encoding: 'utf8', timeout: 120_000 });
+  return out
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => /^[A-Za-z0-9_-]{40,}$/.test(l))
+    .pop();
+}
 
 async function main() {
   assert.ok(existsSync(join(release, 'server.mjs')), `发布目录里没有 server.mjs：${release}`);
@@ -91,6 +106,8 @@ async function main() {
   // 数据库必须是配置里指定的那一个：2026-12-21 线上出过「配置了外部数据库、服务却悄悄用回临时库」的事。
   const readyBody = await (await fetch(`${BASE}/readyz`)).json();
   check('发布包：数据库可用，而且是配置里指定的那一个', readyBody.ok === true && readyBody.database === (usesExternalDb ? 'postgres' : 'pglite'), `database=${readyBody.database}，期望 ${usesExternalDb ? 'postgres' : 'pglite'}`);
+  // 离线 IP 库随发布包走（assets/geo/）。没带上时 ASN/国家规则和机房识别会悄悄退化成「只认边缘透传的头」，所以要在这里看见。
+  check('发布包：离线 IP 库已带上（ASN / 国家规则、机房识别靠它）', readyBody.geo === true, readyBody.geo ? '已加载' : '未加载：检查 apps/api/assets/geo/ 下有没有 dbip-*-lite-*.csv.gz');
   const index = await fetch(`${BASE}/`, { headers: { accept: 'text/html' } });
   const indexText = await index.text();
   check('发布包：根路径是控制台页面', index.status === 200 && /<div id="root">/.test(indexText) && indexText.includes('/assets/'));
@@ -121,17 +138,32 @@ async function main() {
   // 读配置里的站长账号来登录（没有就跳过登录后的检查）。
   const email = fileEnv.MESHIELD_BOOTSTRAP_EMAIL?.trim();
   const password = fileEnv.MESHIELD_BOOTSTRAP_PASSWORD?.trim();
+  // 控制台启用了自家的人机验证时，登录接口会拒绝没有凭证的密码登录（CAPTCHA_REQUIRED）——这是设计如此，
+  // 所以这里先确认「会被拒」，再像 live-check 那样用运维脚本开一个会话。
+  const selfCaptcha = Boolean(fileEnv.MESHIELD_SELF_CAPTCHA_SITEKEY?.trim());
   if (email && password) {
+    let cookie = '';
+    let opsToken = '';
     const login = await fetch(`${BASE}/api/v1/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json', origin: BASE }, body: JSON.stringify({ email, password }) });
-    check('发布包：站长账号能登录', login.status === 200, `HTTP ${login.status}`);
-    const cookie = login.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
-    const site = await (
-      await fetch(`${BASE}/api/v1/sites`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', origin: BASE, cookie },
-        body: JSON.stringify({ name: `发布冒烟 ${Date.now()}`, slug: `rel-${Date.now().toString(36)}`, hostnames: ['smoke.example.com'], origin: { url: 'http://127.0.0.1:9' }, initialMode: 'protect' }),
-      })
-    ).json();
+    if (selfCaptcha) {
+      const body = await login.json().catch(() => null);
+      check('发布包：密码登录要先过自家的人机验证（脚本直接登录会被拒）', login.status === 403 && ['CAPTCHA_REQUIRED', 'CAPTCHA_INVALID'].includes(body?.error?.code), `HTTP ${login.status} ${JSON.stringify(body ?? {}).slice(0, 120)}`);
+      opsToken = opsSession(email, fileEnv) ?? '';
+      cookie = opsToken ? `mshield_sid=${opsToken}` : '';
+      check('发布包：用运维脚本开一个控制台会话', opsToken !== '', opsToken ? '已建立' : 'make-session 没有输出 token');
+    } else {
+      check('发布包：站长账号能登录', login.status === 200, `HTTP ${login.status}`);
+      cookie = login.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
+    }
+    const site = cookie
+      ? await (
+          await fetch(`${BASE}/api/v1/sites`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', origin: BASE, cookie },
+            body: JSON.stringify({ name: `发布冒烟 ${Date.now()}`, slug: `rel-${Date.now().toString(36)}`, hostnames: ['smoke.example.com'], origin: { url: 'http://127.0.0.1:9' }, initialMode: 'protect' }),
+          })
+        ).json()
+      : {};
     check('发布包：能建站并拿到 siteKey', /^sk_[0-9a-f]{20}$/.test(site.site?.siteKey ?? ''));
     if (site.site) {
       // 把源站指到一个本机的假站，再用浏览器走一遍。
@@ -162,13 +194,22 @@ async function main() {
         check('发布包：浏览器走通「打开站点 → 验证 → 源站」', true, `${Date.now() - t1} ms`);
         const clear = (await context.cookies([`${BASE}/s/${site.site.slug}/`])).find((c) => c.name === '__mshield_clearance');
         check('发布包：通行令牌写进了 Cookie', Boolean(clear?.httpOnly), clear ? `Secure=${clear.secure}` : '没找到');
-        // 控制台页面能渲染、能登录。
+        // 控制台页面能渲染；登录这一步按有没有自防护分两种走法。
         await page.goto(`${BASE}/login`, { waitUntil: 'networkidle' });
         check('发布包：控制台登录页渲染', await page.getByRole('button', { name: /登\s*录/ }).isVisible());
-        await page.getByLabel('邮箱').fill(email);
-        await page.getByLabel('密码').fill(password);
-        await page.getByRole('button', { name: /登\s*录/ }).click();
-        await page.waitForURL((u) => new URL(u.toString()).pathname === '/', { timeout: 20_000 });
+        if (selfCaptcha) {
+          // 登录页带着自家的人机验证组件；脚本不去点它，把运维会话塞进浏览器，直接看登录后的页面。
+          const widget = page.locator('.ms-captcha, .mshield-captcha');
+          await widget.first().waitFor({ timeout: 15_000 }).catch(() => undefined);
+          check('发布包：登录页带着自家的人机验证组件', (await widget.count()) > 0);
+          await context.addCookies([{ name: 'mshield_sid', value: opsToken, domain: '127.0.0.1', path: '/', httpOnly: true, sameSite: 'Lax' }]);
+          await page.goto(`${BASE}/`, { waitUntil: 'networkidle' });
+        } else {
+          await page.getByLabel('邮箱').fill(email);
+          await page.getByLabel('密码').fill(password);
+          await page.getByRole('button', { name: /登\s*录/ }).click();
+          await page.waitForURL((u) => new URL(u.toString()).pathname === '/', { timeout: 20_000 });
+        }
         await page.getByText('总请求', { exact: true }).first().waitFor({ timeout: 20_000 });
         check('发布包：控制台登录后进入总览', true);
         check('发布包：页面没有脚本错误', errors.length === 0, errors.slice(0, 3).join(' | '));
@@ -197,4 +238,3 @@ main().catch((err) => {
   console.error(err);
   process.exit(1);
 });
-void execFileSync;

@@ -1,0 +1,19 @@
+This directory contains IP geolocation data from DB-IP Lite.
+
+  Source:    https://db-ip.com/db/lite.php
+  Files:     dbip-asn-lite-YYYY-MM.csv.gz      (ASN + organization)
+             dbip-country-lite-YYYY-MM.csv.gz  (ISO country code)
+  License:   CC BY 4.0  https://creativecommons.org/licenses/by/4.0/
+  Updated:   2026-12 (monthly; run `pnpm --filter @mshield/api exec tsx scripts/fetch-geoip.ts`)
+
+CC BY 4.0 requires attribution. M-Shield attributes DB-IP in:
+
+  - this file
+  - docs/使用说明.md (运维 → 离线 IP 库)
+  - the console privacy page (/privacy)
+
+If you redistribute M-Shield, keep this attribution with the data files.
+
+The data is used only to classify a visitor's IP (ASN, organization, country)
+for bot-protection rules. It is loaded into memory at startup and never sent
+anywhere.

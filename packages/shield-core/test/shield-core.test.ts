@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { isIP } from 'node:net';
 import { describe, it } from 'node:test';
 import {
   analyzeClickTrail,
@@ -28,6 +29,11 @@ import {
   flashDeadline,
   flashHintHiddenAt,
   headerFingerprint,
+  buildGeoIndex,
+  emptyGeoIndex,
+  hostingOrgName,
+  ipv4ToNumber,
+  ipv6ToBigInt,
   headerOrderSignals,
   judgeAnswerFloor,
   judgeChainStepTiming,
@@ -50,6 +56,7 @@ import {
   evaluateEnvSignals,
   evaluateServerSignals,
   expandIpv6,
+  compressIpv6,
   ipPrefix,
   issueToken,
   leadingZeroBits,
@@ -57,6 +64,7 @@ import {
   normalizeClickTrail,
   normalizeClicks,
   normalizeEnvReport,
+  normalizeIp,
   NO_CLICK_RECORD,
   networkIntelSignals,
   powBinding,
@@ -1531,5 +1539,248 @@ describe('跨站点信誉（单进程内存）', () => {
     assert.ok(rep.size <= 100, `条目数应被限制在 100 以内，实际 ${rep.size}`);
     rep.reset();
     assert.equal(rep.size, 0);
+  });
+});
+
+describe('离线 IP 库（DB-IP Lite）', () => {
+  it('IPv4 / IPv6 转整数：合法写法都认，非法写法一律 null', () => {
+    assert.equal(ipv4ToNumber('1.2.3.4'), 1 * 2 ** 24 + 2 * 2 ** 16 + 3 * 256 + 4);
+    assert.equal(ipv4ToNumber('0.0.0.0'), 0);
+    assert.equal(ipv4ToNumber('255.255.255.255'), 2 ** 32 - 1);
+    assert.equal(ipv4ToNumber('1.2.3.04'), 1 * 2 ** 24 + 2 * 2 ** 16 + 3 * 256 + 4, '前导零');
+    for (const bad of ['256.1.1.1', '1.2.3', '1.2.3.4.5', '1..2.3', '.1.2.3.4', '1.2.3.4.', '1.2.3.256', '1.2.3.1234', '1e2.3.4.5', '1.2.3.4 ', '::1', '', 'a.b.c.d']) {
+      assert.equal(ipv4ToNumber(bad), null, bad);
+    }
+
+    assert.equal(ipv6ToBigInt('::'), 0n);
+    assert.equal(ipv6ToBigInt('::1'), 1n);
+    assert.equal(ipv6ToBigInt('2001:db8::1'), 0x20010db8000000000000000000000001n);
+    assert.equal(ipv6ToBigInt('2001:DB8::1'), 0x20010db8000000000000000000000001n, '大写十六进制');
+    assert.equal(ipv6ToBigInt('2001:db8:0:0:0:0:0:1'), 0x20010db8000000000000000000000001n, '不缩写');
+    assert.equal(ipv6ToBigInt('2001:db8::'), 0x20010db8000000000000000000000000n, ':: 结尾');
+    assert.equal(ipv6ToBigInt('1::'), 1n << 112n);
+    assert.equal(ipv6ToBigInt('::ffff:1.2.3.4'), 0xffff01020304n, 'IPv4 尾巴');
+    assert.equal(ipv6ToBigInt('64:ff9b::192.0.2.1'), 0x0064ff9b0000000000000000c0000201n, 'NAT64 里的 IPv4 尾巴');
+    assert.equal(ipv6ToBigInt('::ffff:0102:0304'), 0xffff01020304n, '和 ::ffff:1.2.3.4 是同一个地址');
+    assert.equal(ipv6ToBigInt('2001:db8:1:2:3:4:5:6'), 0x20010db8000100020003000400050006n);
+    for (const bad of ['2001:db8:::1', '2001:db8:1', ':::', '1::2::3', '1:2', '12345::', 'fe80::1%eth0', ':1:2:3:4:5:6:7', '1:2:3:4:5:6:7:', '::ffff:1.2.3', '::ffff:1.2.3.256', '2001:db8::1x', '[::1]', '2001:db8:1:2:3:4:5:6:7', '1.2.3.4', '', '::ffff:1.2.3.4.5', 'CB::c:C:Ba88:FfF:f53:9E:8d0', '2001:db8:1:2:3:4:5:6::', '::1:2:3:4:5:6:7:8']) {
+      assert.equal(ipv6ToBigInt(bad), null, bad);
+    }
+  });
+
+  it('按区间二分查找，IPv4 和 IPv6 都能查到；带引号和逗号的机构名不被截断', () => {
+    const asn = [
+      '1.0.0.0,1.0.0.255,13335,"Cloudflare, Inc."',
+      '8.8.8.0,8.8.8.255,15169,Google LLC',
+      '2400:3200::,2400:3200:ffff:ffff:ffff:ffff:ffff:ffff,37963,"Alibaba (US) Technology Co., Ltd."',
+      '9.9.9.0,9.9.9.255,,,',
+      '10.0.0.0,10.0.0.255,4294967295,"Edge, ""Quoted"" Inc."',
+      'garbage-line',
+      '11.0.0.0,11.0.255.255,99999999999,"Too big ASN"',
+    ];
+    const country = ['1.0.0.0,1.0.0.255,au', '8.8.8.0,8.8.8.255,US', '2400:3200::,2400:3200:ffff:ffff:ffff:ffff:ffff:ffff,CN', '9.9.9.0,9.9.9.255,ZZ', 'bad'];
+    const geo = buildGeoIndex(asn, country);
+    // ASN 库：6 条合法区间（garbage 行丢弃）；国家库：3 条（ZZ 与 bad 丢弃）。
+    assert.equal(geo.size, 9);
+    assert.deepEqual(geo.lookup('1.1.1.1'), null, '不在任何区间');
+    assert.deepEqual(geo.lookup('1.0.0.255'), { asn: 13335, org: 'Cloudflare, Inc.', country: 'AU' }, '区间右端点也算；小写国家码被规范成大写');
+    assert.deepEqual(geo.lookup('1.0.0.0'), { asn: 13335, org: 'Cloudflare, Inc.', country: 'AU' }, '区间左端点也算');
+    assert.deepEqual(geo.lookup('8.8.8.8'), { asn: 15169, org: 'Google LLC', country: 'US' }, '机构名不带引号也行');
+    assert.deepEqual(geo.lookup('2400:3200::1'), { asn: 37963, org: 'Alibaba (US) Technology Co., Ltd.', country: 'CN' });
+    assert.deepEqual(geo.lookup('2400:3200:ffff:ffff:ffff:ffff:ffff:ffff'), { asn: 37963, org: 'Alibaba (US) Technology Co., Ltd.', country: 'CN' }, 'IPv6 区间右端点');
+    assert.equal(geo.lookup('2400:3200:0:0:0:0:0:0')?.asn, 37963, 'IPv6 不缩写也行');
+    assert.equal(geo.lookup('9.9.9.9'), null, 'ZZ（DB-IP 的未知国家）的区间被丢掉，查不到任何东西');
+    assert.deepEqual(geo.lookup('10.0.0.7'), { asn: 4294967295, org: 'Edge, "Quoted" Inc.', country: null }, 'ASN 用满 32 位、机构名里的 "" 转义；国家查不到时是 null');
+    assert.deepEqual(geo.lookup('11.0.5.5'), { asn: null, org: 'Too big ASN', country: null }, 'ASN 超过 32 位当「没有」，但机构名保留');
+    assert.equal(geo.lookup('not-an-ip'), null);
+    assert.equal(geo.lookup(''), null);
+    assert.equal(geo.lookup('2400:3201::1'), null, 'IPv6 区间外');
+  });
+
+  it('IPv4 映射的 IPv6（::ffff:a.b.c.d）按 IPv4 查', () => {
+    const geo = buildGeoIndex(['8.8.8.0,8.8.8.255,15169,"Google LLC"'], ['8.8.8.0,8.8.8.255,US']);
+    assert.deepEqual(geo.lookup('::ffff:8.8.8.8'), geo.lookup('8.8.8.8'));
+    assert.equal(geo.lookup('::FFFF:8.8.8.8')?.asn, 15169, '大写');
+    // IPv4 兼容地址（::a.b.c.d，已废弃）不是映射地址，库里的 IPv6 区间没有它，查不到。
+    assert.equal(geo.lookup('::8.8.8.8'), null);
+  });
+
+  it('随机对照：几千个随机地址 + 乱码，和 Node 自带的 isIP / expandIpv6 结论一致', () => {
+    // 固定种子的伪随机数，失败可以复现。
+    let seed = 0x5eed_1234;
+    const rand = (): number => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return seed / 0x7fffffff;
+    };
+    const pick = <T>(items: readonly T[]): T => items[Math.floor(rand() * items.length)]!;
+
+    // 1) 随机 128 位地址，三种写法（全写 / 压缩 / 随机大小写）都要解析出同一个数。
+    for (let n = 0; n < 2000; n += 1) {
+      const groups = Array.from({ length: 8 }, () => Math.floor(rand() * 65536));
+      const expected = groups.reduce((acc, g) => (acc << 16n) | BigInt(g), 0n);
+      const full = groups.map((g) => g.toString(16)).join(':');
+      const compressed = compressIpv6(groups.map((g) => g.toString(16)));
+      const mixed = full.replace(/[a-f]/g, (ch) => (rand() < 0.5 ? ch.toUpperCase() : ch));
+      for (const form of [full, compressed, mixed]) {
+        assert.equal(isIP(form), 6, `参照实现应认为是 IPv6：${form}`);
+        assert.equal(ipv6ToBigInt(form), expected, form);
+      }
+      // 带前导零的分组（'0001'）也合法。
+      if (n % 50 === 0) {
+        const padded = groups.map((g) => g.toString(16).padStart(4, '0')).join(':');
+        assert.equal(isIP(padded), 6);
+        assert.equal(ipv6ToBigInt(padded), expected, padded);
+      }
+    }
+
+    // 2) 随机 IPv4 尾巴写法：::ffff:a.b.c.d、::a.b.c.d、64:ff9b::a.b.c.d、六个分组 + 尾巴。
+    const tails: Array<[string, number[]]> = [
+      ['::ffff:', [0, 0, 0, 0, 0, 0xffff]],
+      ['::', [0, 0, 0, 0, 0, 0]],
+      ['64:ff9b::', [0x64, 0xff9b, 0, 0, 0, 0]],
+      ['2001:db8:1:2:3:4:', [0x2001, 0xdb8, 1, 2, 3, 4]],
+    ];
+    for (let n = 0; n < 500; n += 1) {
+      const octets = Array.from({ length: 4 }, () => Math.floor(rand() * 256));
+      const dotted = octets.join('.');
+      const v4 = octets.reduce((acc, o) => acc * 256 + o, 0);
+      assert.equal(ipv4ToNumber(dotted), v4, dotted);
+      for (const [prefix, prefixGroups] of tails) {
+        const form = `${prefix}${dotted}`;
+        const expected = [...prefixGroups, (octets[0]! << 8) | octets[1]!, (octets[2]! << 8) | octets[3]!].reduce((acc, g) => (acc << 16n) | BigInt(g), 0n);
+        assert.equal(isIP(form), 6, form);
+        assert.equal(ipv6ToBigInt(form), expected, form);
+        assert.equal(ipv6ToBigInt(form.toUpperCase()), expected, form);
+      }
+    }
+
+    // 3) IPv4 形态的输入：4 段数字用点连起来，故意混进空段、超长段、超过 255 的段。
+    let checkedV4 = 0;
+    for (let n = 0; n < 4000; n += 1) {
+      const parts = Array.from({ length: 4 }, () => {
+        const kind = rand();
+        if (kind < 0.1) return '';
+        if (kind < 0.2) return String(Math.floor(rand() * 1000));
+        if (kind < 0.3) return String(Math.floor(rand() * 256)).padStart(3, '0');
+        return String(Math.floor(rand() * 256));
+      });
+      const s = parts.join('.');
+      if (isIP(s) === 4) {
+        const expected = parts.reduce((acc, o) => acc * 256 + Number(o), 0);
+        assert.equal(ipv4ToNumber(s), expected, s);
+        assert.equal(ipv6ToBigInt(s), null, s);
+        checkedV4 += 1;
+      } else if (parts.every((p) => /^\d{1,3}$/.test(p)) && parts.every((p) => Number(p) <= 255)) {
+        // 前导零：Node 不认，解析器宽松接受（库里不会出现这种写法，访客 IP 也已经过 normalizeIp）。
+        assert.equal(ipv4ToNumber(s), parts.reduce((acc, o) => acc * 256 + Number(o), 0), s);
+      } else {
+        assert.equal(ipv4ToNumber(s), null, `非 IPv4 输入必须返回 null：${JSON.stringify(s)}`);
+        assert.equal(ipv6ToBigInt(s), null, s);
+      }
+    }
+    assert.ok(checkedV4 > 100, `样本里应该有足量合法 IPv4（实际 ${checkedV4}）`);
+
+    // 4) IPv6 形态的输入 + 纯乱码：参照实现不认的，解析器也必须返回 null（宁可漏认，不能把非法输入当成某个地址）。
+    //    参照用 expandIpv6 而不是 Node 的 isIP：isIP 会把 '::639%:6c0aC2' 这种带 '%' 的怪写法当成 IPv6（Node 的怪癖），
+    //    expandIpv6 和 normalizeIp 对它都返回 null，这才是我们的「合法」定义。
+    const hex = '0123456789abcdefABCDEF'.split('');
+    const alphabet = '0123456789abcdefABCDEF:.xyz%[] '.split('');
+    let checkedV6 = 0;
+    let checkedGarbage = 0;
+    for (let n = 0; n < 8000; n += 1) {
+      let s: string;
+      if (n % 2 === 0) {
+        // IPv6 形态：2–8 组十六进制，一半概率把某个 ':' 换成 '::'，偶尔接 IPv4 尾巴。
+        const groups = Array.from({ length: 2 + Math.floor(rand() * 7) }, () => {
+          let g = '';
+          const len = rand() < 0.1 ? 0 : 1 + Math.floor(rand() * 4);
+          for (let k = 0; k < len; k += 1) g += pick(hex);
+          return g;
+        });
+        s = groups.join(':');
+        if (rand() < 0.5 && s.includes(':')) {
+          const at = s.indexOf(':');
+          s = `${s.slice(0, at)}::${s.slice(at + 1)}`;
+        }
+        if (rand() < 0.15) s += `:${Array.from({ length: 4 }, () => Math.floor(rand() * 256)).join('.')}`;
+        if (rand() < 0.2) s = s.toUpperCase();
+      } else {
+        // 纯乱码。
+        const len = 1 + Math.floor(rand() * 40);
+        s = '';
+        for (let k = 0; k < len; k += 1) s += pick(alphabet);
+        checkedGarbage += 1;
+      }
+      const version = isIP(s);
+      const reference = version === 6 ? expandIpv6(s) : null;
+      if (reference) {
+        const expected = reference.reduce((acc, g) => (acc << 16n) | BigInt(parseInt(g, 16)), 0n);
+        assert.equal(ipv6ToBigInt(s), expected, `合法 IPv6 解析错：${s}`);
+        assert.equal(ipv4ToNumber(s), null, s);
+        checkedV6 += 1;
+      } else {
+        assert.equal(ipv6ToBigInt(s), null, `非法输入必须返回 null：${JSON.stringify(s)} (isIP=${version})`);
+      }
+    }
+    assert.ok(checkedV6 > 100, `样本里应该有足量合法 IPv6（实际 ${checkedV6}）`);
+    assert.equal(checkedGarbage, 4000);
+    // Node isIP 的怪癖：带 '%' 的写法会被它当成 IPv6；normalizeIp 必须返回 null 而不是空字符串。
+    assert.equal(isIP('::639%:6c0aC2'), 6, '前提：Node 的 isIP 确实把它当成 IPv6（如果 Node 修了这个怪癖，这条断言可以删）');
+    assert.equal(normalizeIp('::639%:6c0aC2'), null);
+    assert.equal(ipv6ToBigInt('::639%:6c0aC2'), null);
+  });
+
+  it('没有库的时候返回空索引；机构名能认出云厂商', () => {
+    assert.equal(emptyGeoIndex().size, 0);
+    assert.equal(emptyGeoIndex().lookup('8.8.8.8'), null);
+    // 品牌：按 RIR 登记名认，能说出是哪家。
+    assert.deepEqual(hostingOrgName('Alibaba (US) Technology Co., Ltd.'), { label: '阿里云', by: 'brand' });
+    assert.deepEqual(hostingOrgName('Hangzhou Alibaba Advertising Co.,Ltd.'), { label: '阿里云', by: 'brand' }, '真实 DB-IP 里的阿里云写法');
+    assert.equal(hostingOrgName('Google LLC')?.label, 'Google Cloud');
+    assert.equal(hostingOrgName('Tencent cloud computing (Beijing) Co., Ltd.')?.label, '腾讯云');
+    assert.equal(hostingOrgName('Shenzhen Tencent Computer Systems Company Limited')?.label, '腾讯云');
+    assert.equal(hostingOrgName('Huawei Cloud Service data center')?.label, '华为云');
+    assert.equal(hostingOrgName('Beijing Volcano Engine Technology Co., Ltd.')?.label, '字节跳动云 / 火山引擎');
+    assert.equal(hostingOrgName('Beijing Jingdong 360 Degree E-commerce Co., Ltd.')?.label, '京东云');
+    assert.equal(hostingOrgName('The Constant Company, LLC')?.label, 'Vultr');
+    assert.equal(hostingOrgName('Akamai International B.V.')?.label, 'Linode / Akamai');
+    assert.equal(hostingOrgName('IDC Frontier Inc.')?.by, 'generic', 'IDF 没有品牌条目，走通用词');
+    assert.equal(hostingOrgName('Rackspace Hosting')?.label, 'Rackspace');
+    assert.equal(hostingOrgName('Hostinger International Limited')?.label, 'Hostinger');
+    assert.equal(hostingOrgName('Yandex.Cloud LLC')?.label, 'Yandex Cloud');
+    // 通用词：一千多家小机房列不完，靠名字里的 hosting / data center / cloud / server / vps / idc。
+    for (const org of ['Servers.com, Inc.', 'IDC, China Telecommunications Corporation', 'CHINANET SiChuan Telecom Internet Data Center', 'IOMART CLOUD SERVICES LIMITED', 'Shanghai Blue Cloud Technology Co.,Ltd', 'UK Dedicated Servers Limited', 'Colocation America Corporation', 'INTERKVM HOST SRL', 'Host Europe GmbH', 'Ace Data Centers, Inc.']) {
+      assert.deepEqual(hostingOrgName(org), { label: '数据中心 / 云厂商', by: 'generic' }, org);
+    }
+    // 不是机房：家宽 / 骨干网 / 企业 / 校园网，以及开了 iCloud 私密中继的真人用户（从 Apple 的段出去）。
+    for (const org of ['CHINANET Jiangsu province network', 'China Telecom', 'CHINANET', 'CHINA UNICOM China169 Backbone', 'Apple Inc.', 'Comcast Cable Communications, LLC', 'Korea Telecom', 'Deutsche Telekom AG', 'United States Department of Defense (DoD)', 'Cogent Communications', 'University of California, San Diego', 'Telefonica Germany GmbH & Co.OHG', 'NTT Communications Corporation']) {
+      assert.equal(hostingOrgName(org), null, org);
+    }
+    // 2026-12 拿全部 7.4 万个机构名核对出来的误伤，每条都收窄过写法。
+    for (const org of ['AMAZONIA TELECOMUNICACOES LTDA', 'AMAZONET TELECOM LTDA', 'Banco da Amazonia S/A', 'AMAZONAS TRIBUNAL DE JUSTICA', 'FURRIX-MAWS-N-PAWS', 'Constantin Brancoveanu University', 'Constanta South Container Terminal SRL', 'Constantine Evans', 'Constant Contact, Inc', 'GTnet sp.j. Tomasz Gajewski Grzegorz Mazurek', 'JiuCloud Networks LLC', 'ORACLE CUSTOMER MANAGEMENT SOLUTIONS PTY. LTD.', 'Volcano Vision, Inc.', 'Hostel One', 'Ionion University']) {
+      assert.equal(hostingOrgName(org), null, org);
+    }
+    // 同一家公司的其它登记名仍然要认得：Amazon 的几种写法、AWS 作为独立的词。
+    for (const org of ['Amazon.com, Inc.', 'Amazon Data Services Ireland Ltd', 'Amazon Technologies Inc.', 'Amazon.com Services, LLC', 'Some Co AWS Region']) {
+      assert.equal(hostingOrgName(org)?.label, 'Amazon AWS', org);
+    }
+    assert.equal(hostingOrgName(null), null);
+    assert.equal(hostingOrgName(''), null);
+    // 没有机构名时退回静态网段清单；有机构名时优先用机构名（哪怕 IP 不在清单里）。
+    const noOrg = networkIntelSignals('203.0.113.5', 'Mozilla/5.0');
+    assert.equal(noOrg.find((s) => s.key === 'net.hosting')?.hit, false);
+    const withOrg = networkIntelSignals('203.0.113.5', 'Mozilla/5.0', 'Tencent cloud computing (Beijing) Co., Ltd.');
+    const hosting = withOrg.find((s) => s.key === 'net.hosting');
+    assert.equal(hosting?.hit, true);
+    assert.equal(hosting?.weight, 20, '机构名命中和网段命中加一样的分');
+    assert.match(hosting?.detail ?? '', /腾讯云/);
+    assert.match(hosting?.detail ?? '', /Tencent cloud computing/, '说明里带上原始机构名，看事件的人知道依据是什么');
+    // 家宽机构名 + IP 不在清单：不命中；清单里的网段 + 非机房机构名：按网段命中。
+    assert.equal(networkIntelSignals('203.0.113.5', 'Mozilla/5.0', 'China Telecom').find((s) => s.key === 'net.hosting')?.hit, false);
+    const byCidr = networkIntelSignals('52.1.2.3', 'Mozilla/5.0', 'China Telecom').find((s) => s.key === 'net.hosting');
+    assert.equal(byCidr?.hit, true);
+    assert.match(byCidr?.detail ?? '', /52\.1\.2\.3 落在/, '没有机构名依据时说明里写的是网段');
+    // Apple 不是机房：iCloud 私密中继的用户从它的段出去，是真人。
+    assert.equal(networkIntelSignals('17.0.0.1', 'Mozilla/5.0', 'Apple Inc.').find((s) => s.key === 'net.hosting')?.hit, false);
   });
 });

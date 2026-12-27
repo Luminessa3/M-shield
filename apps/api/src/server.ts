@@ -1,6 +1,7 @@
 import cookie from '@fastify/cookie';
 import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
+import { join } from 'node:path';
 import type { Config } from './config';
 import { registerConsole } from './console';
 import { openDatabase, type Db } from './db/db';
@@ -11,6 +12,7 @@ import { createMailer, type Mailer } from './modules/email';
 import { clientIpOf, registerAuthHooks } from './plugins/auth';
 import { registerRoutes } from './routes';
 import { createShieldServices, detectClientBuild, shieldPlugin } from './shield/plugin';
+import { loadGeoIndex } from './shield/geo';
 import type { ShieldServices } from './shield/services';
 
 export interface BuildServerOptions {
@@ -91,6 +93,15 @@ export async function buildServer(config: Config, opts: BuildServerOptions = {})
     cookieSecure: config.cookieSecure,
   });
   app.decorate('shield', shield);
+  // 离线 IP 库（可选）：有就把 ASN/国家补进访客信息，规则和云厂商识别不再依赖边缘透传的头。
+  const geo = loadGeoIndex(settings.geoDir ?? join(settings.assetsDir, 'geo'));
+  shield.geo = geo.index;
+  if (geo.loaded) {
+    app.log.info({ geo: { files: geo.files, mb: +(geo.bytes / 1048576).toFixed(1), ranges: geo.size, ms: geo.ms, heapDeltaMb: +geo.heapDeltaMb.toFixed(1) } }, '离线 IP 库已加载');
+    if (geo.monthMismatch) app.log.warn({ files: geo.files }, '离线 IP 库两个文件的月份不一致，请重新执行 fetch-geoip');
+  } else {
+    app.log.info('没有离线 IP 库，ASN/国家只认边缘透传的头');
+  }
   await app.register(shieldPlugin);
   // 控制台的页面在同一个站点里时，由它接管「没有对应路由的网页请求」；否则一律按接口返回 JSON 404。
   const consoleMounted = registerConsole(app, config);

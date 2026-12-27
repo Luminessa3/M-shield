@@ -273,7 +273,7 @@ function noteReputationFailure(deps: Pick<EngineDeps, 'reputation'>, visitor: Vi
 
 /** 公开名单 + 网络层指纹：两项都是「便宜的加分项」，跟请求本身走，不看验证结果。 */
 function networkSignals(visitor: Visitor): Signal[] {
-  return [...networkIntelSignals(visitor.ip, visitor.ua), ...headerOrderSignals(visitor.hdr)];
+  return [...networkIntelSignals(visitor.ip, visitor.ua, visitor.asnOrg), ...headerOrderSignals(visitor.hdr)];
 }
 
 export interface TakeRateInfo {
@@ -316,7 +316,11 @@ export function matchList(rt: SiteRuntime, visitor: Visitor): ListEntryDto | nul
           ? visitor.ip !== null && ipInCidr(visitor.ip, v)
           : entry.selectorType === 'ja3'
             ? visitor.ja3 === v.toLowerCase()
-            : false; // ASN 名单需要网段归属数据，现在没有，先不生效。
+            : entry.selectorType === 'asn'
+              ? // 名单里存的是大写「AS4134」，访客的 ASN 是数字。访客 ASN 来自边缘透传的头或离线 IP 库（素材目录 geo/）；
+                // 两处都没有时为 null，这里不命中——和其它「不知道就不误伤」的条件一致。
+                visitor.asn !== null && v === `AS${visitor.asn}`
+              : false;
     if (!hit) continue;
     if (entry.action === 'block') return entry;
     allow ??= entry;

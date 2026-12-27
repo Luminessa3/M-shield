@@ -17,6 +17,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync } from 'node:fs';
 import http from 'node:http';
+import { createServer } from 'node:net';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -118,6 +119,27 @@ async function robotDrag(page: Page, distance: number): Promise<void> {
   await page.mouse.up();
 }
 
+/**
+ * 找一个浏览器肯访问的空闲端口。Chromium 拒绝连接一批「不安全端口」（2049、6665–6669 等，见 Chromium 的
+ * net/base/port_util.cc），随机端口撞上就 `net::ERR_UNSAFE_PORT`、页面打不开——这台机器的动态端口范围能落到这些值上
+ * （2026-12-27 单独跑 G2 时撞到过 2049）。先探测、撞上就换，再把选好的端口交给真正的服务。
+ */
+const UNSAFE_PORTS = new Set([1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 5986, 5987, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6697, 10080]);
+async function freeSafePort(): Promise<number> {
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const port = await new Promise<number>((resolvePort, reject) => {
+      const probe = createServer();
+      probe.once('error', reject);
+      probe.listen(0, '127.0.0.1', () => {
+        const picked = (probe.address() as { port: number }).port;
+        probe.close(() => resolvePort(picked));
+      });
+    });
+    if (port > 1023 && !UNSAFE_PORTS.has(port)) return port;
+  }
+  throw new Error('找不到浏览器肯访问的空闲端口');
+}
+
 async function main(): Promise<void> {
   const executablePath = BROWSERS.find((p) => existsSync(p));
   if (!executablePath) throw new Error('没有找到 Edge 或 Chrome');
@@ -187,14 +209,16 @@ async function main(): Promise<void> {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
     res.end(html);
   });
-  await new Promise<void>((r) => origin.listen(0, '127.0.0.1', r));
+  // 端口要先挑：随机端口撞上 Chromium 的「不安全端口」黑名单，页面就打不开（见 freeSafePort）。
+  const originPort = await freeSafePort();
+  await new Promise<void>((r) => origin.listen(originPort, '127.0.0.1', r));
   const originUrl = `http://127.0.0.1:${(origin.address() as { port: number }).port}`;
 
   // ---------- 防护盾（控制面 + 网关同进程） ----------
   const config = testConfig({});
   config.shield = { ...config.shield, clientDir: CLIENT_DIR, assetsDir: ASSETS_DIR, publicUrl: null, trustedHops: 0 };
   const { app, shield } = await buildServer(config, { logger: false });
-  await app.listen({ host: '127.0.0.1', port: 0 });
+  await app.listen({ host: '127.0.0.1', port: await freeSafePort() });
   const apiOrigin = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
   const build = shield.settings.build;
   const login = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { email: 'a@example.com', password: 'correct-horse-battery' } });
@@ -542,17 +566,26 @@ async function main(): Promise<void> {
     if (mode.delayMs !== undefined) {
       // 在页面里逐帧记录「画面上指针在哪」，给「看到的是旧画面」用。
       // 必须用字符串：这个脚本经 tsx 运行，传函数的话会被注入 __name 之类的辅助代码，浏览器里没有定义。
+      // 循环只装一次、按时间裁剪（只留最近 4 秒）：原来每轮都新装一个循环、又只留 600 条，帧率高的机器上
+      // （无头浏览器空闲时 rAF 能到 120 fps 以上）到第 5 次尝试时 600 条已经覆盖不到 1 秒，「1 秒前的画面」永远找不到，
+      // 整个用例就在第 5 次卡 15 秒后失败（2026-12-27 单独跑 G2 时 4 次里 3 次）。
       await page.evaluate(`(() => {
         const w = window;
         w.__holdFrames = [];
-        const tick = () => {
-          const el = document.querySelector('.ms-hold');
-          const pos = Number(el && el.getAttribute('data-pos'));
-          if (Number.isFinite(pos)) w.__holdFrames.push([performance.now(), pos]);
-          if (w.__holdFrames.length > 600) w.__holdFrames.shift();
+        if (!w.__holdTickOn) {
+          w.__holdTickOn = true;
+          const tick = () => {
+            const frames = w.__holdFrames;
+            const el = document.querySelector('.ms-hold');
+            const pos = Number(el && el.getAttribute('data-pos'));
+            const now = performance.now();
+            if (Number.isFinite(pos)) frames.push([now, pos]);
+            const cutoff = now - 4000;
+            while (frames.length > 0 && frames[0][0] < cutoff) frames.shift();
+            requestAnimationFrame(tick);
+          };
           requestAnimationFrame(tick);
-        };
-        requestAnimationFrame(tick);
+        }
       })()`);
     }
     const downReply = nextHoldReply(page, via);
@@ -1077,14 +1110,25 @@ async function main(): Promise<void> {
       try {
         let hold = await openHoldCaptcha(page, `${originUrl}/captcha-hold`);
         const attempts: Array<{ rounds: number; error?: string; success: boolean }> = [];
+        /** 某一次尝试中途断了（等不到服务端回应之类）时的原因。带上它，偶发失败时才看得出是脚本的问题还是服务端的问题。 */
+        let interrupted = '';
         for (let attempt = 1; attempt <= 5; attempt += 1) {
           // 前几轮失败之后组件可能已经进入限流态（服务端按失败次数拦），这时没有「按住」可做了。
           if ((await page.locator('.ms-captcha.is-blocked').count()) > 0) break;
           let played: Awaited<ReturnType<typeof playHoldChain>>;
           try {
             played = await playHoldChain(page, hold, { delayMs: 1000 }, 'captcha');
-          } catch {
+          } catch (err) {
             // 兜底：等不到下一轮（组件已经变成「验证失败」）也算被拦住，不让整个用例超时。
+            // 顺手把卡住那一刻的页面状态记下来：指针停在哪、帧记录了多少、组件显示什么。偶发失败时靠它定位。
+            const stuck = await page
+              .evaluate(() => {
+                const frames = (window as unknown as { __holdFrames?: Array<[number, number]> }).__holdFrames ?? [];
+                const holds = [...document.querySelectorAll('.ms-hold')].map((el) => ({ pos: el.getAttribute('data-pos'), at: el.getAttribute('data-at'), phase: el.getAttribute('data-phase'), shown: el.getClientRects().length > 0 }));
+                return { holds, dateNow: Date.now(), frames: frames.length, firstFrame: frames[0], lastFrames: frames.slice(-3), now: performance.now(), text: (document.querySelector('.ms-captcha')?.textContent ?? '').slice(0, 160) };
+              })
+              .catch(() => null);
+            interrupted = `${err instanceof Error ? err.message.split('\n')[0] : String(err)}；这次尝试的轨道 ${JSON.stringify(hold.track)}；卡住时 ${JSON.stringify(stuck)}`;
             break;
           }
           attempts.push({ rounds: played.rounds, error: played.reply.error, success: played.reply.success });
@@ -1093,9 +1137,13 @@ async function main(): Promise<void> {
           if (!next) break;
           hold = next;
         }
-        assert.ok(attempts.length >= 3, `至少尝试三次：${JSON.stringify(attempts)}`);
+        assert.ok(attempts.length >= 3, `至少尝试三次：${JSON.stringify(attempts)}；中断原因：${interrupted}`);
         assert.equal(attempts.filter((a) => a.success).length, 0, `1 秒延迟的代理不该过：${JSON.stringify(attempts)}`);
-        await page.locator('.ms-captcha.is-blocked').waitFor({ timeout: 10_000 });
+        // 诊断用：这个场景依赖服务端按失败次数限流，偶发失败时要能看出每次尝试服务端回了什么。
+        console.log(`        G2 尝试：${attempts.length} 次 ${JSON.stringify(attempts.map((a) => ({ rounds: a.rounds, error: a.error, success: a.success })))}；失败计数 ${await failCount(IP)}${interrupted ? `；中断：${interrupted}` : ''}`);
+        await page.locator('.ms-captcha.is-blocked').waitFor({ timeout: 10_000 }).catch(async (err: unknown) => {
+          throw new Error(`五次尝试之后没有进入限流态（${err instanceof Error ? err.message.split('\n')[0] : String(err)}）：${attempts.length} 次尝试 ${JSON.stringify(attempts)}；失败计数 ${await failCount(IP)}${interrupted ? `；最后一次尝试中断：${interrupted}` : ''}`);
+        });
         assert.ok((await failCount(IP)) >= 3, '失败计数至少三次');
         const sub = (await page.locator('.ms-captcha-sub').textContent()) ?? '';
         assert.match(sub, /^10 分钟后可以重试$|^9 分 \d+ 秒后可以重试$/, `应显示约 10 分钟的倒计时：${sub}`);

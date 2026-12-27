@@ -1,4 +1,4 @@
-import { claimsMobile, clientIpFromHeaders, headerFingerprint, shortHash, type HeaderFingerprint } from '@mshield/shield-core';
+import { claimsMobile, clientIpFromHeaders, headerFingerprint, shortHash, type GeoIndex, type HeaderFingerprint } from '@mshield/shield-core';
 
 /** 请求头的统一表示：Fastify 的 req.headers 就是这个形状。 */
 export type HeaderMap = Record<string, string | string[] | undefined>;
@@ -35,12 +35,16 @@ export interface Visitor {
   /** UA 声称是手机或平板。 */
   mobile: boolean;
   /**
-   * 访客所在国家（两位大写码）。来源是平台边缘透传的头，取不到就是 null。
-   * 自定义规则的 country 条件靠它；取不到时代码当作「不匹配」，不会误伤。
+   * 访客所在国家（两位大写码）。优先用平台边缘透传的头；没有头时用离线 IP 库（素材目录 geo/，
+   * DB-IP Lite）查；都没有就是 null。自定义规则的 country 条件靠它，取不到时代码当作「不匹配」。
    */
   country: string | null;
-  /** 访客 IP 所属的自治域号。同样来自边缘透传的头，取不到是 null（不用 0 当缺省，0 是保留值）。 */
+  /**
+   * 访客 IP 所属的自治域号。来源同上（边缘头优先，离线库兜底）；取不到是 null（不用 0 当缺省，0 是保留值）。
+   */
   asn: number | null;
+  /** ASN 对应的机构名（离线库才有）。用来认出「云厂商 / 数据中心」，比静态网段清单准。 */
+  asnOrg: string | null;
   /**
    * 网络层请求头指纹（到达顺序 + 有没有）。平台不透传 TLS/JA3，这一项是那一层的替代品：
    * 浏览器发请求头的顺序是内核固定的，脚本客户端各有各的默认顺序（见 shield-core 的 headerprint.ts）。
@@ -138,7 +142,7 @@ export interface VisitorInit {
   query?: string;
 }
 
-export function visitorFromRequest(init: VisitorInit): Visitor {
+export function visitorFromRequest(init: VisitorInit, geo?: GeoIndex | null): Visitor {
   const { headers, method } = init;
   const client = clientIpFromHeaders(headers, init.socketAddress ?? null, { trustedHops: init.trustedHops ?? 2 });
   const ua = (one(headers, 'user-agent') ?? '').slice(0, 512);
@@ -152,7 +156,7 @@ export function visitorFromRequest(init: VisitorInit): Visitor {
     query = q >= 0 ? url.slice(q + 1) : '';
   }
   if (!rawPath.startsWith('/')) rawPath = `/${rawPath}`;
-  return {
+  const visitor: Visitor = {
     ip: client?.ip ?? null,
     prefix: client?.prefix ?? null,
     ua,
@@ -171,6 +175,17 @@ export function visitorFromRequest(init: VisitorInit): Visitor {
     mobile: claimsMobile(ua),
     country: countryFromHeaders(headers),
     asn: asnFromHeaders(headers),
+    asnOrg: null,
     hdr: headerFingerprint(init.rawHeaders, ua),
   };
+  // 边缘没透传国家/ASN 头时，用离线 IP 库补上。边缘头优先（它更接近真实出口）。
+  if (geo && visitor.ip) {
+    const hit = geo.lookup(visitor.ip);
+    if (hit) {
+      if (visitor.asn === null) visitor.asn = hit.asn;
+      if (visitor.country === null) visitor.country = hit.country;
+      visitor.asnOrg = hit.org;
+    }
+  }
+  return visitor;
 }

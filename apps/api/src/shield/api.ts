@@ -26,7 +26,7 @@ export function visitorOf(svc: ShieldServices, req: FastifyRequest) {
     url: raw.url ?? '/',
     socketAddress: raw.socket?.remoteAddress ?? null,
     trustedHops: svc.settings.trustedHops,
-  });
+  }, svc.geo);
 }
 
 /** 验证通过后把通行令牌写进 Cookie。只对整站代理的路径生效（同源），嵌入式场景用响应体里的 token。 */

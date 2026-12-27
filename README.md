@@ -22,9 +22,9 @@ M-Shield attacks the part that is actually expensive to fake: **time**. Some cha
 | **Click-text** | Per-challenge warped glyphs, ink-mask scoring, click trail/rhythm | Straight-line uniform agent: blocked 3/3 |
 | **Slider** | Edge-textured piece, blurred gap, drag trail analysis | — |
 
-Plus the boring-but-necessary parts: custom WAF rules (50/site, ordered), per-path per-IP rate limits, attack alert emails, per-request decision traces, 10-day raw events / 90-day rollups.
+Plus the boring-but-necessary parts: custom WAF rules (50/site, ordered) with **country / ASN conditions that work for every visitor** thanks to an offline IP database shipped with the service (DB-IP Lite — no third-party lookups, the IP never leaves the box), block/allow lists by IP, CIDR, ASN or TLS fingerprint, per-path per-IP rate limits, attack alert emails, per-request decision traces, 10-day raw events / 90-day rollups.
 
-Also included: **10 UI languages** (zh-CN, zh-TW, en, ja, ko, es, pt-BR, fr, de, ru) selected from `navigator.language`, `data-lang` or `setLang()`; server-side **arrival-time floors** per challenge type; optional per-click reporting that compares the server's arrival gaps with the client's claimed timeline; and a zero-budget reputation layer (cross-site failure memory, Tor/hosting/scan-UA subsets, request-header-order fingerprint).
+Also included: **10 UI languages** (zh-CN, zh-TW, en, ja, ko, es, pt-BR, fr, de, ru) selected from `navigator.language`, `data-lang` or `setLang()`; server-side **arrival-time floors** per challenge type; optional per-click reporting that compares the server's arrival gaps with the client's claimed timeline; and a zero-budget reputation layer (cross-site failure memory, datacenter/cloud detection by ASN organization name — 47 brands plus generic hosting keywords, validated against all 74k org names in the database —, Tor/scan-UA subsets, request-header-order fingerprint).
 
 ## What it is not
 
@@ -104,9 +104,9 @@ Requires Node 20.19+, pnpm 11+, a local Edge/Chrome (used by browser tests inste
 
 | Command | What |
 |---|---|
-| `pnpm test` | Core 91 + API 278 |
+| `pnpm test` | Core 96 + API 284 (incl. offline IP database and ASN list end-to-end) |
 | `pnpm e2e` | 36 real-browser scenarios (needs `pnpm sdk`) |
-| `pnpm smoke` | Console UI: 226 checks (needs `build`, `preview`, `seed`) |
+| `pnpm smoke` | Console UI: 239 checks (needs `build`, `preview`, `seed`) |
 | `pnpm examples` | 20 checks: Node/Python/Go token verification |
 | `pnpm verify` | Everything above, one line per step |
 
@@ -121,3 +121,5 @@ CI runs typecheck + unit/integration tests. Browser tests run locally because th
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+The offline IP database in `apps/api/assets/geo/` is **DB-IP Lite** (country and ASN editions, <https://db-ip.com/db/lite.php>), licensed under **CC BY 4.0**; the attribution lives in `apps/api/assets/geo/LICENSE.txt`. If you redistribute M-Shield, keep that file with the data. Update it monthly with `pnpm --filter @mshield/api geoip`.

@@ -38,6 +38,12 @@ export interface Config {
     clientDir: string;
     /** 题目素材目录。 */
     assetsDir: string;
+    /**
+     * 离线 IP 库目录（DB-IP Lite 的 ASN 库和国家库，CC BY 4.0）。不填就是素材目录下的 geo/。
+     * 单独给一个变量是为了自托管时能把库放在数据卷上，每月用 scripts/fetch-geoip.ts 更新而不用重新构建应用。
+     * 目录不存在或没有文件时不报错，只是 ASN/国家规则和机房识别退化成「只认边缘透传的头」。
+     */
+    geoDir: string | null;
     /** 回源时等源站响应头的最长时间。边缘 30 秒会断开，默认 25 秒。 */
     originHeadersTimeoutMs: number;
     /** 回源时响应体两个数据块之间的最长空闲时间。 */
@@ -191,6 +197,7 @@ export function loadConfig(env: Env = process.env, cwd: string = process.cwd()):
       publicUrl: normalizePublicUrl(env.MESHIELD_PUBLIC_URL),
       clientDir: env.MESHIELD_CLIENT_DIR?.trim() || firstExisting(cwd, ['client', 'apps/sdk/dist', '../../apps/sdk/dist'], 'client'),
       assetsDir: env.MESHIELD_ASSETS_DIR?.trim() || firstExisting(cwd, ['assets', 'apps/api/assets', '../../apps/api/assets'], 'assets'),
+      geoDir: env.MESHIELD_GEO_DIR?.trim() || null,
       originHeadersTimeoutMs: parseIntOpt(env.MESHIELD_ORIGIN_HEADERS_TIMEOUT_MS, 25_000, 'MESHIELD_ORIGIN_HEADERS_TIMEOUT_MS'),
       originBodyIdleMs: parseIntOpt(env.MESHIELD_ORIGIN_BODY_IDLE_MS, 60_000, 'MESHIELD_ORIGIN_BODY_IDLE_MS'),
       originCaFile: env.MESHIELD_ORIGIN_CA_FILE?.trim() || null,

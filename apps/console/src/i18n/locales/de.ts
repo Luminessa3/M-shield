@@ -455,7 +455,7 @@ export const de: Dict = {
   '不能取消自己的管理员权限': 'Sie können sich die Administratorrechte nicht selbst entziehen',
   '不选表示所有方法。': 'Nichts auswählen = alle Methoden.',
   '不限': 'Unbegrenzt',
-  '两位代码，例如 CN、US。': 'Zweibuchstabiger Code, z. B. CN oder US.',
+  '两位代码，例如 CN、US。按访客 IP 离线查出，不依赖访客自己报什么。': 'Zweibuchstabiger Code, z. B. CN oder US. Wird offline aus der Besucher-IP ermittelt; auf Angaben des Besuchers wird nicht vertraut.',
   '两种效果一样。调接口能顺带确认密钥是不是当前的（轮换后旧密钥立刻失效）；离线校验没有网络开销，适合请求量大的场景。':
     'Beides wirkt gleich. Der API-Aufruf bestätigt nebenbei, ob der Schlüssel aktuell ist (ein rotierter Schlüssel wirkt sofort nicht mehr); die Offline-Prüfung kostet kein Netzwerk und eignet sich für viel Traffic.',
   '两种方式的地址和代码都在「接入指引」页；自己不会做的话，那一页顶部有「把提示词发给 AI」。':
@@ -597,8 +597,8 @@ export const de: Dict = {
   '回退到 v{version}？': 'Auf v{version} zurückrollen?',
   '国家': 'Land',
   '国家 {value}': 'Land {value}',
-  '国家与自治域（ASN）：只在托管平台于边缘透传对应请求头时才有；取不到就是空，不做本地 GeoIP 库。':
-    'Land und ASN: nur vorhanden, wenn die Hosting-Plattform die Header am Edge durchreicht; sonst leer — wir führen keine lokale GeoIP-Datenbank.',
+  '国家与自治域（ASN）：优先读托管平台在边缘透传的请求头；没有头时，用随服务一起部署的离线 IP 库（DB-IP Lite，CC BY 4.0）在本机内存里按 IP 查出国家、ASN 和所属机构名，IP 不会发给任何第三方。结果只用来判断是否来自机房 / 云厂商出口，以及匹配站点自己设置的规则。':
+    'Land und ASN: Zuerst lesen wir die Header, die die Hosting-Plattform am Edge durchreicht. Fehlen sie, wird die IP in einer mit dem Dienst ausgelieferten Offline-IP-Datenbank (DB-IP Lite, CC BY 4.0) nachgeschlagen — im lokalen Speicher; die IP geht nie an Dritte. Das Ergebnis dient nur dazu, festzustellen, ob eine Anfrage aus einem Rechenzentrum / von einem Cloud-Anbieter stammt, und die vom Seitenbetreiber gesetzten Regeln anzuwenden.',
   '国家填两位代码，比如 CN、US。': 'Land als Zwei-Buchstaben-Code, z. B. CN oder US.',
   '国家条件': 'Land-Bedingung',
   '在各站点的安全事件里查看': 'In den Sicherheitsereignissen der Websites ansehen',
@@ -869,7 +869,7 @@ export const de: Dict = {
     'Die Skripte nutzen die stabilen URLs /shield/cdn/stable/shield.js und /shield/cdn/stable/captcha.js — unsere Updates brauchen keine Änderung bei Ihnen.',
   '自动刷新': 'Auto-Refresh',
   '自己不会做？把这段提示词发给 AI，让它帮你接入。': 'Keine Lust? Senden Sie diesen Prompt an eine KI und lassen Sie sie einbauen.',
-  '自治系统号，例如 13335。': 'Autonome Systemnummer, z. B. 13335.',
+  '自治系统号，例如 13335（Cloudflare）。访客的 ASN 会显示在事件详情里，可以直接抄。': 'Autonome Systemnummer, z. B. 13335 (Cloudflare). Die ASN des Besuchers steht in den Ereignisdetails und lässt sich von dort übernehmen.',
   '至少填一个主机名': 'Mindestens einen Hostnamen angeben',
   '至少要填一个条件：路径、方法、UA、IP、国家、ASN 里至少一项。': 'Mindestens eine Bedingung ausfüllen: Pfad, Methode, UA, IP, Land oder ASN.',
   '被停用': 'Deaktiviert',

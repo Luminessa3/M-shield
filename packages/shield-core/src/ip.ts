@@ -9,7 +9,9 @@ export function normalizeIp(input: string): string | null {
   const version = isIP(value);
   if (version === 4) return value;
   if (version !== 6) return null;
-  return compressIpv6(expandIpv6(value) ?? []);
+  // Node 的 isIP 偶尔会把带 '%' 的怪写法当成 IPv6（如 '::639%:6c0aC2'），展开不了就是不合法。
+  const expanded = expandIpv6(value);
+  return expanded ? compressIpv6(expanded) : null;
 }
 
 /**
@@ -58,7 +60,8 @@ function splitGroups(text: string): string[] {
   return parts;
 }
 
-function compressIpv6(groups: readonly string[]): string {
+/** 把 8 个分组压成最短写法（最长的连续零段换成 ::，每组去掉前导零）。 */
+export function compressIpv6(groups: readonly string[]): string {
   let bestStart = -1;
   let bestLength = 0;
   for (let i = 0; i < 8; ) {

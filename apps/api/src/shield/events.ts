@@ -70,7 +70,7 @@ export class EventRecorder {
       reasons: event.reasons.slice(0, 20).map((r) => r.slice(0, 64)),
       score: Math.max(0, Math.min(100, Math.round(event.score))),
       ip: visitor.ip ?? '',
-      // 国家和 ASN 来自边缘透传的头（见 visitor.ts）。有值就记下来：事件列表、来源 Top 3 和告警邮件都要用。
+      // 国家和 ASN 优先取边缘透传的头，没有头时由离线 IP 库补上（见 visitor.ts / geo.ts）。有值就记下来：事件列表、来源 Top 和告警邮件都要用。
       asn: visitor.asn !== null ? `AS${visitor.asn}` : undefined,
       country: visitor.country ?? undefined,
       ua: visitor.ua ? visitor.ua.slice(0, 1024) : undefined,

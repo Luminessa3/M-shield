@@ -10,6 +10,7 @@
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --import tsx --test --test-concurrency=1 \"test/**/*.test.ts\"",
     "assets": "tsx scripts/build-assets.ts",
+    "geoip": "tsx scripts/fetch-geoip.ts",
     "release": "node scripts/build-release.mjs"
   },
   "dependencies": {

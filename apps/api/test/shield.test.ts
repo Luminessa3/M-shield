@@ -10,6 +10,7 @@ import { holdInZone, holdNextEntry, holdPointerAt, seal, solvePow, verifyToken, 
 import { openPuzzle, AssetPack, inkMaskBase64, issueChain, issueClickText, nextChainStep, type SealedPuzzle } from '../src/shield/puzzles';
 import { decodeAlpha } from '../src/shield/glyphwarp';
 import { beginCaptcha, issueInteractive, MIN_ANSWER_GAP_MS, revealFlash, verifyCaptcha } from '../src/shield/engine';
+import { loadGeoIndex } from '../src/shield/geo';
 import { visitorFromRequest, type HeaderMap } from '../src/shield/visitor';
 import { BROWSER_HEADERS, visitorHeaders } from '../src/testkit';
 import { verifyOriginSignature } from '../src/lib/crypto';
@@ -115,7 +116,7 @@ function teleportClickTrail(targets: readonly ClickGlyphBox[], opts: { reaction?
   return { clicks, trail, readyAt };
 }
 
-type Events = Array<{ kind: string; action: string; wouldAction: string | null; reasons: string[]; score: number; ip: string; path: string | null; mode: string; status: number | null; challenge: { type: string; outcome: string } | null; trace: { stages: { stage: string; verdict: string; summary?: string }[]; signals: Array<{ key: string; hit: boolean; weight: number; detail: string | null }> } }>;
+type Events = Array<{ kind: string; action: string; wouldAction: string | null; reasons: string[]; score: number; ip: string; asn?: string | null; country?: string | null; path: string | null; mode: string; status: number | null; challenge: { type: string; outcome: string } | null; trace: { stages: { stage: string; verdict: string; summary?: string }[]; signals: Array<{ key: string; hit: boolean; weight: number; detail: string | null }> } }>;
 
 describe('防护盾', () => {
   let ctx: TestContext;
@@ -550,6 +551,56 @@ describe('防护盾', () => {
     const afterRevoke = await get(`/s/${slug()}/`, visitorHeaders(blockedIp));
     assert.equal(afterRevoke.statusCode, 403, '撤销封禁后仍要验证');
     assert.ok(afterRevoke.body.includes('id="mshield-config"'), '但现在是验证页而不是拒绝页');
+  });
+
+  it('ASN 名单：访客的 ASN 由离线 IP 库补上，按 ASN 封禁 / 加白都生效；没有库时 ASN 条目不命中', async () => {
+    const geoDir = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'assets', 'geo');
+    if (!existsSync(geoDir)) return; // 发布包可以不带库（见 apps/api/src/shield/geo.ts），这种环境下这条用例没有意义。
+    const geo = loadGeoIndex(geoDir);
+    assert.equal(geo.loaded, true, '素材目录里有 geo/ 但没加载成功');
+    const previous = ctx.app.shield.geo;
+    // 8.8.8.8 在 DB-IP Lite 里是 AS15169（Google），1.1.1.1 是 AS13335（Cloudflare）。
+    const headers = visitorHeaders('8.8.8.8');
+    const cloudflare = visitorHeaders('1.1.1.1');
+    const startWith = async (h: Record<string, string>): Promise<ShieldStep> => step(await post('/shield/api/v1/shield/start', { sitekey: siteKey() }, h));
+    const blocked = async (h: Record<string, string>): Promise<boolean> => (await startWith(h)).status === 'blocked';
+    let entryId = '';
+    let allowId = '';
+    try {
+      const res = await api(ctx, ctx.a, 'POST', `/api/v1/sites/${site.site.id}/lists`, { action: 'block', selectorType: 'asn', selectorValue: 'as15169', note: '测试 ASN 封禁' });
+      assert.equal(res.statusCode, 201, res.body);
+      entryId = body<{ id: string }>(res).id;
+      assert.equal(await blocked(headers), false, '没有库、边缘也没给 ASN 头：认不出 ASN 就不命中（不误伤）');
+      assert.equal((await events('?ip=8.8.8.8&limit=10')).some((e) => e.reasons.includes('R_ASN_BLOCKLIST')), false);
+
+      ctx.app.shield.geo = geo.index;
+      assert.equal(await blocked(headers), true, '有库之后同一个 ASN 条目命中');
+      assert.equal(await blocked(cloudflare), false, '别的 ASN 不受影响');
+      const blockedEvents = await events('?ip=8.8.8.8&limit=10');
+      assert.ok(blockedEvents.some((e) => e.reasons.includes('R_ASN_BLOCKLIST')), `事件里应有 ASN 封禁：${JSON.stringify(blockedEvents).slice(0, 400)}`);
+      const blockedEvent = blockedEvents.find((e) => e.reasons.includes('R_ASN_BLOCKLIST'));
+      assert.equal(blockedEvent?.asn, 'AS15169', '事件里的 ASN 是库补上的');
+      assert.equal(blockedEvent?.country, 'US', '事件里的国家是库补上的');
+
+      await api(ctx, ctx.a, 'DELETE', `/api/v1/sites/${site.site.id}/lists/${entryId}`);
+      entryId = '';
+      assert.equal(await blocked(headers), false, '撤销后立刻失效');
+
+      const allow = await api(ctx, ctx.a, 'POST', `/api/v1/sites/${site.site.id}/lists`, { action: 'allow', selectorType: 'asn', selectorValue: 'AS15169', note: '合作方出口' });
+      assert.equal(allow.statusCode, 201, allow.body);
+      allowId = body<{ id: string }>(allow).id;
+      assert.equal((await startWith(headers)).status, 'pass', 'ASN 加白：直接发令牌');
+      // 事件里带着库补上的国家和 ASN（控制台「地区 / ASN」排行靠这两个字段）。
+      const listed = await events('?ip=8.8.8.8&limit=5');
+      const allowEvent = listed.find((e) => e.ip === '8.8.8.8' && e.reasons.includes('R_ALLOW_LISTED'));
+      assert.ok(allowEvent, `应有 8.8.8.8 的放行事件：${JSON.stringify(listed).slice(0, 400)}`);
+      assert.equal(allowEvent.asn, 'AS15169');
+      assert.equal(allowEvent.country, 'US');
+    } finally {
+      ctx.app.shield.geo = previous;
+      if (entryId) await api(ctx, ctx.a, 'DELETE', `/api/v1/sites/${site.site.id}/lists/${entryId}`);
+      if (allowId) await api(ctx, ctx.a, 'DELETE', `/api/v1/sites/${site.site.id}/lists/${allowId}`);
+    }
   });
 
   it('白名单：组件直接给凭证；被连错拦住的 IP 加白之后立刻恢复', async () => {

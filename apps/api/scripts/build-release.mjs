@@ -219,6 +219,19 @@ if (entries.some((e) => e.includes('\\'))) {
   console.error('压缩包里有反斜杠路径，解压到 Linux 上会坏');
   process.exit(1);
 }
+// 离线 IP 库（DB-IP Lite，CC BY 4.0）随素材目录走。有库就必须同时带上署名文件；没库不拦，只提醒。
+const geoEntries = entries.filter((e) => /^\.\/?assets\/geo\/dbip-(asn|country)-lite-\d{4}-\d{2}\.csv\.gz$/.test(e));
+if (geoEntries.length > 0 && !has('assets/geo/LICENSE.txt')) {
+  console.error('离线 IP 库（DB-IP Lite，CC BY 4.0）在包里，但缺少署名文件 assets/geo/LICENSE.txt');
+  process.exit(1);
+}
+if (geoEntries.length === 0) {
+  console.log('提示：发布包里没有离线 IP 库，ASN / 国家规则和机房识别只认边缘透传的头。要带上就先执行 pnpm --filter @mshield/api geoip。');
+} else {
+  const months = new Set(geoEntries.map((e) => /\d{4}-\d{2}/.exec(e)?.[0]));
+  console.log(`assets/geo/        离线 IP 库 ${[...months].join(' + ')}（DB-IP Lite，CC BY 4.0）`);
+  if (months.size !== 1) console.error('注意：离线 IP 库两个文件的月份不一致，运行时以各自的最新月份为准');
+}
 console.log(`mshield-release.zip  ${entries.length} 项，${(readFileSync(zip).length / 1024 / 1024).toFixed(1)} MB`);
 console.log(`\n发布包已生成：${release}`);
 console.log('本地验证：cd apps/api/release && PORT=4788 node server.mjs');

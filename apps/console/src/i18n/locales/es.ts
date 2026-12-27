@@ -455,7 +455,7 @@ export const es: Dict = {
   '不能取消自己的管理员权限': 'No puedes quitarte tus propios permisos de administrador',
   '不选表示所有方法。': 'Sin marcar = todos los métodos.',
   '不限': 'Sin límite',
-  '两位代码，例如 CN、US。': 'Código de dos letras, por ejemplo CN o US.',
+  '两位代码，例如 CN、US。按访客 IP 离线查出，不依赖访客自己报什么。': 'Código de dos letras, por ejemplo CN o US. Se determina sin conexión a partir de la IP del visitante; no se depende de lo que el visitante declare.',
   '两种效果一样。调接口能顺带确认密钥是不是当前的（轮换后旧密钥立刻失效）；离线校验没有网络开销，适合请求量大的场景。':
     'Ambos funcionan igual. La llamada a la API confirma además que el secreto es el actual (tras rotarlo el viejo deja de servir al instante); la verificación offline no consume red y va bien con mucho tráfico.',
   '两种方式的地址和代码都在「接入指引」页；自己不会做的话，那一页顶部有「把提示词发给 AI」。':
@@ -597,8 +597,8 @@ export const es: Dict = {
   '回退到 v{version}？': '¿Volver a la v{version}?',
   '国家': 'País',
   '国家 {value}': 'País {value}',
-  '国家与自治域（ASN）：只在托管平台于边缘透传对应请求头时才有；取不到就是空，不做本地 GeoIP 库。':
-    'País y ASN: solo si la plataforma reenvía las cabeceras en el borde; si no, vacío. No usamos base GeoIP local.',
+  '国家与自治域（ASN）：优先读托管平台在边缘透传的请求头；没有头时，用随服务一起部署的离线 IP 库（DB-IP Lite，CC BY 4.0）在本机内存里按 IP 查出国家、ASN 和所属机构名，IP 不会发给任何第三方。结果只用来判断是否来自机房 / 云厂商出口，以及匹配站点自己设置的规则。':
+    'País y ASN: primero leemos las cabeceras que la plataforma reenvía en el borde. Si faltan, consultamos la IP en una base de datos IP sin conexión distribuida con el servicio (DB-IP Lite, CC BY 4.0), en memoria local; la IP nunca se envía a terceros. El resultado solo sirve para determinar si la solicitud sale de un centro de datos / proveedor de nube y para aplicar las reglas configuradas por el titular del sitio.',
   '国家填两位代码，比如 CN、US。': 'El país es un código de dos letras, p. ej. CN o US.',
   '国家条件': 'Condición de país',
   '在各站点的安全事件里查看': 'Ver en los eventos de cada sitio',
@@ -869,7 +869,7 @@ export const es: Dict = {
     'Los scripts usan las direcciones estables /shield/cdn/stable/shield.js y /shield/cdn/stable/captcha.js: nuestras actualizaciones no requieren cambios en tus páginas.',
   '自动刷新': 'Refresco automático',
   '自己不会做？把这段提示词发给 AI，让它帮你接入。': '¿No quieres hacerlo a mano? Envía este prompt a una IA y deja que lo integre.',
-  '自治系统号，例如 13335。': 'Número de sistema autónomo, por ejemplo 13335.',
+  '自治系统号，例如 13335（Cloudflare）。访客的 ASN 会显示在事件详情里，可以直接抄。': 'Número de sistema autónomo, por ejemplo 13335 (Cloudflare). El ASN del visitante aparece en el detalle del evento y se puede copiar de ahí.',
   '至少填一个主机名': 'Indica al menos un hostname',
   '至少要填一个条件：路径、方法、UA、IP、国家、ASN 里至少一项。': 'Rellena al menos una condición: ruta, método, UA, IP, país o ASN.',
   '被停用': 'Desactivado',

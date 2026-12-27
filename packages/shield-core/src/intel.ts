@@ -226,14 +226,106 @@ export function ipInAny(ip: string | null, cidrs: readonly string[]): string | n
 /**
  * 公开名单对应的信号。三条都是「便宜的加分项」，加起来 20 + 35 + 60，单独任何一条都到不了拒绝阈值。
  * 不命中时也留在列表里（weight 保留、hit 为 false），控制台能看到查过了。
+ *
+ * asnOrg 来自离线 IP 库（DB-IP Lite 的机构名），有它时「机房」按机构名认，比静态网段清单准得多；
+ * 没有库时才退回网段清单。
  */
-export function networkIntelSignals(ip: string | null, ua: string): Signal[] {
-  const hosting = ipInAny(ip, DATACENTER_CIDRS);
+export function networkIntelSignals(ip: string | null, ua: string, asnOrg: string | null = null): Signal[] {
+  const hostingCidr = ipInAny(ip, DATACENTER_CIDRS);
+  const hosting = hostingOrgName(asnOrg);
+  const hostingDetail = hosting
+    ? `${asnOrg} 是${hosting.label}的登记名`
+    : hostingCidr
+      ? `${ip} 落在数据中心/云厂商的网段 ${hostingCidr}`
+      : null;
   const tor = ipInAny(ip, TOR_EXIT_CIDRS);
   const scanner = scannerUaName(ua);
   return [
-    signal('net.hosting', 20, hosting !== null, hosting ? `${ip} 落在数据中心/云厂商的网段 ${hosting}` : undefined),
+    signal('net.hosting', 20, hostingDetail !== null, hostingDetail ?? undefined),
     signal('net.tor', 35, tor !== null, tor ? `${ip} 落在 Tor 出口密集的网段 ${tor}` : undefined),
     signal('ua.scan', 60, scanner !== null, scanner ? `UA 是已知扫描器：${scanner}` : undefined),
   ];
+}
+
+/**
+ * 从 ASN 机构名里认出「数据中心 / 云厂商」。两层：
+ *   1. 品牌：按各家在 RIR 的登记名写的关键字，命中后能说出是哪家（事件详情里看着明白）。
+ *   2. 通用词：hosting / data center / cloud / server / vps / colocation / dedicated / idc。
+ *      全世界有一千多家小机房，品牌表列不完，它们的名字里几乎都带这几个词——而便宜的 VPS 正是脚本最常出没的地方。
+ *
+ * 这套规则是 2026-12 拿 DB-IP Lite 的全部 7.4 万个机构名逐条核对出来的，几处容易误伤的写法都收窄了：
+ *   - amazon：只认 Amazon.com / Amazon Data|Web|Technologies|Cloud，不认巴西亚马逊州（Amazonas）的法院、银行、小运营商；
+ *   - aws：必须是独立的词（"PAWS" 不算）；
+ *   - azure：必须是独立的词（波兰人名 Mazurek 不算）；ucloud：必须是独立的词（JiuCloud 不算）；
+ *   - constant：只认 Vultr 的登记名 "The Constant Company"（罗马尼亚康斯坦察港、各种人名不算）；
+ *   - oracle：只认 Oracle Corporation / Svenska / International / Cloud。
+ * 有意不算机房的大户：Apple（iCloud 私密中继的用户从它的地址段出去，是真人）、各家家宽运营商、骨干网、企业和校园网。
+ * 仍然只是启发式：命中只加分，不直接拦；没命中不代表清白。
+ */
+const HOSTING_BRANDS: ReadonlyArray<{ re: RegExp; name: string }> = [
+  { re: /\bamazon\.com\b|\bamazon (data|web|technologies|cloud)\b|\baws\b/i, name: 'Amazon AWS' },
+  { re: /\bgoogle llc\b|\bgoogle cloud\b|\bgcp\b/i, name: 'Google Cloud' },
+  { re: /\bmicrosoft\b|\bazure\b/i, name: 'Microsoft Azure' },
+  { re: /\balibaba\b|\baliyun\b|阿里云/i, name: '阿里云' },
+  { re: /\btencent\b|腾讯云/i, name: '腾讯云' },
+  { re: /\bhuawei\b|华为云/i, name: '华为云' },
+  { re: /\bbytedance\b|\bvolcano engine\b|\bvolcengine\b|字节跳动|火山引擎/i, name: '字节跳动云 / 火山引擎' },
+  { re: /\bbaidu\b|百度云/i, name: '百度云' },
+  { re: /\bjingdong\b|\bjd cloud\b|京东云/i, name: '京东云' },
+  { re: /\bkingsoft\b|\bksyun\b|金山云/i, name: '金山云' },
+  { re: /\bucloud\b|优刻得/i, name: 'UCloud' },
+  { re: /\bqiniu\b|七牛云/i, name: '七牛云' },
+  { re: /\bdigitalocean\b/i, name: 'DigitalOcean' },
+  { re: /\bhetzner\b/i, name: 'Hetzner' },
+  { re: /\bovh\b|\bovhcloud\b/i, name: 'OVH' },
+  { re: /\bvultr\b|\bconstant company\b/i, name: 'Vultr' },
+  { re: /\blinode\b|\bakamai\b/i, name: 'Linode / Akamai' },
+  { re: /\boracle (corporation|svenska|international|cloud)\b/i, name: 'Oracle Cloud' },
+  { re: /\bcloudflare\b/i, name: 'Cloudflare' },
+  { re: /\bleaseweb\b/i, name: 'LeaseWeb' },
+  { re: /\bchoopa\b/i, name: 'Choopa' },
+  { re: /\bcontabo\b/i, name: 'Contabo' },
+  { re: /\bscaleway\b|\bonline s\.a\.s\b|\bdedibox\b/i, name: 'Scaleway' },
+  { re: /\bibm cloud\b|\bsoftlayer\b/i, name: 'IBM Cloud' },
+  { re: /\bgodaddy\b/i, name: 'GoDaddy' },
+  { re: /\brackspace\b/i, name: 'Rackspace' },
+  { re: /\bg-core\b/i, name: 'G-Core Labs' },
+  { re: /\bm247\b/i, name: 'M247' },
+  { re: /\bdatacamp\b/i, name: 'Datacamp / CDNext' },
+  { re: /\bzenlayer\b/i, name: 'Zenlayer' },
+  { re: /\bnetcup\b/i, name: 'netcup' },
+  { re: /\binfomaniak\b/i, name: 'Infomaniak' },
+  { re: /\bclouvider\b/i, name: 'Clouvider' },
+  { re: /\bionos\b|\b1&1 internet\b/i, name: 'IONOS / 1&1' },
+  { re: /\bhostwinds\b/i, name: 'Hostwinds' },
+  { re: /\bliquid web\b/i, name: 'Liquid Web' },
+  { re: /\bunified layer\b|\bendurance (international|global)\b/i, name: 'Endurance / Unified Layer' },
+  { re: /\bpsychz\b/i, name: 'Psychz Networks' },
+  { re: /\bmultacom\b/i, name: 'Multacom' },
+  { re: /\bkrypt technologies\b/i, name: 'Krypt Technologies' },
+  { re: /\b21vianet\b|\b21 vianet\b/i, name: '世纪互联 21Vianet' },
+  { re: /\binspur\b/i, name: '浪潮 Inspur' },
+  { re: /\bnaver cloud\b|\bnhn ?cloud\b/i, name: 'Naver Cloud' },
+  { re: /\byandex\.? ?cloud\b/i, name: 'Yandex Cloud' },
+  { re: /\bdmit\b/i, name: 'DMIT' },
+  { re: /\bcloudie\b/i, name: 'Cloudie' },
+  { re: /\bhostinger\b/i, name: 'Hostinger' },
+];
+
+const HOSTING_GENERIC_RE = /\bhosting\b|\bhost\b(?!el)|\bdata ?cent(er|re)s?\b|\bcloud\b|\bservers?\b|\bvps\b|\bcolocation\b|\bco-location\b|\bdedicated\b|\bidc\b/i;
+const HOSTING_GENERIC_LABEL = '数据中心 / 云厂商';
+
+export interface HostingOrg {
+  /** 给人看的名字：品牌名，或者通用的「数据中心 / 云厂商」。 */
+  label: string;
+  /** 认出它的是哪一层：品牌登记名，还是名字里的通用词。 */
+  by: 'brand' | 'generic';
+}
+
+/** 机构名像是数据中心 / 云厂商时返回它的名字；没命中或没有机构名返回 null。 */
+export function hostingOrgName(org: string | null | undefined): HostingOrg | null {
+  if (!org) return null;
+  const brand = HOSTING_BRANDS.find((p) => p.re.test(org));
+  if (brand) return { label: brand.name, by: 'brand' };
+  return HOSTING_GENERIC_RE.test(org) ? { label: HOSTING_GENERIC_LABEL, by: 'generic' } : null;
 }

@@ -158,6 +158,7 @@ export function testConfig(overrides: Partial<Config> = {}): Config {
       publicUrl: 'https://shield.test',
       clientDir: dirs.clientDir,
       assetsDir: dirs.assetsDir,
+      geoDir: null,
       originHeadersTimeoutMs: 3_000,
       originBodyIdleMs: 3_000,
       originCaFile: null,

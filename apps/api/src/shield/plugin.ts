@@ -5,7 +5,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { FastifyPluginAsyncTypebox } from '@fastify/type-provider-typebox';
 import { Type } from '@sinclair/typebox';
 import { CLEARANCE_COOKIE } from '@mshield/protocol';
-import { VisitorReputation } from '@mshield/shield-core';
+import { VisitorReputation, emptyGeoIndex } from '@mshield/shield-core';
 import type { Db } from '../db/db';
 import {
   blockedStep,
@@ -80,7 +80,9 @@ export async function createShieldServices(db: Db, masterKey: Buffer, settings: 
     reputation,
     taps,
   };
-  return { db, store, recorder, deps, verifier, settings, reputation, taps };
+  // 离线 IP 库由 server.ts 在启动后补上（需要读素材目录，这里不读）；先给一个空索引占位。
+  const geo = emptyGeoIndex();
+  return { db, store, recorder, deps, verifier, settings, reputation, taps, geo };
 }
 
 /** 读脚本目录里的 build.json，拿版本号。没有就当 dev。 */
@@ -144,7 +146,7 @@ export const shieldPlugin: FastifyPluginAsyncTypebox = async (app) => {
 
   // ---------- 看看防护盾眼里的自己 ----------
   app.get('/cdn-cgi/trace', async (req, reply) => {
-    const visitor = visitorFromRequest({ headers: req.headers as HeaderMap, rawHeaders: req.raw.rawHeaders, method: req.method, url: req.url ?? '/', socketAddress: req.raw.socket?.remoteAddress ?? null, trustedHops: settings.trustedHops });
+    const visitor = visitorFromRequest({ headers: req.headers as HeaderMap, rawHeaders: req.raw.rawHeaders, method: req.method, url: req.url ?? '/', socketAddress: req.raw.socket?.remoteAddress ?? null, trustedHops: settings.trustedHops }, svc.geo);
     reply.header('cache-control', 'no-store').type('text/plain; charset=utf-8');
     return [`ip=${visitor.ip ?? 'unknown'}`, `prefix=${visitor.prefix ?? 'unknown'}`, `ja3=${visitor.ja3 ?? 'unknown'}`, `loc=${visitor.country ?? 'unknown'}`, `asn=${visitor.asn ?? 'unknown'}`, `uag=${visitor.ua}`, `h=${req.headers.host ?? ''}`, `ts=${new Date().toISOString()}`, `shield=mshield`, ''].join('\n');
   });
@@ -202,7 +204,7 @@ async function handleProxy(svc: ShieldServices, req: FastifyRequest, reply: Fast
   const target: Target = { origin, rawPath, query, pathWithQuery, url: new URL(`${origin.origin}${pathWithQuery}`) };
   if (!isForwardablePath(target.rawPath)) return reply.code(400).type('application/json; charset=utf-8').send(blockedBody('请求的路径不合法。'));
 
-  const visitor = visitorFromRequest({ headers: req.headers as HeaderMap, rawHeaders: req.raw.rawHeaders, method: req.method, url: raw, socketAddress: req.raw.socket?.remoteAddress ?? null, trustedHops: svc.settings.trustedHops, path: target.rawPath, query: target.query });
+  const visitor = visitorFromRequest({ headers: req.headers as HeaderMap, rawHeaders: req.raw.rawHeaders, method: req.method, url: raw, socketAddress: req.raw.socket?.remoteAddress ?? null, trustedHops: svc.settings.trustedHops, path: target.rawPath, query: target.query }, svc.geo);
   const policy = rt.policy;
 
   // 预检请求、关闭的站点、标了「跳过检查」的路径或规则：不识别、不记录，直接回源。
@@ -325,7 +327,7 @@ async function handleProxy(svc: ShieldServices, req: FastifyRequest, reply: Fast
  * 不记事件：站点已经停了，没必要再为它攒数据。
  */
 function pausedSite(svc: ShieldServices, req: FastifyRequest, reply: FastifyReply, rt: NonNullable<Awaited<ReturnType<SiteStore['bySlug']>>>): FastifyReply {
-  const visitor = visitorFromRequest({ headers: req.headers as HeaderMap, rawHeaders: req.raw.rawHeaders, method: req.method, url: req.raw.url ?? '/', socketAddress: req.raw.socket?.remoteAddress ?? null, trustedHops: svc.settings.trustedHops });
+  const visitor = visitorFromRequest({ headers: req.headers as HeaderMap, rawHeaders: req.raw.rawHeaders, method: req.method, url: req.raw.url ?? '/', socketAddress: req.raw.socket?.remoteAddress ?? null, trustedHops: svc.settings.trustedHops }, svc.geo);
   if (visitor.wantsHtml) {
     reply.headers(pageHeaders()).type('text/html; charset=utf-8').code(403);
     return reply.send(

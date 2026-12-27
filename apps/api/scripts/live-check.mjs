@@ -77,6 +77,8 @@ async function main() {
   // 线上必须用外部数据库。2026-12-21 出过配置没生效、服务悄悄用回临时库的事（数据不持久），只打印不报错是发现不了的。
   const expectDb = process.env.LIVE_EXPECT_DATABASE ?? 'postgres';
   check('线上：数据库就绪，而且是持久化的那一个', ready.body?.ok === true && ready.body?.database === expectDb, `database=${ready.body?.database}，期望 ${expectDb}`);
+  // 离线 IP 库（DB-IP Lite）随发布包走。没有它，ASN/国家规则、ASN 名单和机房识别都悄悄退化成「只认边缘透传的头」。
+  check('线上：离线 IP 库已加载（ASN / 国家规则、ASN 名单、机房识别靠它）', ready.body?.geo === true, ready.body?.geo ? '已加载' : '未加载');
   const trace = await (await fetch(`${BASE}/cdn-cgi/trace`)).text();
   const ipLine = trace.split('\n').find((l) => l.startsWith('ip=')) ?? '';
   check('线上：从边缘的转发头里解析出访客 IP', /^ip=\d{1,3}(\.\d{1,3}){3}$|^ip=[0-9a-f:]+$/.test(ipLine) && !/ip=(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ipLine), ipLine);
